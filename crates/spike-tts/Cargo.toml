@@ -25,3 +25,8 @@ required-features = ["piper"]
 name = "bench-sherpa"
 path = "src/bin/sherpa.rs"
 required-features = ["sherpa"]
+
+[[bin]]
+name = "tts-sidecar"
+path = "src/bin/tts_sidecar.rs"
+required-features = ["piper"]

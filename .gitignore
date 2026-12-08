@@ -5,3 +5,4 @@ spikes/audio/fr30_raw/
 models/
 *.wav.tmp
 REPORT.md.bak
+logs/

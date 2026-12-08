@@ -1,0 +1,390 @@
+//! Orchestrateur : PTT -> STT parakeet -> cerveau basalt (SSE) -> sidecar piper -> lecture.
+//! Machine : Boot -> Prêt <-> Écoute -> Réflexion -> Parole -> Prêt.
+//! Barge-in : nouvel appui PTT pendant Réflexion/Parole = annulation immédiate
+//! (generation++, sidecar.cancel, file de lecture vidée, tâche de tour abortée).
+//! Échap : pareil sans relancer d'enregistrement.
+use super::{audio, hud, latency, llm, sidecar, stt};
+use anyhow::Result;
+use serde_json::json;
+use spike_io::ptt::{MouseButton, PttConfig, PtEvent};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const VK_F13: u16 = 0x7C;
+const VK_ESCAPE: u16 = 0x1B;
+const MIN_SPEECH_S: f64 = 0.25;
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum State {
+    Boot,
+    Ready,
+    Listening,
+    Thinking,
+    Speaking,
+}
+
+const GRAY: [f32; 3] = [0.45, 0.50, 0.55];
+const GREEN: [f32; 3] = [0.20, 0.80, 0.40];
+const AMBER: [f32; 3] = [0.95, 0.75, 0.20];
+const BLUE: [f32; 3] = [0.30, 0.60, 0.95];
+
+pub struct Deps {
+    pub audio_state: Arc<Mutex<audio::AudioState>>,
+    pub queue: audio::PlaybackQueue,
+    pub native_rate: u32,
+    pub sidecar: Option<Arc<sidecar::SidecarClient>>,
+    pub app_tx: Sender<hud::AppMsg>,
+    pub lat: Arc<latency::LatencyLog>,
+    pub stt_model_dir: std::path::PathBuf,
+}
+
+fn status(app_tx: &Sender<hud::AppMsg>, text: &str, detail: &str, accent: [f32; 3]) {
+    let _ = app_tx.send(hud::AppMsg::Status {
+        text: text.to_string(),
+        detail: detail.to_string(),
+        accent,
+    });
+}
+
+/// Fin d'enregistrement (KeyUp ou MouseUp) : assemble pré-roll + capture, filtre la
+/// durée mini, rééchantillonne en 16 kHz et lance le tour (STT -> LLM -> TTS).
+#[allow(clippy::too_many_arguments)]
+fn stop_and_turn(
+    deps: &Deps,
+    stt: &Arc<stt::Stt>,
+    generation: &Arc<AtomicU64>,
+    client: &reqwest::Client,
+    session_id: &str,
+    state: &mut State,
+    turn_t0: &mut Instant,
+    turn_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    let samples: Vec<f32> = {
+        let mut st = deps.audio_state.lock().expect("audio state");
+        st.recording = false;
+        let mut all = st.preroll.iter().copied().collect::<Vec<_>>();
+        all.extend(st.capture.iter().copied());
+        st.capture.clear();
+        all
+    };
+    let dur_s = samples.len() as f64 / deps.native_rate as f64;
+    if dur_s < MIN_SPEECH_S {
+        *state = State::Ready;
+        deps.lat.event("ptt_too_short", json!({ "dur_s": dur_s }));
+        status(&deps.app_tx, "prêt", "trop court — réessayez", GRAY);
+        return;
+    }
+    deps.lat.event("ptt_up", json!({ "dur_s": dur_s }));
+    let samples16 = audio::resample(&samples, deps.native_rate, 16000);
+    let my_gen = generation.load(Ordering::Relaxed);
+    *turn_t0 = Instant::now();
+    *state = State::Thinking;
+    status(&deps.app_tx, "réflexion", "transcription…", AMBER);
+
+    let t_ctx = Deps {
+        audio_state: deps.audio_state.clone(),
+        queue: deps.queue.clone(),
+        native_rate: deps.native_rate,
+        sidecar: deps.sidecar.clone(),
+        app_tx: deps.app_tx.clone(),
+        lat: deps.lat.clone(),
+        stt_model_dir: deps.stt_model_dir.clone(),
+    };
+    let turn_stt = stt.clone();
+    let turn_gen = generation.clone();
+    let turn_client = client.clone();
+    let turn_session = session_id.to_string();
+    let turn_sidecar = t_ctx.sidecar.clone();
+    let turn_app_tx = t_ctx.app_tx.clone();
+    let turn_lat = t_ctx.lat.clone();
+    *turn_task = Some(tokio::spawn(async move {
+        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session).await;
+    }));
+    let _ = t_ctx; // t_ctx consommé par les clones ci-dessus
+}
+
+/// Démarrage d'un nouvel enregistrement (avec barge-in si un tour était en cours).
+fn start_listening(
+    deps: &Deps,
+    state: &mut State,
+    turn_t0: &mut Instant,
+    turn_task: &mut Option<tokio::task::JoinHandle<()>>,
+    generation: &Arc<AtomicU64>,
+    what: &str,
+) {
+    if *state != State::Ready {
+        generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(sc) = &deps.sidecar {
+            sc.cancel();
+        }
+        deps.queue.lock().expect("queue mutex").clear();
+        if let Some(t) = turn_task.take() {
+            t.abort();
+        }
+        deps.lat.event("barge_in", json!({ "from": what }));
+    }
+    *turn_t0 = Instant::now();
+    {
+        let mut st = deps.audio_state.lock().expect("audio state");
+        st.recording = true;
+        st.capture.clear();
+        st.preroll.clear();
+    }
+    *state = State::Listening;
+    deps.lat.event("ptt_down", json!({ "input": what }));
+    status(&deps.app_tx, "écoute", "PTT enfoncé — enregistrement", GREEN);
+}
+
+pub async fn run(deps: Deps) -> Result<()> {
+    // ---- démarrage : STT + sidecar ----
+    status(&deps.app_tx, "démarrage", "chargement STT parakeet…", GRAY);
+    let t_boot = Instant::now();
+    let model_dir = deps.stt_model_dir.clone();
+    let stt = tokio::task::spawn_blocking(move || stt::Stt::load(&model_dir)).await;
+    let stt = match stt {
+        Ok(Ok(s)) => Arc::new(s),
+        Ok(Err(e)) => anyhow::bail!("chargement STT impossible : {e:#}"),
+        Err(e) => anyhow::bail!("thread STT : {e}"),
+    };
+    deps.lat
+        .event("stt_loaded", json!({ "ms": t_boot.elapsed().as_millis() }));
+
+    if let Some(sc) = &deps.sidecar {
+        let t_wait = Instant::now();
+        while !sc.is_ready() && t_wait.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        deps.lat.event("sidecar_ready", json!({
+            "ms": t_wait.elapsed().as_millis(),
+            "ready": sc.is_ready(),
+        }));
+    }
+
+    // ---- PTT (Raw Input RIDEV_INPUTSINK, module spike-io) ----
+    let (ptt_std_rx, mut ptt_handle) = spike_io::ptt::start(PttConfig {
+        keyboard_vkeys: vec![VK_F13, VK_ESCAPE],
+        mouse_buttons: vec![MouseButton::X1],
+        injection_tag: 0x414254, // « ABCT » — filtre des événements injectés par l'agent
+    })?;
+    let (ptt_tx, mut ptt_rx) = tokio::sync::mpsc::unbounded_channel::<PtEvent>();
+    std::thread::spawn(move || {
+        for ev in ptt_std_rx {
+            if ptt_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+    println!("[orch] PTT armé : F13, bouton souris latéral (X1), Échap = stop");
+
+    let client = reqwest::Client::new();
+    let session_id = format!(
+        "albertbot-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+
+    let generation = Arc::new(AtomicU64::new(0));
+    let mut state = State::Boot;
+    // Entrées PTT physiquement enfoncées (gère F13 + X1 + répétitions auto).
+    let mut down_keys: HashSet<u16> = HashSet::new();
+    let mut down_buttons: HashSet<MouseButton> = HashSet::new();
+    let mut turn_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut turn_t0 = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+
+    status(
+        &deps.app_tx,
+        "prêt",
+        "F13 (ou X1) enfoncé = parler ; Échap = stop",
+        GRAY,
+    );
+    state = State::Ready;
+    deps.lat
+        .event("app_ready", json!({ "ms": t_boot.elapsed().as_millis() }));
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                // monitor : première audio -> Parole ; file vidée -> Prêt
+                let q_empty = deps.queue.lock().expect("queue mutex").is_empty();
+                match state {
+                    State::Thinking if !q_empty => {
+                        state = State::Speaking;
+                        deps.lat.event("tts_first_audio", json!({ "ms": turn_t0.elapsed().as_millis() }));
+                        status(&deps.app_tx, "parole", "synthèse piper en lecture", BLUE);
+                    }
+                    State::Speaking if q_empty => {
+                        let sc_pending = deps.sidecar.as_ref().map(|sc| sc.pending()).unwrap_or(false);
+                        if !sc_pending {
+                            deps.lat.event("turn_done", json!({ "ms": turn_t0.elapsed().as_millis() }));
+                            state = State::Ready;
+                            status(&deps.app_tx, "prêt", "F13 (ou X1) enfoncé = parler", GRAY);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev = ptt_rx.recv() => {
+                let Some(ev) = ev else { break };
+                match ev {
+                    PtEvent::KeyDown { vkey, .. } if vkey == VK_ESCAPE => {
+                        if state != State::Ready {
+                            generation.fetch_add(1, Ordering::Relaxed);
+                            if let Some(sc) = &deps.sidecar {
+                                sc.cancel();
+                            }
+                            deps.queue.lock().expect("queue mutex").clear();
+                            if let Some(t) = turn_task.take() {
+                                t.abort();
+                            }
+                            down_keys.clear();
+                            down_buttons.clear();
+                            {
+                                let mut st = deps.audio_state.lock().expect("audio state");
+                                st.recording = false;
+                                st.capture.clear();
+                            }
+                            state = State::Ready;
+                            deps.lat.event("escape_stop", json!({ "ms": turn_t0.elapsed().as_millis() }));
+                            status(&deps.app_tx, "prêt", "arrêté par Échap", GRAY);
+                        }
+                    }
+                    PtEvent::KeyDown { vkey, .. } => {
+                        down_keys.insert(vkey);
+                        if state != State::Listening {
+                            start_listening(&deps, &mut state, &mut turn_t0, &mut turn_task, &generation, "key");
+                        }
+                    }
+                    PtEvent::KeyUp { vkey, .. } => {
+                        down_keys.remove(&vkey);
+                        if down_keys.is_empty() && down_buttons.is_empty() && state == State::Listening {
+                            stop_and_turn(&deps, &stt, &generation, &client, &session_id, &mut state, &mut turn_t0, &mut turn_task);
+                        }
+                    }
+                    PtEvent::MouseDown { button, .. } => {
+                        down_buttons.insert(button);
+                        if state != State::Listening {
+                            start_listening(&deps, &mut state, &mut turn_t0, &mut turn_task, &generation, "mouse");
+                        }
+                    }
+                    PtEvent::MouseUp { button, .. } => {
+                        down_buttons.remove(&button);
+                        if down_keys.is_empty() && down_buttons.is_empty() && state == State::Listening {
+                            stop_and_turn(&deps, &stt, &generation, &client, &session_id, &mut state, &mut turn_t0, &mut turn_task);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // boucle PTT fermée : arrêt propre
+    ptt_handle.stop();
+    generation.fetch_add(1, Ordering::Relaxed);
+    if let Some(t) = turn_task {
+        t.abort();
+    }
+    deps.lat.event("orch_stop", json!({}));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn(
+    stt: Arc<stt::Stt>,
+    samples16: Vec<f32>,
+    generation: Arc<AtomicU64>,
+    my_gen: u64,
+    sidecar: Option<Arc<sidecar::SidecarClient>>,
+    app_tx: Sender<hud::AppMsg>,
+    lat: Arc<latency::LatencyLog>,
+    client: reqwest::Client,
+    session_id: String,
+) {
+    let cancelled = || generation.load(Ordering::Relaxed) != my_gen;
+
+    // ---- STT ----
+    let t0 = Instant::now();
+    let text = tokio::task::spawn_blocking(move || stt.transcribe(&samples16)).await;
+    let text = match text {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            eprintln!("[stt] erreur : {e:#}");
+            lat.event("stt_error", json!({ "err": e.to_string() }));
+            status(&app_tx, "prêt", "erreur STT — voir console", GRAY);
+            return;
+        }
+        Err(e) => {
+            eprintln!("[stt] thread : {e}");
+            return;
+        }
+    };
+    lat.event("stt_end", json!({ "ms": t0.elapsed().as_millis(), "text": text }));
+    if cancelled() {
+        return;
+    }
+    let preview: String = text.chars().take(90).collect();
+    status(&app_tx, "réflexion", &format!("« {preview} »"), AMBER);
+    if text.is_empty() {
+        lat.event("stt_empty", json!({}));
+        status(&app_tx, "prêt", "parole non détectée", GRAY);
+        return;
+    }
+
+    // ---- Cerveau (streaming) -> clauses -> sidecar piper ----
+    let mut first_tok = true;
+    let has_sidecar = sidecar.is_some();
+    let sc_for_clause = sidecar.clone();
+    let lat_for_clause = lat.clone();
+    let app_tx_for_clause = app_tx.clone();
+    let mut first_clause = true;
+    let llm_res = llm::stream_reply(
+        &client,
+        &session_id,
+        &text,
+        generation.clone(),
+        my_gen,
+        || {
+            if first_tok {
+                first_tok = false;
+                lat.event("llm_first_token", json!({ "ms": t0.elapsed().as_millis() }));
+            }
+        },
+        move |clause: String| {
+            if first_clause {
+                first_clause = false;
+                lat_for_clause.event("llm_first_clause", json!({ "ms": t0.elapsed().as_millis() }));
+            }
+            let clean = llm::clean_for_tts(&clause);
+            if clean.is_empty() {
+                return;
+            }
+            if let Some(sc) = &sc_for_clause {
+                sc.send(&clean);
+            }
+            let detail: String = clean.chars().take(90).collect();
+            status(&app_tx_for_clause, "réflexion", &detail, AMBER);
+        },
+    )
+    .await;
+    lat.event("llm_end", json!({ "ms": t0.elapsed().as_millis() }));
+    if let Err(e) = llm_res {
+        eprintln!("[llm] erreur : {e:#}");
+        lat.event("llm_error", json!({ "err": e.to_string() }));
+        if !cancelled() {
+            status(&app_tx, "prêt", "erreur cerveau — voir console", GRAY);
+        }
+        return;
+    }
+    if cancelled() {
+        return;
+    }
+    // Sans sidecar (pas de voix) : la transition Parole n'aurait jamais lieu -> prêt direct.
+    if !has_sidecar {
+        status(&app_tx, "prêt", "réponse sans voix (sidecar absent)", GRAY);
+    }
+}

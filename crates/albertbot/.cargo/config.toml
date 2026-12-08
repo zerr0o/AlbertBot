@@ -1,0 +1,9 @@
+# Crate EXCLU du workspace racine : piper-rs (ort rc.12, spike-tts) et
+# parakeet-rs (ort rc.13+) ont des graphes ort incompatibles — même motif que
+# crates/spike-stt-parakeet. Les artefacts restent dans le target du projet
+# (contrainte dure : tout dans E:\Documents\GitHub\AlbertBot), à côté de
+# tts-sidecar.exe pour que main.rs le trouve dans son propre dossier.
+# (chemin relatif à la racine du package : crates/albertbot/../../target)
+# Build : cd crates/albertbot && cargo build --release
+[build]
+target-dir = "../../target"
