@@ -57,7 +57,7 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 | PTT | **fait maison via `windows` 0.101** : Raw Input `RIDEV_INPUTSINK` (~150 l.) | `win-hotkeys` 0.5.1 figé depuis 05/2025, 13,8k dl : éviter ; hook LL en secours |
 | Capture | DXGI duplication / GDI à la demande ; `windows-capture` 2.0.1 utile pour attendre la **stabilité** de l'écran | |
 | STT | **TRANCHÉ (spike 08/12/2026, `spikes/stt/REPORT.md`) : `parakeet-rs` 0.4.4 (Parakeet TDT v3) en CPU** — WER 6,8 %, avg 200 ms, p50 182 ms, p95 269 ms, 0 VRAM, 0 DLL CUDA. Alternative : whisper-rs CUDA small (WER 10,9 %, avg 380 ms). Whisper CPU exclu (anomalie release documentée) | `sherpa-rs` 0.6.8 figé depuis 10/2025 : préférer la crate officielle sherpa-onnx ; `silero-vad-rs` figé (04/2025, 3,6k dl) → VAD via sherpa-onnx ou ort |
-| TTS | **Piper en meneur latence** (`piper-rs` 0.2, voix fr, 32-88 ms 1er chunk à chaud, RTF ~30×) derrière un trait `TtsEngine` — verdict final au spike en cours | Pocket TTS FR **éliminé** (RTF 2,2-11, ~2,2 Go RAM) ; Kokoro = EN seul ; SAPI mesuré (4-10 ms/chunk, robotisée) en repli ; Kyutai TTS en_fr phase 4. **Conflit ort rc.12 (piper) vs rc.13+ (parakeet STT)** → processus séparé / sans ort / CLI, à trancher au REPORT tts |
+| TTS | **TRANCHÉ (spike 08/12, `crates/spike-tts/REPORT.md`) : `piper-rs` 0.2 voix `fr_FR-siwis-medium` = voix FR par défaut** (32-83 ms 1er chunk à chaud, RTF ~0,03, RAM 203 Mo) derrière un trait `TtsEngine`, **en sidecar TTS (processus séparé)** pour isoler ort rc.12 vs rc.13+ (STT parakeet), PCM IPC <10 ms + cancel barge-in ; **SAPI Hortense = repli in-process** (4-10 ms, robotisée, non redistribuable) | Pocket FR **éliminé** (2,9-6,5 s, RTF 2,2-11, RAM 2,2 Go) ; Kokoro = EN seul ; Kyutai TTS en_fr = phase 4 ; MeloTTS (MIT, Python) = research permissive. **GPL-3 (espeak-ng) : arbitrage distribution utilisateur en attente** |
 | Asynchrone | `tokio` 1.54 | smol |
 
 ### Moshi / full-duplex — fait de la revue
@@ -108,7 +108,7 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 | STT final | < 400 ms | **200 ms avg / p95 269 ms (parakeet CPU, mesuré)** |
 | TTFT cerveau | < 800 ms | **100-170 ms chaud, 800-1150 ms froid (mesuré)** |
 | 1re clause (15-25 tokens) | absent | 60-100 ms |
-| 1er PCM TTS | < 300 ms | 100-250 ms (à mesurer) |
+| 1er PCM TTS | < 300 ms | **32-83 ms mesuré (piper siwis à chaud) + IPC sidecar <10 ms** |
 | Sortie audio | absent | 20-50 ms (+150-250 ms Bluetooth) |
 | **Total** | < 2 s | **~0,6-1,0 s chaud, ~1,4-1,9 s froid** |
 
@@ -171,7 +171,7 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 - ✅ **STT CPU retenu (spike 08/12)** : parakeet TDT v3 CPU = 200 ms avg, p95 269 ms — 24 cœurs dispo, 0 VRAM, 0 DLL CUDA : les trois risques sautent (poids du .exe, VRAM, build CUDA).
 - **Un seul runtime ONNX dans le process** : tout via `ort`, ou tout via `sherpa-onnx` (plusieurs crates embarquent chacune leur ONNX Runtime → conflit de DLL/symboles). **Conflit confirmé au spike** : ort rc.12 (piper-rs 0.2) vs rc.13+ (parakeet-rs 0.4.4) → STT parakeet dans le process principal ; TTS soit sans ort (SAPI/sherpa), soit en processus séparé, soit piper en subprocess CLI.
 - **Licences : Piper et Kokoro utilisent espeak-ng (GPL-3)** — à vérifier avant toute distribution ; privilégier un moteur permissif si la distribution devient publique.
-- Modèles (~250 Mo) : téléchargés au 1er lancement (décision utilisateur), progression dans le HUD.
+- Modèles (~2,6 Go : parakeet TDT v3 2,5 Go + voix piper siwis 63 Mo) : téléchargés au 1er lancement (décision utilisateur), progression dans le HUD.
 
 ---
 
@@ -180,7 +180,7 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 ### Phase 0 — Spikes de validation — ~2-3 jours
 1. ✅ **gpui — FAIT le 08/12/2026, verdict GO** (`crates/spike-gpui/REPORT.md`) : HUD 420×140 semi-transparent, NOACTIVATE (focus jamais volé), click-through, EXCLUDEFROMCAPTURE prouvé en A/B contre DXGI, clics UI→tokio, pont gpui↔tokio bidirectionnel, tray+Quitter ; build release 1 min 54 s, exe 7,2 Mo. Réserves : gpui-component 0.13 incompatible gpui 0.2.2 (→ gpui seul en phase 1 ; stack gpui-kit/gpui-pre en phase 2 si besoin) ; WS_EX_TOPMOST non déterministe à runtime (intmittent) → garde périodique + repli Win32 natif. Quirks : SW_SHOW forcé pour PopUp, cx.notify() pour redraw, capture de test = DXGI jamais BitBlt (NOREDIRECTIONBITMAP). Code réutilisable : crates/spike-gpui (main.rs ~700 lignes).
 2. ✅ **STT comparatif — FAIT le 08/12/2026** (30 énoncés FR **synthétiques** style commande, voix SAPI Hortense ; la validation sur énoncés **réels** microphone reste une précondition MVP) : parakeet TDT v3 CPU retenu (WER 6,8 %, avg 200 ms, p95 269 ms, 0 VRAM) ; whisper small CUDA en alternative (10,9 %, 380 ms) ; whisper base/small CPU testés et exclus (anomalie release ~6,5×, threads confirmés actifs). Non couverts : large-v3-turbo quantifié, backend Vulkan, Kyutai STT fr (research phase 4). Détails : `spikes/stt/REPORT.md`.
-3. **TTS comparatif** : Piper fr (latence premier chunk, qualité), Kyutai TTS en_fr (streaming texte→audio), Pocket TTS (CPU fr), Kokoro via sherpa-onnx (voix fr à vérifier) ; **licence espeak-ngGPL vérifiée** ; SAPI Windows mesuré en repli.
+3. ✅ **TTS comparatif — FAIT le 08/12/2026** (`crates/spike-tts/REPORT.md`) : piper siwis/upmc **32-88 ms** 1er chunk à chaud (RTF ~0,03, RAM 203/228 Mo, poids 63/77 Mo) = **voix FR par défaut en sidecar** ; SAPI Hortense 4-10 ms = **repli in-process** ; Pocket FR **éliminé** (RTF 2,2-11, RAM 2,2 Go, audio suspect) ; Kokoro = EN seul ; Kyutai 1.6b = phase 4 (GPU). sherpa-onnx 2.0.3 : build **prebuilt sans compilation C++** (risque builds levé). Bug piper-rs clés multi-codepoints EN (à upstreamer, sans impact FR). **Arbitrage GPL-3 distribution : utilisateur.**
 4. **basalt** : valider la discipline de cache sur ce plan (amorçage keydown, préfixe stable à l'octet, effort unique, élagage d'images, dégradation ~3 min) ; mesurer TTFT chaud/froid réels avec LE system prompt + schemas d'outils d'AlbertBot.
 5. **Grounding** : refaire le test coordonnées normalisées 0-1000 avec de **vraies captures d'applications** (Chrome, Explorateur, une app Electron) ; mesurer latence UIA (plafond 150 éléments, timeout 300 ms).
 6. **Capture** : latence DXGI/GDI à la demande ; stabilité via windows-capture ; DPI/multi-écran.
