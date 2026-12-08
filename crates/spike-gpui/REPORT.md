@@ -301,3 +301,25 @@ Debug : deps gpui recompilées en ~1 min 40 s (cold, E:), incrémental ~10 s. Re
 
 **Points bloquants** : aucun bloquant pour démarrer la phase 1. Le pairing PLAN gpui 0.2.2 + gpui-component
 0.13 doit être corrigé dans le PLAN (choix : gpui seul, ou stack gpui-kit).
+
+
+## Correctif position HUD (08/12/2026, post-spike)
+
+Retour utilisateur : la popup s'affichait en bas à droite, derrière la barre des tâches.
+Configuration machine révélée : **3 écrans** côte à côte (2560×2880 physiques chacun,
+2048×2304 logiques @125 %), primaire = central ; work area primaire (0,0)-(2560,2820)
+physiques (taskbar 60 px en bas).
+
+Correctif dans `src/main.rs` :
+- coin par défaut `br` → **`tr`** (haut-droite), variable `SPIKE_HUD_CORNER` toujours
+  configurable (`tl`/`tr`/`bl`/`br`) ;
+- `apply_styles(..., corner)` repositionne la fenêtre via Win32 :
+  `MonitorFromWindow(MONITOR_DEFAULTTONEAREST)` + `GetMonitorInfoW` (zone de travail du
+  moniteur, px physiques) + `GetDpiForWindow` (marge 24 px logiques convertie) +
+  `SetWindowPos(SWP_NOSIZE|SWP_NOACTIVATE)` ;
+- features windows-rs ajoutées : `Win32_UI_HiDpi` (GetDpiForWindow) ; les fonctions
+  moniteurs vivent dans `Win32::Graphics::Gdi` (déjà présent).
+
+Vérification release : `[spike] HUD repositionnée coin='tr' : (1987,30) 543x185 phys |
+work=(0,0)-(2560,2820) | DPI=120 ok=true` — haut-droite de l'écran principal, TOPMOST
+conservé, focus non volé. Démo vocale validée (SAPI Hortense + échantillon piper siwis).

@@ -1,7 +1,7 @@
 //! AlbertBot — SPIKE GPUI 0.2.2 (Windows x64).
 //!
 //! Valide, pour la HUD d'AlbertBot :
-//!  1. fenêtre gpui topmost semi-transparente 420x140, position configurable (défaut bas-droite) ;
+//!  1. fenêtre gpui topmost semi-transparente 420x140, position configurable (défaut haut-droite, dans la zone de travail) ;
 //!  2. styles HWND via la crate `windows` : WS_EX_NOACTIVATE, WS_EX_TRANSPARENT (click-through),
 //!     SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE), topmost conservé ;
 //!  3. pont gpui <-> tokio : tokio -> UI (statuts) et UI -> tokio (clic bouton / heartbeat timer) ;
@@ -13,7 +13,7 @@
 //!  - --interactive   : WS_EX_TRANSPARENT retiré pour tester les clics réels UI -> tokio.
 //!
 //! Variables d'environnement :
-//!  - SPIKE_HUD_CORNER   : br (défaut) | bl | tr | tl — coin de l'écran pour la HUD ;
+//!  - SPIKE_HUD_CORNER   : tr (défaut) | br | bl | tl — coin de l'écran pour la HUD ;
 //!  - SPIKE_HUD_NO_AFFINITY=1 : saute SetWindowDisplayAffinity (test A/B captures).
 
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -36,6 +36,8 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 // ---------------------------------------------------------------- messages
 
@@ -76,7 +78,7 @@ fn hwnd_from_window(window: &Window) -> Option<HWND> {
 
 /// Applique WS_EX_TOPMOST | WS_EX_NOACTIVATE (+ WS_EX_TRANSPARENT si click-through)
 /// et SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) sur le HWND gpui.
-fn apply_styles(window: &Window, click_through: bool, no_affinity: bool) {
+fn apply_styles(window: &Window, click_through: bool, no_affinity: bool, corner: &str) {
     let Some(hwnd) = hwnd_from_window(window) else {
         eprintln!("[spike] HWND introuvable — styles non appliqués");
         return;
@@ -105,6 +107,40 @@ fn apply_styles(window: &Window, click_through: bool, no_affinity: bool) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
         println!("[spike] SetWindowPos(HWND_TOPMOST) ok = {}", swp.is_ok());
+
+        // Repositionnement dans la zone de travail du moniteur actuel (px physiques,
+        // DPI du HWND) — la HUD ne doit jamais passer sous la barre des tâches
+        // (retour utilisateur 08/12/2026 : popup apparue derrière la barre Windows).
+        {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT::default(),
+                rcWork: RECT::default(),
+                dwFlags: 0,
+            };
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if !mon.is_invalid() && GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let scale = dpi as f64 / 96.0;
+                let m = (24.0 * scale) as i32; // marge 24 px logiques
+                let work = mi.rcWork;
+                let (x, y) = match corner {
+                    "tl" => (work.left + m, work.top + m),
+                    "bl" => (work.left + m, work.bottom - h - m),
+                    "br" => (work.right - w - m, work.bottom - h - m),
+                    _ => (work.right - w - m, work.top + m), // "tr" par défaut
+                };
+                let rp = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                println!(
+                    "[spike] HUD repositionnée coin='{}' : ({},{}) {w}x{h} phys | work=({},{})-({},{}) | DPI={} ok={}",
+                    corner, x, y, work.left, work.top, work.right, work.bottom, dpi, rp.is_ok()
+                );
+            }
+        }
         // Workaround gpui 0.2.2 : la fenêtre PopUp est créée sans WS_VISIBLE et gpui la
         // « montre » via SetWindowPlacement avec le showCmd courant (SW_HIDE) -> reste cachée.
         let was_visible = IsWindowVisible(hwnd).as_bool();
@@ -573,7 +609,7 @@ impl Render for Hud {
 fn main() -> anyhow::Result<()> {
     println!("[spike] AlbertBot — spike gpui 0.2.2 (Windows x64)");
     let interactive = std::env::args().any(|a| a == "--interactive");
-    let corner = std::env::var("SPIKE_HUD_CORNER").unwrap_or_else(|_| "br".to_string());
+    let corner = std::env::var("SPIKE_HUD_CORNER").unwrap_or_else(|_| "tr".to_string());
     let no_affinity = std::env::var("SPIKE_HUD_NO_AFFINITY").ok().as_deref() == Some("1");
     let click_through = !interactive;
     println!(
@@ -680,7 +716,7 @@ fn main() -> anyhow::Result<()> {
             move |window, cx| {
                 let hud = cx.new(|_| Hud::new(app_tx.clone(), ui_tx.clone(), interactive));
                 // styles HWND dès la création de la fenêtre
-                apply_styles(window, click_through, no_affinity);
+                apply_styles(window, click_through, no_affinity, corner.as_str());
                 spawn_bridge(window, cx, hud.clone(), app_rx, ui_tx.clone());
                 spawn_verify(window, cx);
                 hud
