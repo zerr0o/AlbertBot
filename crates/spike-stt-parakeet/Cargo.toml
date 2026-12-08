@@ -1,0 +1,14 @@
+[package]
+name = "spike-stt-parakeet"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+parakeet-rs = { version = "0.4", features = ["ort"] }
+hound = "3.5"
+anyhow = "1"
+serde_json = "1"
+
+[[bin]]
+name = "bench-parakeet"
+path = "src/bin/bench.rs"

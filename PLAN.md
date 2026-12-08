@@ -8,8 +8,8 @@ PTT instantané, réponse la plus rapide possible, empreinte ressources minimale
 **Verdict de la revue critique : 6/10, GO conditionnel.** Les corrections ci-dessous sont intégrées.
 **Décision utilisateur (finale) : suivre les recommandations de la revue ; Moshi abandonné (anglais seulement) ;
 le pipeline français est la voie ; l'évolution duplex/hands-free = pile Kyutai FR (phase 4).**
-Conditions avant phase 1 : budget de latence corrigé + discipline de cache, STT tranché par spike comparatif
-(STT CPU inclus), conception audio écrite. Conditions avant phase 2 : coordonnées 0–1000 + ordre de grounding,
+Conditions avant phase 1 : budget de latence corrigé + discipline de cache, STT tranché ✅ (spike 08/12 : parakeet TDT v3 CPU ;
+réserve : valider sur énoncés réels), conception audio écrite. Conditions avant phase 2 : coordonnées 0–1000 + ordre de grounding,
 permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère de sortie.
 
 ---
@@ -56,7 +56,7 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 | Audio I/O | `cpal` 0.18 + `rubato` (resample) ; `rodio` 0.23 option | AEC : `sonora` 0.3 (pur Rust, 1.7M dl) ou `aec3` 0.5 |
 | PTT | **fait maison via `windows` 0.101** : Raw Input `RIDEV_INPUTSINK` (~150 l.) | `win-hotkeys` 0.5.1 figé depuis 05/2025, 13,8k dl : éviter ; hook LL en secours |
 | Capture | DXGI duplication / GDI à la demande ; `windows-capture` 2.0.1 utile pour attendre la **stabilité** de l'écran | |
-| STT | **à trancher au spike comparatif** : whisper-rs 0.16 (CUDA/Vulkan) vs CPU : `parakeet-rs` 0.4.4 (Parakeet TDT v3 multilingue, 233k dl) ou `sherpa-onnx` **officiel 2.0.3** (11/2026, 1M dl) | `sherpa-rs` 0.6.8 figé depuis 10/2025 : préférer la crate officielle sherpa-onnx ; `silero-vad-rs` figé (04/2025, 3,6k dl) → VAD via sherpa-onnx ou ort |
+| STT | **TRANCHÉ (spike 08/12/2026, `spikes/stt/REPORT.md`) : `parakeet-rs` 0.4.4 (Parakeet TDT v3) en CPU** — WER 6,8 %, avg 200 ms, p50 182 ms, p95 269 ms, 0 VRAM, 0 DLL CUDA. Alternative : whisper-rs CUDA small (WER 10,9 %, avg 380 ms). Whisper CPU exclu (anomalie release documentée) | `sherpa-rs` 0.6.8 figé depuis 10/2025 : préférer la crate officielle sherpa-onnx ; `silero-vad-rs` figé (04/2025, 3,6k dl) → VAD via sherpa-onnx ou ort |
 | TTS | **Piper par défaut** (`piper-rs` 0.2, voix fr, RTF ~30×) derrière un trait `TtsEngine` | comparaison au spike : Kyutai TTS 1.6B en_fr (streaming texte→audio), Pocket TTS (CPU, fr, 6 langues), Kokoro via sherpa-onnx, SAPI Windows en repli |
 | Asynchrone | `tokio` 1.54 | smol |
 
@@ -105,7 +105,7 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 | Étape | v1 | v2 corrigé |
 |---|---|---|
 | Post-roll après release | absent | 120-200 ms |
-| STT final | < 400 ms | 150-300 ms (à mesurer au spike) |
+| STT final | < 400 ms | **200 ms avg / p95 269 ms (parakeet CPU, mesuré)** |
 | TTFT cerveau | < 800 ms | **100-170 ms chaud, 800-1150 ms froid (mesuré)** |
 | 1re clause (15-25 tokens) | absent | 60-100 ms |
 | 1er PCM TTS | < 300 ms | 100-250 ms (à mesurer) |
@@ -166,10 +166,10 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 
 ### Empreinte ressources
 - Au repos : ~0 VRAM additionnelle visée ; CPU quasi nul ; UI gpui modeste.
-- En conversation : le STT choisi au spike doit tenir dans **~2,4 Go de VRAM réels** s'il est GPU (whisper small CUDA ≈ 1 Go + contexte CUDA ; la VRAM de la fenêtre GPUI compte aussi). **Garde VRAM : lire la VRAM libre au démarrage et refuser le mode GPU sous un seuil.**
+- En conversation : le STT retenu au spike est **CPU (0 VRAM)** ; l'alternative whisper GPU demanderait ~1 Go + contexte CUDA dans les ~2,4 Go réels libres à côté de basalt (la VRAM de la fenêtre GPUI compte aussi). **Garde VRAM : lire la VRAM libre au démarrage et refuser le mode GPU sous un seuil.**
 - Risque pilote : si la VRAM déborde, Windows peut basculer en mémoire partagée **sans erreur** → basalt ralentit fortement (à vérifier, mais considérer comme réel).
-- **Si le STT CPU tient ~300 ms, le choisir** : 24 cœurs dispo, 0 VRAM, 0 DLL CUDA — supprime trois risques à la fois (poids du .exe, VRAM, build CUDA).
-- **Un seul runtime ONNX dans le process** : tout via `ort`, ou tout via `sherpa-onnx` (plusieurs crates embarquent chacune leur ONNX Runtime → conflit de DLL/symboles).
+- ✅ **STT CPU retenu (spike 08/12)** : parakeet TDT v3 CPU = 200 ms avg, p95 269 ms — 24 cœurs dispo, 0 VRAM, 0 DLL CUDA : les trois risques sautent (poids du .exe, VRAM, build CUDA).
+- **Un seul runtime ONNX dans le process** : tout via `ort`, ou tout via `sherpa-onnx` (plusieurs crates embarquent chacune leur ONNX Runtime → conflit de DLL/symboles). **Conflit confirmé au spike** : ort rc.12 (piper-rs 0.2) vs rc.13+ (parakeet-rs 0.4.4) → STT parakeet dans le process principal ; TTS soit sans ort (SAPI/sherpa), soit en processus séparé, soit piper en subprocess CLI.
 - **Licences : Piper et Kokoro utilisent espeak-ng (GPL-3)** — à vérifier avant toute distribution ; privilégier un moteur permissif si la distribution devient publique.
 - Modèles (~250 Mo) : téléchargés au 1er lancement (décision utilisateur), progression dans le HUD.
 
@@ -179,10 +179,7 @@ permissions T0/T1/T2 avec confirmation physique, suite de tâches comme critère
 
 ### Phase 0 — Spikes de validation — ~2-3 jours
 1. **gpui** : spike **limité à 1 jour** avec points précis : fenêtre transparente HUD (styles NOACTIVATE/click-through/exclu-capture sur le HWND), icône de zone de notification, pont gpui↔tokio, build release .exe. Repli : egui, ou HUD Win32 seul.
-2. **STT comparatif** sur **30 énoncés français réels** : WER + latence + VRAM pour chaque option —
-   whisper small CUDA ; whisper large-v3-turbo quantifié ; whisper backend **Vulkan** (pas de DLL CUDA) ;
-   **STT CPU** : Parakeet TDT v3 ONNX (`parakeet-rs` ou `sherpa-onnx` officiel) ; (option research : Kyutai STT fr).
-   **Si le CPU tient ~300 ms, le choisir.** Réglages anti-hallucination testés (language fixé, initial_prompt, seuils).
+2. ✅ **STT comparatif — FAIT le 08/12/2026** (30 énoncés FR **synthétiques** style commande, voix SAPI Hortense ; la validation sur énoncés **réels** microphone reste une précondition MVP) : parakeet TDT v3 CPU retenu (WER 6,8 %, avg 200 ms, p95 269 ms, 0 VRAM) ; whisper small CUDA en alternative (10,9 %, 380 ms) ; whisper base/small CPU testés et exclus (anomalie release ~6,5×, threads confirmés actifs). Non couverts : large-v3-turbo quantifié, backend Vulkan, Kyutai STT fr (research phase 4). Détails : `spikes/stt/REPORT.md`.
 3. **TTS comparatif** : Piper fr (latence premier chunk, qualité), Kyutai TTS en_fr (streaming texte→audio), Pocket TTS (CPU fr), Kokoro via sherpa-onnx (voix fr à vérifier) ; **licence espeak-ngGPL vérifiée** ; SAPI Windows mesuré en repli.
 4. **basalt** : valider la discipline de cache sur ce plan (amorçage keydown, préfixe stable à l'octet, effort unique, élagage d'images, dégradation ~3 min) ; mesurer TTFT chaud/froid réels avec LE system prompt + schemas d'outils d'AlbertBot.
 5. **Grounding** : refaire le test coordonnées normalisées 0-1000 avec de **vraies captures d'applications** (Chrome, Explorateur, une app Electron) ; mesurer latence UIA (plafond 150 éléments, timeout 300 ms).

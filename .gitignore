@@ -1,4 +1,6 @@
-/target/
+target/
+/models/
+
 spikes/audio/fr30_raw/
 models/
 *.wav.tmp
