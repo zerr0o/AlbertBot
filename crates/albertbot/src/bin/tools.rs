@@ -9,6 +9,7 @@ mod config;
 use gpui::*;
 use gpui::InteractiveElement;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const UDP_PORT: u16 = 39017;
 
@@ -19,8 +20,8 @@ struct Tools {
     inject_text: String,
     events: Vec<String>,
     frames: Vec<PathBuf>,
-    sel_frame: Option<PathBuf>,
     note: String,
+    fresh: String,
 }
 
 fn repo_root() -> PathBuf {
@@ -46,7 +47,16 @@ fn hhmmss(epoch_ms: u64) -> String {
 
 impl Tools {
     fn refresh(&mut self) {
-        self.events.clear();
+        let (events, frames, fresh) = snapshot(&self.cfg.dump_frames);
+        self.events = events;
+        self.frames = frames;
+        self.fresh = fresh;
+    }
+}
+
+fn snapshot(dump_dir_cfg: &str) -> (Vec<String>, Vec<PathBuf>, String) {
+    let mut events: Vec<String> = Vec::new();
+    {
         if let Ok(text) = std::fs::read_to_string(jsonl_path()) {
             let lines: Vec<&str> = text.lines().rev().take(25).collect();
             for l in lines.into_iter().rev() {
@@ -63,35 +73,34 @@ impl Tools {
                     })
                     .unwrap_or_default();
                 let line = format!("{} {} {}", hhmmss(ms), ev, rest.join(" "));
-                self.events.push(line.chars().take(170).collect());
+                events.push(line.chars().take(170).collect());
             }
         }
-        self.frames.clear();
+        let mut frames: Vec<PathBuf> = Vec::new();
         let dir = std::env::var("ALBERTBOT_DUMP_FRAMES")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.cfg.dump_frames.clone());
+            .unwrap_or_else(|| dump_dir_cfg.to_string());
         if !dir.is_empty() {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
                 v.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH));
                 v.reverse();
-                self.frames = v.into_iter().take(8).collect();
+                frames = v.into_iter().take(8).collect();
             }
         }
-        if self.sel_frame.as_ref().map(|p| !p.exists()).unwrap_or(true) {
-            self.sel_frame = self.frames.first().cloned();
-        }
-        let age = std::fs::metadata(jsonl_path())
+        let fresh = std::fs::metadata(jsonl_path())
             .and_then(|m| m.modified())
             .map(|m| {
                 let e = std::time::SystemTime::now().duration_since(m).unwrap_or_default();
                 format!("JSONL il y a {} s", e.as_secs())
             })
             .unwrap_or_else(|_| "JSONL introuvable".into());
-        self.note = age;
+        (events, frames, fresh)
     }
+}
 
+impl Tools {
     fn save(&mut self) {
         let c = &self.cfg;
         let text = format!(
@@ -303,7 +312,9 @@ impl Render for Tools {
                     .text_sm()
                     .text_color(hsla(0.0, 0.0, 1.0, 0.7))
                     .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w: &mut Window, _cx: &mut App| {
-                        let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &path.to_string_lossy().to_string()])
+                            .spawn();
                     })
                     .child(name),
             );
@@ -322,7 +333,10 @@ impl Render for Tools {
             .px_4()
             .py_3()
             .child(div().text_xl().text_color(gpui::white()).child("AlbertBot — outils"))
-            .child(div().text_sm().text_color(hsla(0.0, 0.0, 1.0, 0.5)).child(format!("{} · {}", self.cfg_path.display(), self.note)))
+            .child(div().text_sm().text_color(hsla(0.0, 0.0, 1.0, 0.5)).child(match self.note.is_empty() {
+                false => format!("{} · {} · {}", self.cfg_path.display(), self.fresh, self.note),
+                true => format!("{} · {}", self.cfg_path.display(), self.fresh),
+            }))
             .child(div().text_sm().text_color(hsla(0.0, 0.0, 1.0, 0.4)).child("clic sur une valeur = édition · frappe = saisie · Entrée = ok"))
             .child(div().flex().flex_row().gap_2()
                 .child(action_btn(entity.clone(), "Enregistrer", |t| t.save()))
@@ -416,12 +430,36 @@ impl Tools {
             inject_text: String::new(),
             events: Vec::new(),
             frames: Vec::new(),
-            sel_frame: None,
             note: String::new(),
+            fresh: String::new(),
         };
         t.refresh();
         t
     }
+}
+
+fn spawn_bridge(
+    window: &mut Window,
+    cx: &mut App,
+    tools: Entity<Tools>,
+    rx: std::sync::mpsc::Receiver<(Vec<String>, Vec<PathBuf>, String)>,
+) {
+    window.spawn(cx, async move |cx| {
+        loop {
+            Timer::after(Duration::from_millis(500)).await;
+            while let Ok((events, frames, fresh)) = rx.try_recv() {
+                let tools = tools.clone();
+                let _ = cx.update(move |_w, app| {
+                    tools.update(app, |t, cx| {
+                        t.events = events;
+                        t.frames = frames;
+                        t.fresh = fresh;
+                        cx.notify();
+                    });
+                });
+            }
+        }
+    });
 }
 
 fn main() {
@@ -430,6 +468,13 @@ fn main() {
         Err(_) => repo_root().join("albertbot.toml"),
     };
     config::init(Some(&cfg_path));
+    // auto-refresh : thread de snapshot chaque seconde, pont gpui comme le HUD
+    let (tx, rx) = std::sync::mpsc::channel::<(Vec<String>, Vec<PathBuf>, String)>();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = tx.send(snapshot(&config::get().dump_frames));
+    });
+    let rx_arc = std::sync::Arc::new(std::sync::Mutex::new(Some(rx)));
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds {
             origin: point(px(160.0), px(60.0)),
@@ -445,7 +490,15 @@ fn main() {
                 is_resizable: true,
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|_| Tools::new(cfg_path.clone())),
+            move |window, cx| {
+                let tools = cx.new(|_| Tools::new(cfg_path.clone()));
+                if let Ok(mut g) = rx_arc.lock() {
+                    if let Some(r) = g.take() {
+                        spawn_bridge(window, cx, tools.clone(), r);
+                    }
+                }
+                tools
+            },
         );
     });
 }
