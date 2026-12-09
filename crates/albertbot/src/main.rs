@@ -3,6 +3,7 @@
 //! -> sidecar piper (voix FR) -> lecture cpal -> HUD gpui. Barge-in par PTT, Échap stop.
 //! Journal de latence JSONL : logs/albertbot-latency.jsonl.
 mod audio;
+mod config;
 mod desktop;
 mod hud;
 mod latency;
@@ -31,6 +32,16 @@ fn repo_root() -> anyhow::Result<std::path::PathBuf> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Config : albertbot.toml à la racine du repo (ou ALBERTBOT_CONFIG).
+    let cfg_path = match std::env::var("ALBERTBOT_CONFIG") {
+        Ok(p) => std::path::PathBuf::from(p),
+        Err(_) => repo_root().unwrap_or_default().join("albertbot.toml"),
+    };
+    config::init(Some(&cfg_path));
+    if std::env::args().any(|a| a == "--print-config") {
+        println!("{:?}", config::get());
+        return Ok(());
+    }
     // Awareness DPI per-monitor v2 AVANT toute fenêtre : sans ça, les coordonnées
     // physiques DXGI divergent des coordonnées logiques virtualisées (échelle 125 %).
     // Premier appel gagnant — si gpui pose la même valeur après, c'est un no-op.
@@ -67,7 +78,8 @@ fn main() -> anyhow::Result<()> {
     lat.event("app_start", serde_json::json!({ "root": root.display().to_string() }));
 
     let corner =
-        std::env::var("ALBERTBOT_HUD_CORNER").unwrap_or_else(|_| "tr".to_string());
+        std::env::var("ALBERTBOT_HUD_CORNER")
+            .unwrap_or_else(|_| config::get().hud_corner.clone());
     let no_affinity =
         std::env::var("ALBERTBOT_HUD_NO_AFFINITY").ok().as_deref() == Some("1");
 

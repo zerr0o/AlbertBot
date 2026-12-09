@@ -58,7 +58,7 @@ pub struct ActOutcome {
 /// 09/12/2026) : les UI ont besoin de temps pour réagir à un clic/touche — sinon
 /// le re-observe suivant capture un écran pas encore à jour. Pour les délais plus
 /// longs (chargement de page), le modèle a l'action wait explicite (1-5000 ms).
-pub const ACTION_GAP_MS: u64 = 150;
+
 
 pub struct Desktop {
     lease: Lease,
@@ -189,7 +189,14 @@ impl Desktop {
         );
         // Debug : ALBERTBOT_DUMP_FRAMES=<dir> sauve chaque frame observée en JPEG
         // (analyse de grounding des tests automatisés).
-        if let Ok(dir) = std::env::var("ALBERTBOT_DUMP_FRAMES") {
+        let dump_dir = std::env::var("ALBERTBOT_DUMP_FRAMES")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let c = crate::config::get().dump_frames;
+                (!c.is_empty()).then_some(c)
+            });
+        if let Some(dir) = dump_dir {
             let name = match window_id {
                 Some(w) => format!("f{gen}_win{w}.jpg", gen = frame_gen, w = window_id.unwrap()),
                 None => format!("f{gen}_out{o}.jpg", gen = frame_gen, o = output),
@@ -242,7 +249,9 @@ impl Desktop {
                 break;
             }
             if idx > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(ACTION_GAP_MS));
+                std::thread::sleep(std::time::Duration::from_millis(
+                    crate::config::get().action_gap_ms
+                ));
             }
             match action {
                 Action::Click { x, y, button } => {

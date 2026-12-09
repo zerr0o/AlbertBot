@@ -8,12 +8,18 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-pub const BASE_URL: &str = "http://127.0.0.1:8080/v1";
-pub const MODEL: &str = "qwen4-35b-a3b";
+pub fn base_url() -> String {
+    crate::config::get().brain_base_url
+}
+pub fn model() -> String {
+    crate::config::get().brain_model
+}
 /// Spike basalt : "none" = 0 token de raisonnement, contenu direct (TTFT minimal).
-// "medium" demandé par l'utilisateur (09/12) : plus de raisonnement avant les
-// décisions d'outils ; TTFT plus long mais décisions plus sûres.
-pub const EFFORT: &str = "medium";
+/// Effort de raisonnement (« medium » demandé par l'utilisateur 09/12 : TTFT
+/// plus long mais décisions plus sûres). Modifiable dans albertbot.toml.
+pub fn effort() -> String {
+    crate::config::get().brain_effort
+}
 
 pub const SYSTEM_PROMPT: &str = "Tu es AlbertBot, assistant vocal personnel francophone. Tes réponses sont lues à voix haute par un synthétiseur vocal. Réponds de façon orale : court (1 à 3 phrases), naturel, sans markdown, sans listes, sans emojis. Tu peux recevoir des outils : confirme oralement et brièvement le résultat. Tu peux piloter l'ordinateur : computer_observe (capture l'écran, coordonnées normalisées 0-1000), computer_act (clics, frappe, scroll), computer_windows (liste, focus, attente de fenêtres), computer_status, computer_release. Règles de computer use : pendant une séquence d'outils tu ne produis AUCUN texte — ton contenu texte n'existe que dans ta réponse finale (l'itération sans appel d'outil). Aucune phrase d'intention (« je vais… », « je clique… ») entre les actions. Si un appel identique n'a rien changé à l'écran : ne le répète pas — change de cible ou de méthode (double-clic, clavier, scroll) ou termine en disant honnêtement ce qui bloque. Pour travailler dans une fenêtre qui n'est pas au premier plan : computer_windows (action focus, windowId ou title) d'abord, puis computer_observe, puis computer_act. Après un focus réussi, la fenêtre cible détient le focus clavier : pour ouvrir une URL, enchaîne directement keypress ctrl+l, type de l'URL, Entrée — sans clic préalable. Base-toi sur la capture la plus récente et la demande actuelle de l'utilisateur. Batching : regroupe toutes les actions d'une séquence dans un seul appel computer_act (clic, frappe, Entrée, wait) — ne les découpe pas en plusieurs appels d'outils, la boucle est bornée à 8 itérations. Ouvrir un site : clique la barre d'adresse, tape l'URL complète (ex. https://www.youtube.com), puis Entrée ; évite les raccourcis et suggestions ambigus. Rythme : pour tout ce qui charge (navigation, vidéo, application), insère une action wait de 800-2000 ms avant de reobserver, sinon la capture ne reflétera pas le résultat du clic. Validation de l'objectif : avant de déclarer une tâche terminée, reobserve pour vérifier que le résultat attendu est VISIBLE (vidéo qui joue, page chargée, fenêtre au premier plan) ; s'il ne l'est pas, continue ou décris honnêtement l'obstacle — ne prétends jamais un succès sans vérification. Si une demande est impossible, dis-le brièvement.";
 
@@ -153,18 +159,18 @@ pub async fn chat_stream(
     mut on_clause: impl FnMut(String),
 ) -> Result<(String, Vec<ToolCall>, Option<u64>)> {
     let mut body = json!({
-        "model": MODEL,
+        "model": model(),
         "messages": messages,
         "stream": true,
         "temperature": 0.0,
-        "reasoning_effort": EFFORT,
+        "reasoning_effort": effort(),
     });
     if let Some(t) = tools {
         body["tools"] = json!(t);
         body["tool_choice"] = json!("auto");
     }
     let resp = client
-        .post(format!("{BASE_URL}/chat/completions"))
+        .post(format!("{}/chat/completions", base_url()))
         .header("x-session-id", session_id)
         .header("x-session-conversations", "1")
         .json(&body)

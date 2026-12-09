@@ -458,7 +458,7 @@ async fn run_turn(
     let schemas = reg.schemas();
 
     /// Limite de sécurité : itérations d'outils par tour (au-delà, réponse orale forcée).
-    const MAX_TOOL_ITERS: u32 = 8;
+    let max_iters = crate::config::get().max_tool_iters;
     let mut last_sig: Option<(String, String)> = None;
     let mut replied = false; // vrai seulement si un tour s'est fini par une réponse orale
     let first_tok = Arc::new(AtomicBool::new(true));
@@ -468,7 +468,7 @@ async fn run_turn(
     let mut pt_last: Option<u64> = None;
     let mut tools_used: Vec<String> = Vec::new();
 
-    for iter in 0..=MAX_TOOL_ITERS {
+    for iter in 0..=max_iters {
         // contexto de travail : seule la dernière capture compte (les frames
         // périmées sont invalidées par act — les images anciennes n'ont plus d'usage).
         llm::prune_images(&mut messages, 1);

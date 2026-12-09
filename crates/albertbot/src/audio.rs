@@ -93,7 +93,7 @@ pub fn start() -> Result<Audio> {
         recording: false,
         preroll: VecDeque::new(),
         capture: Vec::new(),
-        preroll_cap: (0.48 * native_rate as f64) as usize,
+        preroll_cap: (crate::config::get().preroll_s * native_rate as f64) as usize,
     }));
 
     // Config appareil (peut être stéréo) ; déinterleave manuel dans le callback :
