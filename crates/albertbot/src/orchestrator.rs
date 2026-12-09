@@ -3,12 +3,12 @@
 //! Barge-in : nouvel appui PTT pendant Réflexion/Parole = annulation immédiate
 //! (generation++, sidecar.cancel, file de lecture vidée, tâche de tour abortée).
 //! Échap : pareil sans relancer d'enregistrement.
-use super::{audio, hud, latency, llm, sidecar, stt};
+use super::{audio, hud, latency, llm, sidecar, stt, tools};
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{json, Value};
 use spike_io::ptt::{MouseButton, PttConfig, PtEvent};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +39,8 @@ pub struct Deps {
     pub app_tx: Sender<hud::AppMsg>,
     pub lat: Arc<latency::LatencyLog>,
     pub stt_model_dir: std::path::PathBuf,
+    /// Historique de conversation (fenêtre glissante ~64K tokens) — partagé entre tours.
+    pub history: Arc<Mutex<Vec<Value>>>,
 }
 
 fn status(app_tx: &Sender<hud::AppMsg>, text: &str, detail: &str, accent: [f32; 3]) {
@@ -92,6 +94,7 @@ fn stop_and_turn(
         app_tx: deps.app_tx.clone(),
         lat: deps.lat.clone(),
         stt_model_dir: deps.stt_model_dir.clone(),
+        history: deps.history.clone(),
     };
     let turn_stt = stt.clone();
     let turn_gen = generation.clone();
@@ -100,8 +103,9 @@ fn stop_and_turn(
     let turn_sidecar = t_ctx.sidecar.clone();
     let turn_app_tx = t_ctx.app_tx.clone();
     let turn_lat = t_ctx.lat.clone();
+    let turn_history = t_ctx.history.clone();
     *turn_task = Some(tokio::spawn(async move {
-        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session).await;
+        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session, turn_history).await;
     }));
     let _ = t_ctx; // t_ctx consommé par les clones ci-dessus
 }
@@ -304,6 +308,7 @@ async fn run_turn(
     lat: Arc<latency::LatencyLog>,
     client: reqwest::Client,
     session_id: String,
+    history: Arc<Mutex<Vec<Value>>>,
 ) {
     let cancelled = || generation.load(Ordering::Relaxed) != my_gen;
 
@@ -335,53 +340,128 @@ async fn run_turn(
         return;
     }
 
-    // ---- Cerveau (streaming) -> clauses -> sidecar piper ----
-    let mut first_tok = true;
+    // ---- Cerveau : historique glissant + boucle d'outils (phase 2) ----
+    {
+        let mut h = history.lock().expect("history");
+        if h.is_empty() {
+            h.push(json!({ "role": "system", "content": llm::SYSTEM_PROMPT }));
+        }
+        // Nettoyage post-barge-in : un tour interrompu (abort()) n'a jamais récrit
+        // sa réponse — retirer les messages user dangling en fin d'historique.
+        while h.len() > 1
+            && h.last().and_then(|v| v.get("role")).and_then(|r| r.as_str()) == Some("user")
+        {
+            h.pop();
+        }
+        h.push(json!({ "role": "user", "content": text }));
+        llm::trim_history(&mut h);
+    }
+    let mut messages: Vec<Value> = history.lock().expect("history").clone();
+    let base_len = messages.len();
+    let reg = tools::Registry::new();
+    let schemas = reg.schemas();
+
+    /// Limite de sécurité : itérations d'outils par tour (au-delà, réponse orale forcée).
+    const MAX_TOOL_ITERS: u32 = 8;
+    let first_tok = Arc::new(AtomicBool::new(true));
+    let first_clause = Arc::new(AtomicBool::new(true));
     let has_sidecar = sidecar.is_some();
-    let sc_for_clause = sidecar.clone();
-    let lat_for_clause = lat.clone();
-    let app_tx_for_clause = app_tx.clone();
-    let mut first_clause = true;
-    let llm_res = llm::stream_reply(
-        &client,
-        &session_id,
-        &text,
-        generation.clone(),
-        my_gen,
-        || {
-            if first_tok {
-                first_tok = false;
-                lat.event("llm_first_token", json!({ "ms": t0.elapsed().as_millis() }));
-            }
-        },
-        move |clause: String| {
-            if first_clause {
-                first_clause = false;
-                lat_for_clause.event("llm_first_clause", json!({ "ms": t0.elapsed().as_millis() }));
-            }
-            let clean = llm::clean_for_tts(&clause);
-            if clean.is_empty() {
+    let mut final_content = String::new();
+    let mut pt_last: Option<u64> = None;
+    let mut tools_used: Vec<String> = Vec::new();
+
+    for iter in 0..=MAX_TOOL_ITERS {
+        let with_tools = iter < MAX_TOOL_ITERS;
+        let sc_for_clause = sidecar.clone();
+        let lat_tok = lat.clone();
+        let lat_clause = lat.clone();
+        let app_tx_for_clause = app_tx.clone();
+        let ft = first_tok.clone();
+        let fc = first_clause.clone();
+        let res = llm::chat_stream(
+            &client,
+            &session_id,
+            &messages,
+            if with_tools { Some(schemas.as_slice()) } else { None },
+            generation.clone(),
+            my_gen,
+            move || {
+                if ft.swap(false, Ordering::Relaxed) {
+                    lat_tok.event("llm_first_token", json!({ "ms": t0.elapsed().as_millis() }));
+                }
+            },
+            move |clause: String| {
+                if fc.swap(false, Ordering::Relaxed) {
+                    lat_clause.event("llm_first_clause", json!({ "ms": t0.elapsed().as_millis() }));
+                }
+                let clean = llm::clean_for_tts(&clause);
+                if clean.is_empty() {
+                    return;
+                }
+                if let Some(sc) = &sc_for_clause {
+                    sc.send(&clean);
+                }
+                let detail: String = clean.chars().take(90).collect();
+                status(&app_tx_for_clause, "réflexion", &detail, AMBER);
+            },
+        )
+        .await;
+        let (content, calls, pt) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[llm] erreur : {e:#}");
+                lat.event("llm_error", json!({ "err": e.to_string() }));
+                if !cancelled() {
+                    status(&app_tx, "prêt", "erreur cerveau — voir console", GRAY);
+                }
                 return;
             }
-            if let Some(sc) = &sc_for_clause {
-                sc.send(&clean);
-            }
-            let detail: String = clean.chars().take(90).collect();
-            status(&app_tx_for_clause, "réflexion", &detail, AMBER);
-        },
-    )
-    .await;
-    lat.event("llm_end", json!({ "ms": t0.elapsed().as_millis() }));
-    if let Err(e) = llm_res {
-        eprintln!("[llm] erreur : {e:#}");
-        lat.event("llm_error", json!({ "err": e.to_string() }));
-        if !cancelled() {
-            status(&app_tx, "prêt", "erreur cerveau — voir console", GRAY);
+        };
+        final_content = content;
+        pt_last = pt;
+        if calls.is_empty() {
+            break;
         }
-        return;
+        lat.event(
+            "llm_tool_calls",
+            json!({ "iter": iter, "names": calls.iter().map(|c| &c.name).collect::<Vec<_>>() }),
+        );
+        messages.push(json!({
+            "role": "assistant",
+            "content": if final_content.is_empty() { Value::Null } else { Value::String(final_content.clone()) },
+            "tool_calls": calls.iter().map(|c| json!({
+                "id": c.id, "type": "function",
+                "function": { "name": c.name, "arguments": c.arguments }
+            })).collect::<Vec<_>>()
+        }));
+        for c in &calls {
+            status(&app_tx, "outil", &c.name, AMBER);
+            tools_used.push(c.name.clone());
+            let args: Value = serde_json::from_str(&c.arguments).unwrap_or(json!({}));
+            let out = reg.execute(&c.name, args);
+            lat.event("tool_exec", json!({ "name": c.name, "ok": out.is_ok() }));
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": c.id,
+                "content": out.unwrap_or_else(|e| format!("erreur outil : {e}"))
+            }));
+        }
     }
+    lat.event("llm_end", json!({
+        "ms": t0.elapsed().as_millis(),
+        "prompt_tokens": pt_last,
+        "tools": tools_used,
+    }));
     if cancelled() {
         return;
+    }
+    // Réécriture de l'historique : messages ajoutés pendant la boucle + réponse finale.
+    {
+        let mut h = history.lock().expect("history");
+        h.extend(messages[base_len..].iter().cloned());
+        if !final_content.trim().is_empty() {
+            h.push(json!({ "role": "assistant", "content": final_content }));
+        }
     }
     // Sans sidecar (pas de voix) : la transition Parole n'aurait jamais lieu -> prêt direct.
     if !has_sidecar {

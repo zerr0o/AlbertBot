@@ -9,6 +9,7 @@ mod llm;
 mod orchestrator;
 mod sidecar;
 mod stt;
+mod tools;
 
 use std::sync::Arc;
 
@@ -71,6 +72,7 @@ fn main() -> anyhow::Result<()> {
         app_tx: app_tx.clone(),
         lat: lat.clone(),
         stt_model_dir: root.join("models").join("parakeet"),
+        history: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
 
     // Runtime tokio : orchestrateur (le thread principal gardera la HUD gpui).

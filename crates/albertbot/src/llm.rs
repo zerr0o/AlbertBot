@@ -1,7 +1,7 @@
 //! Cerveau : basalt local (API OpenAI-compatible, SSE). Contrat Phase 0 mesuré :
 //! en-têtes x-session-id + x-session-conversations: 1 ; reasoning_effort top-level ;
-//! TTFT chaud 81-114 ms. ponytail: tour unique sans historique — ajouter la mémoire
-//! de conversation quand un scénario multi-tons le demande vraiment.
+//! TTFT chaud 81-114 ms. Historique de conversation : fenêtre glissante
+//! (~64K tokens, choix utilisateur 09/12/2026 ; basalt n_ctx = 262144).
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ pub const MODEL: &str = "qwen4-35b-a3b";
 /// Spike basalt : "none" = 0 token de raisonnement, contenu direct (TTFT minimal).
 pub const EFFORT: &str = "none";
 
-pub const SYSTEM_PROMPT: &str = "Tu es AlbertBot, assistant vocal personnel francophone. Tes réponses sont lues à voix haute par un synthétiseur vocal. Réponds de façon orale : court (1 à 3 phrases), naturel, sans markdown, sans listes, sans emojis. Si une demande est impossible ou hors de portée, dis-le brièvement. Mode MVP : ni outils, ni vision, ni contrôle de l'ordinateur pour l'instant.";
+pub const SYSTEM_PROMPT: &str = "Tu es AlbertBot, assistant vocal personnel francophone. Tes réponses sont lues à voix haute par un synthétiseur vocal. Réponds de façon orale : court (1 à 3 phrases), naturel, sans markdown, sans listes, sans emojis. Tu peux recevoir des outils : quand tu en utilises un, confirme oralement et brièvement le résultat. Si une demande est impossible, dis-le brièvement.";
 
 /// Chunker de première clause (PLAN phase 1) : coupure sur . ! ? …, ou sur , ; :
 /// dès 8 mots, ou coupe dure à 260 octets. Le premier fragment part vers le TTS au
@@ -84,28 +84,82 @@ pub fn clean_for_tts(s: &str) -> String {
         .join(" ")
 }
 
-/// Stream une réponse. `on_token` appelé à chaque delta (l'appelant ne journalise que
-/// le premier) ; `on_clause` appelé par clause complétée. Annulation : si
-/// `generation.load() != my_gen`, retour silencieux (barge-in / Échap).
-pub async fn stream_reply(
+/// Appel d'outil renvoyé par le cerveau (format OpenAI streaming).
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Budget de contexte glissant : ~64K tokens (choix utilisateur 09/12/2026 ;
+/// basalt n_ctx = 262144, marge confortable). ponytail: estimation par caractères
+/// (FR ~ 3 caractères/token, +4 par message) — l'usage.prompt_tokens de l'API donne
+/// la mesure exacte (journalisé en diagnostic, pas encore utilisé pour la coupe).
+pub const CONTEXT_BUDGET_TOKENS: u64 = 64_000;
+
+/// Fenêtre glissante : conserve le system prompt, retire les échanges les plus
+/// anciens (user + assistant/tool suivants) tant que l'estimation dépasse le budget.
+pub fn trim_history(h: &mut Vec<Value>) {
+    let budget_chars = CONTEXT_BUDGET_TOKENS * 3;
+    let est = |v: &Value| -> u64 {
+        let chars = match v.get("content") {
+            Some(Value::String(s)) => s.chars().count() as u64,
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .map(|p| match p.get("text").and_then(|t| t.as_str()) {
+                    Some(t) => t.chars().count() as u64,
+                    None => 930, // image ~ 930 tokens (spike basalt)
+                })
+                .sum::<u64>(),
+            _ => 0,
+        };
+        chars / 3 + 4
+    };
+    let total: u64 = h.iter().map(est).sum();
+    if total <= budget_chars {
+        return;
+    }
+    let user_idx: Vec<usize> = h
+        .iter()
+        .enumerate()
+        .filter(|(i, v)| *i > 0 && v.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .map(|(i, _)| i)
+        .collect();
+    if user_idx.is_empty() {
+        return;
+    }
+    let first = user_idx[0];
+    let end = user_idx.get(1).copied().unwrap_or(h.len());
+    h.drain(first..end);
+}
+
+/// Stream une réponse depuis l'historique `messages` (format OpenAI). `on_token`
+/// appelé à chaque delta (l'appelant ne journalise que le premier) ; `on_clause`
+/// appelé par clause complétée. Annulation : si `generation.load() != my_gen`,
+/// retour silencieux (barge-in / Échap). Renvoie (contenu prononcé, tool calls,
+/// usage.prompt_tokens).
+pub async fn chat_stream(
     client: &reqwest::Client,
     session_id: &str,
-    user_text: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
     generation: Arc<AtomicU64>,
     my_gen: u64,
     mut on_token: impl FnMut(),
     mut on_clause: impl FnMut(String),
-) -> Result<()> {
-    let body = json!({
+) -> Result<(String, Vec<ToolCall>, Option<u64>)> {
+    let mut body = json!({
         "model": MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_text},
-        ],
+        "messages": messages,
         "stream": true,
         "temperature": 0.0,
         "reasoning_effort": EFFORT,
     });
+    if let Some(t) = tools {
+        body["tools"] = json!(t);
+        body["tool_choice"] = json!("auto");
+    }
     let resp = client
         .post(format!("{BASE_URL}/chat/completions"))
         .header("x-session-id", session_id)
@@ -120,10 +174,14 @@ pub async fn stream_reply(
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     let mut chunker = Chunker::default();
+    let mut full = String::new();
+    // (index, id, name, arguments) — les deltas s'accumulent par index.
+    let mut tcs: Vec<(usize, String, String, String)> = Vec::new();
+    let mut prompt_tokens: Option<u64> = None;
     let mut done = false;
     while let Some(chunk) = stream.next().await {
         if generation.load(Ordering::Relaxed) != my_gen {
-            return Ok(()); // annulé (barge-in / Échap)
+            return Ok((full, Vec::new(), prompt_tokens)); // annulé (barge-in / Échap)
         }
         let chunk = chunk.context("flux basalt")?;
         buf.push_str(&String::from_utf8_lossy(&chunk));
@@ -136,16 +194,37 @@ pub async fn stream_reply(
                     break;
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    if let Some(content) = v["choices"][0]["delta"]["content"].as_str() {
-                        on_token();
-                        for clause in chunker.push(content) {
-                            on_clause(clause);
+                    let delta = &v["choices"][0]["delta"];
+                    if let Some(content) = delta["content"].as_str() {
+                        if !content.is_empty() {
+                            on_token();
+                            full.push_str(content);
+                            for clause in chunker.push(content) {
+                                on_clause(clause);
+                            }
                         }
                     }
+                    if let Some(arr) = delta["tool_calls"].as_array() {
+                        for tc in arr {
+                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                            while tcs.len() <= idx {
+                                tcs.push((tcs.len(), String::new(), String::new(), String::new()));
+                            }
+                            if let Some(id) = tc["id"].as_str() {
+                                tcs[idx].1.push_str(id);
+                            }
+                            if let Some(n) = tc["function"]["name"].as_str() {
+                                tcs[idx].2.push_str(n);
+                            }
+                            if let Some(a) = tc["function"]["arguments"].as_str() {
+                                tcs[idx].3.push_str(a);
+                            }
+                        }
+                    }
+                    if let Some(pt) = v["usage"]["prompt_tokens"].as_u64() {
+                        prompt_tokens = Some(pt);
+                    }
                 }
-            }
-            if done {
-                break;
             }
         }
         if done {
@@ -155,5 +234,14 @@ pub async fn stream_reply(
     for clause in chunker.flush() {
         on_clause(clause);
     }
-    Ok(())
+    let calls = tcs
+        .into_iter()
+        .filter(|(_, _, name, _)| !name.is_empty())
+        .map(|(_, id, name, args)| ToolCall {
+            id,
+            name,
+            arguments: args,
+        })
+        .collect();
+    Ok((full, calls, prompt_tokens))
 }
