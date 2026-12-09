@@ -3,7 +3,7 @@
 //! Barge-in : nouvel appui PTT pendant Réflexion/Parole = annulation immédiate
 //! (generation++, sidecar.cancel, file de lecture vidée, tâche de tour abortée).
 //! Échap : pareil sans relancer d'enregistrement.
-use super::{audio, hud, latency, llm, sidecar, stt, tools};
+use super::{audio, desktop, hud, latency, llm, sidecar, stt, tools};
 use anyhow::Result;
 use serde_json::{json, Value};
 use spike_io::ptt::{MouseButton, PttConfig, PtEvent};
@@ -41,6 +41,8 @@ pub struct Deps {
     pub stt_model_dir: std::path::PathBuf,
     /// Historique de conversation (fenêtre glissante ~64K tokens) — partagé entre tours.
     pub history: Arc<Mutex<Vec<Value>>>,
+    /// Computer use : bail mono-détenteur partagé (leases, frames, inputs).
+    pub desktop: Arc<desktop::Desktop>,
 }
 
 fn status(app_tx: &Sender<hud::AppMsg>, text: &str, detail: &str, accent: [f32; 3]) {
@@ -95,6 +97,7 @@ fn stop_and_turn(
         lat: deps.lat.clone(),
         stt_model_dir: deps.stt_model_dir.clone(),
         history: deps.history.clone(),
+        desktop: deps.desktop.clone(),
     };
     let turn_stt = stt.clone();
     let turn_gen = generation.clone();
@@ -104,8 +107,9 @@ fn stop_and_turn(
     let turn_app_tx = t_ctx.app_tx.clone();
     let turn_lat = t_ctx.lat.clone();
     let turn_history = t_ctx.history.clone();
+    let turn_desktop = t_ctx.desktop.clone();
     *turn_task = Some(tokio::spawn(async move {
-        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session, turn_history).await;
+        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session, turn_history, turn_desktop).await;
     }));
     let _ = t_ctx; // t_ctx consommé par les clones ci-dessus
 }
@@ -128,6 +132,7 @@ fn start_listening(
         if let Some(t) = turn_task.take() {
             t.abort();
         }
+        deps.desktop.release(); // relâche les inputs tenus (abort = pas de cleanup dans la tâche)
         deps.lat.event("barge_in", json!({ "from": what }));
     }
     *turn_t0 = Instant::now();
@@ -246,6 +251,7 @@ pub async fn run(deps: Deps) -> Result<()> {
                             if let Some(t) = turn_task.take() {
                                 t.abort();
                             }
+                            deps.desktop.release();
                             down_keys.clear();
                             down_buttons.clear();
                             {
@@ -293,6 +299,7 @@ pub async fn run(deps: Deps) -> Result<()> {
     if let Some(t) = turn_task {
         t.abort();
     }
+    deps.desktop.release();
     deps.lat.event("orch_stop", json!({}));
     Ok(())
 }
@@ -309,6 +316,7 @@ async fn run_turn(
     client: reqwest::Client,
     session_id: String,
     history: Arc<Mutex<Vec<Value>>>,
+    desktop: Arc<desktop::Desktop>,
 ) {
     let cancelled = || generation.load(Ordering::Relaxed) != my_gen;
 
@@ -355,10 +363,12 @@ async fn run_turn(
         }
         h.push(json!({ "role": "user", "content": text }));
         llm::trim_history(&mut h);
+        // Frontière de tour : une seule capture récente dans l'historique (spec §4).
+        llm::prune_images(&mut h, 1);
     }
     let mut messages: Vec<Value> = history.lock().expect("history").clone();
     let base_len = messages.len();
-    let reg = tools::Registry::new();
+    let reg = tools::Registry::new(desktop.clone());
     let schemas = reg.schemas();
 
     /// Limite de sécurité : itérations d'outils par tour (au-delà, réponse orale forcée).
@@ -371,6 +381,9 @@ async fn run_turn(
     let mut tools_used: Vec<String> = Vec::new();
 
     for iter in 0..=MAX_TOOL_ITERS {
+        // contexto de travail : seule la dernière capture compte (les frames
+        // périmées sont invalidées par act — les images anciennes n'ont plus d'usage).
+        llm::prune_images(&mut messages, 1);
         let with_tools = iter < MAX_TOOL_ITERS;
         let sc_for_clause = sidecar.clone();
         let lat_tok = lat.clone();
@@ -434,18 +447,43 @@ async fn run_turn(
                 "function": { "name": c.name, "arguments": c.arguments }
             })).collect::<Vec<_>>()
         }));
+        // Deux temps : TOUS les résultats role:"tool" d'abord, PUIS les images
+        // user (ordre OpenAI valide quand un batch contient plusieurs tool_calls).
+        let mut tool_msgs: Vec<Value> = Vec::with_capacity(calls.len());
+        let mut img_msgs: Vec<Value> = Vec::new();
         for c in &calls {
             status(&app_tx, "outil", &c.name, AMBER);
             tools_used.push(c.name.clone());
             let args: Value = serde_json::from_str(&c.arguments).unwrap_or(json!({}));
-            let out = reg.execute(&c.name, args);
-            lat.event("tool_exec", json!({ "name": c.name, "ok": out.is_ok() }));
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": c.id,
-                "content": out.unwrap_or_else(|e| format!("erreur outil : {e}"))
-            }));
+            match reg.execute(&c.name, args) {
+                Ok(tools::ToolOutput::Text(t)) => {
+                    lat.event("tool_exec", json!({ "name": c.name, "ok": true }));
+                    tool_msgs.push(json!({ "role": "tool", "tool_call_id": c.id, "content": t }));
+                }
+                Ok(tools::ToolOutput::TextWithImage(t, b64)) => {
+                    lat.event("tool_exec", json!({ "name": c.name, "ok": true, "image": true }));
+                    tool_msgs.push(json!({ "role": "tool", "tool_call_id": c.id, "content": t }));
+                    // Les messages role:"tool" ne portent pas d'images (OpenAI) :
+                    // l'écran part en message user image_url (basalt OK, ~930 tokens).
+                    img_msgs.push(json!({
+                        "role": "user",
+                        "content": [
+                            { "type": "text", "text": "[capture d'écran]" },
+                            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
+                        ]
+                    }));
+                }
+                Err(e) => {
+                    lat.event("tool_exec", json!({ "name": c.name, "ok": false, "err": e.to_string() }));
+                    tool_msgs.push(json!({
+                        "role": "tool", "tool_call_id": c.id,
+                        "content": format!("erreur outil : {e}")
+                    }));
+                }
+            }
         }
+        messages.extend(tool_msgs);
+        messages.extend(img_msgs);
     }
     lat.event("llm_end", json!({
         "ms": t0.elapsed().as_millis(),

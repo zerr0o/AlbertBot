@@ -48,10 +48,12 @@ name = "albertbot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "cpal",
  "futures",
  "gpui",
+ "image",
  "parakeet-rs",
  "raw-window-handle",
  "reqwest",

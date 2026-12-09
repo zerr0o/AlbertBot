@@ -13,7 +13,8 @@ pub const MODEL: &str = "qwen4-35b-a3b";
 /// Spike basalt : "none" = 0 token de raisonnement, contenu direct (TTFT minimal).
 pub const EFFORT: &str = "none";
 
-pub const SYSTEM_PROMPT: &str = "Tu es AlbertBot, assistant vocal personnel francophone. Tes réponses sont lues à voix haute par un synthétiseur vocal. Réponds de façon orale : court (1 à 3 phrases), naturel, sans markdown, sans listes, sans emojis. Tu peux recevoir des outils : quand tu en utilises un, confirme oralement et brièvement le résultat. Si une demande est impossible, dis-le brièvement.";
+pub const SYSTEM_PROMPT: &str = "Tu es AlbertBot, assistant vocal personnel francophone. Tes réponses sont lues à voix haute par un synthétiseur vocal. Réponds de façon orale : court (1 à 3 phrases), naturel, sans markdown, sans listes, sans emojis. Tu peux recevoir des outils : confirme oralement et brièvement le résultat. Tu peux piloter l'ordinateur : computer_observe (capture l'écran, coordonnées normalisées 0-1000), computer_act (clics, frappe, scroll), computer_windows (liste, focus, attente de fenêtres), computer_status, computer_release. Règles de computer use : une seule phrase courte avant de lancer une séquence d'actions, puis exécute la séquence SANS commenter chaque étape, puis une phrase de résultat final — jamais de narration entre les actions. Pour travailler dans une fenêtre qui n'est pas au premier plan : computer_windows (action focus, windowId ou title) d'abord, puis computer_observe, puis computer_act. Base-toi sur la capture la plus récente et la demande actuelle de l'utilisateur. Si une demande est impossible, dis-le brièvement.";
+
 
 /// Chunker de première clause (PLAN phase 1) : coupure sur . ! ? …, ou sur , ; :
 /// dès 8 mots, ou coupe dure à 260 octets. Le premier fragment part vers le TTS au
@@ -244,4 +245,37 @@ pub async fn chat_stream(
         })
         .collect();
     Ok((full, calls, prompt_tokens))
+}
+
+/// Élagage des captures d'écran (port-spec §4 : « élagage des images à une
+/// frontière de tour, garder 1-2 images ») : ne conserve que les `keep` derniers
+/// messages user contenant une image_url. Les captures périmées sont inutiles
+/// (act invalide toutes les frames) et gonflent le prompt — ~930 tokens/image,
+/// TTFT mesuré à 30 s sur un historique de 43K tokens (09/12/2026).
+pub fn prune_images(messages: &mut Vec<Value>, keep: usize) {
+    let mut img_idx: Vec<usize> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+            if arr
+                .iter()
+                .any(|p| p.get("type").and_then(|v| v.as_str()) == Some("image_url"))
+            {
+                img_idx.push(i);
+            }
+        }
+    }
+    if img_idx.len() <= keep {
+        return;
+    }
+    let cut: std::collections::HashSet<usize> =
+        img_idx[..img_idx.len() - keep].iter().copied().collect();
+    let mut i = 0usize;
+    messages.retain(|_| {
+        let keep_it = !cut.contains(&i);
+        i += 1;
+        keep_it
+    });
 }

@@ -3,6 +3,7 @@
 //! -> sidecar piper (voix FR) -> lecture cpal -> HUD gpui. Barge-in par PTT, Échap stop.
 //! Journal de latence JSONL : logs/albertbot-latency.jsonl.
 mod audio;
+mod desktop;
 mod hud;
 mod latency;
 mod llm;
@@ -30,7 +31,33 @@ fn repo_root() -> anyhow::Result<std::path::PathBuf> {
 }
 
 fn main() -> anyhow::Result<()> {
-    println!("[albertbot] boucle vocale MVP (Phase 1)");
+    // Awareness DPI per-monitor v2 AVANT toute fenêtre : sans ça, les coordonnées
+    // physiques DXGI divergent des coordonnées logiques virtualisées (échelle 125 %).
+    // Premier appel gagnant — si gpui pose la même valeur après, c'est un no-op.
+    #[cfg(windows)]
+    unsafe {
+        windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+    }
+    .ok();
+    // ponytail: escape hatch de debug — capture unique sans UI (diagnostic DXGI/nudge).
+    if std::env::args().any(|a| a == "--capture-test") {
+        let d = desktop::Desktop::new();
+        std::thread::sleep(std::time::Duration::from_millis(300)); // laisse le thread nudge s'installer
+        match d.observe(desktop::ObserveScope::Fullscreen { output: None, region: None, max_width: 1280 }) {
+            Ok(f) => {
+                std::fs::write("../../target/capture_test.jpg", &f.jpeg).ok();
+                println!(
+                    "CAPTURE OK {}x{} jpeg={}o base64={}o frame={}",
+                    f.meta.width, f.meta.height, f.jpeg.len(), f.base64.len(), f.meta.frame_id
+                );
+            }
+            Err(e) => println!("CAPTURE ÉCHEC {e:#}"),
+        }
+        return Ok(());
+    }
+    println!("[albertbot] boucle vocale (Phase 2)");
     let root = repo_root().context("détermination de la racine")?;
     println!("[albertbot] racine projet : {}", root.display());
 
@@ -73,6 +100,7 @@ fn main() -> anyhow::Result<()> {
         lat: lat.clone(),
         stt_model_dir: root.join("models").join("parakeet"),
         history: Arc::new(std::sync::Mutex::new(Vec::new())),
+        desktop: desktop::Desktop::new(),
     };
 
     // Runtime tokio : orchestrateur (le thread principal gardera la HUD gpui).
