@@ -1,14 +1,25 @@
 //! Texte destiné à la voix : découpe en clauses, nettoyage, lecture d'un oui/non.
 
-/// Découpe un flux de tokens en clauses prononçables. Coupe sur `. ! ? …`, sur
-/// `, ; :` dès 8 mots, ou de force à 260 octets. La première clause part vers
-/// la synthèse au plus tôt : c'est elle qui fixe le délai du premier mot audible.
+/// Découpe un flux de tokens en clauses prononçables. Chaque clause est
+/// synthétisée à part : une coupe mal placée s'entend (intonation de fin de
+/// phrase, pause). Règles :
+/// - fin de phrase (`. ! ? …`) seulement si une espace suit, donc pas dans
+///   « 3.14 », « exemple.com » ni après une initiale (« M. ») ;
+/// - virgule, point-virgule ou deux-points seulement après assez de mots :
+///   peu pour la toute première clause (le premier mot audible doit partir
+///   vite), beaucoup ensuite (une phrase entière sonne mieux) ;
+/// - coupe de force à 260 octets.
 #[derive(Default)]
 pub struct Chunker {
     buf: String,
+    /// La première clause est déjà partie.
+    started: bool,
 }
 
 const HARD_CUT: usize = 260;
+/// Mots avant une virgule pour couper : première clause, puis les suivantes.
+const SOFT_WORDS_FIRST: usize = 3;
+const SOFT_WORDS_NEXT: usize = 12;
 
 impl Chunker {
     pub fn push(&mut self, token: &str) -> Vec<String> {
@@ -18,6 +29,7 @@ impl Chunker {
             let clause = self.buf[..cut].trim().to_string();
             self.buf.drain(..cut);
             if !clause.is_empty() {
+                self.started = true;
                 out.push(clause);
             }
         }
@@ -25,12 +37,19 @@ impl Chunker {
     }
 
     fn next_cut(&self) -> Option<usize> {
-        let words = self.buf.split_whitespace().count();
+        let soft_words = if self.started { SOFT_WORDS_NEXT } else { SOFT_WORDS_FIRST };
         for (i, ch) in self.buf.char_indices() {
-            let strong = matches!(ch, '.' | '!' | '?' | '…');
-            let soft = matches!(ch, ',' | ';' | ':');
-            if strong || (soft && words >= 8) {
-                return Some(i + ch.len_utf8());
+            let end = i + ch.len_utf8();
+            // Il faut voir le caractère suivant : sans lui, « 3. » pourrait être « 3.14 ».
+            if !self.buf[end..].starts_with(char::is_whitespace) {
+                continue;
+            }
+            let before = &self.buf[..i];
+            let last_word = before.split_whitespace().next_back().unwrap_or_default();
+            let strong = matches!(ch, '.' | '!' | '?' | '…') && !(ch == '.' && last_word.chars().count() == 1);
+            let soft = matches!(ch, ',' | ';' | ':') && before.split_whitespace().count() >= soft_words;
+            if strong || soft {
+                return Some(end);
             }
         }
         if self.buf.len() <= HARD_CUT {
@@ -115,21 +134,32 @@ pub fn phrase_ended(samples: &[f32], rate: u32, silence_ms: u64) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn first_clause_leaves_at_strong_punctuation() {
+    fn clauses(text: &str) -> Vec<String> {
         let mut c = Chunker::default();
-        assert!(c.push("Bonjour").is_empty());
-        assert_eq!(c.push(" à tous. Ensuite"), vec!["Bonjour à tous."]);
-        assert_eq!(c.flush().as_deref(), Some("Ensuite"));
-        assert_eq!(c.flush(), None);
+        // Flux par petits fragments, comme un modèle en streaming.
+        let chars: Vec<char> = text.chars().collect();
+        let mut out: Vec<String> = chars.chunks(3).flat_map(|t| c.push(&t.iter().collect::<String>())).collect();
+        out.extend(c.flush());
+        out
     }
 
     #[test]
-    fn comma_cuts_only_after_eight_words() {
-        let mut c = Chunker::default();
-        assert!(c.push("Oui, bien sûr").is_empty());
-        let out = c.push(" je peux le faire tout de suite, sans problème");
-        assert_eq!(out, vec!["Oui,", "bien sûr je peux le faire tout de suite,"]);
+    fn sentences_are_cut_at_their_end_only() {
+        assert_eq!(clauses("Bonjour à tous. Ensuite"), ["Bonjour à tous.", "Ensuite"]);
+        assert_eq!(clauses("Ça fait 3.14 euros sur exemple.com. Voilà !"), ["Ça fait 3.14 euros sur exemple.com.", "Voilà !"]);
+        assert_eq!(clauses("M. Dupont arrive. Bien"), ["M. Dupont arrive.", "Bien"]);
+    }
+
+    #[test]
+    fn first_clause_leaves_early_then_whole_sentences() {
+        // « Oui, » seul sonnerait comme une fin de phrase : on attend trois mots.
+        assert_eq!(
+            clauses("Oui, bien sûr, je peux le faire tout de suite, sans problème."),
+            ["Oui, bien sûr,", "je peux le faire tout de suite, sans problème."]
+        );
+        // Après la première clause, une virgule ne coupe qu'une phrase longue.
+        let long = "Voilà. Le fichier a été créé dans le dossier de travail avec les trois lignes demandées, puis renommé.";
+        assert_eq!(clauses(long).len(), 3);
     }
 
     #[test]
