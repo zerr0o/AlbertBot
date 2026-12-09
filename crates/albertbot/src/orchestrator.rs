@@ -114,8 +114,9 @@ fn launch_turn(
     let turn_lat = deps.lat.clone();
     let turn_history = deps.history.clone();
     let turn_desktop = deps.desktop.clone();
+    let turn_queue = deps.queue.clone();
     *turn_task = Some(tokio::spawn(async move {
-        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session, turn_history, turn_desktop, injected).await;
+        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session, turn_history, turn_desktop, turn_queue, injected).await;
     }));
 }
 
@@ -392,6 +393,7 @@ async fn run_turn(
     session_id: String,
     history: Arc<Mutex<Vec<Value>>>,
     desktop: Arc<desktop::Desktop>,
+    queue: audio::PlaybackQueue,
     injected: Option<String>,
 ) {
     let cancelled = || generation.load(Ordering::Relaxed) != my_gen;
@@ -457,6 +459,8 @@ async fn run_turn(
 
     /// Limite de sécurité : itérations d'outils par tour (au-delà, réponse orale forcée).
     const MAX_TOOL_ITERS: u32 = 8;
+    let mut last_sig: Option<(String, String)> = None;
+    let mut replied = false; // vrai seulement si un tour s'est fini par une réponse orale
     let first_tok = Arc::new(AtomicBool::new(true));
     let first_clause = Arc::new(AtomicBool::new(true));
     let has_sidecar = sidecar.is_some();
@@ -468,13 +472,19 @@ async fn run_turn(
         // contexto de travail : seule la dernière capture compte (les frames
         // périmées sont invalidées par act — les images anciennes n'ont plus d'usage).
         llm::prune_images(&mut messages, 1);
-        let with_tools = iter < MAX_TOOL_ITERS;
+        // Outils toujours offerts : la réponse orale est forcée par !replied (fin de
+        // boucle), pas par le retrait des outils — sinon basalt déverse le JSON de
+        // tool call comme texte et piper le lit (vu 02:52 le 09/12/2026).
+        let with_tools = true;
         let sc_for_clause = sidecar.clone();
         let lat_tok = lat.clone();
         let lat_clause = lat.clone();
         let app_tx_for_clause = app_tx.clone();
         let ft = first_tok.clone();
         let fc = first_clause.clone();
+        let iter_spoke = Arc::new(AtomicBool::new(false));
+        let iter_spoke_c = iter_spoke.clone();
+        let iter_c = iter;
         let res = llm::chat_stream(
             &client,
             &session_id,
@@ -498,6 +508,12 @@ async fn run_turn(
                 if let Some(sc) = &sc_for_clause {
                     sc.send(&clean);
                 }
+                iter_spoke_c.store(true, Ordering::Relaxed);
+                // Ce que le modèle DIT, clause par clause (diagnostic sur-explication).
+                lat_clause.event(
+                    "model_clause",
+                    json!({ "iter": iter_c, "text": clean.chars().take(140).collect::<String>() }),
+                );
                 let detail: String = clean.chars().take(90).collect();
                 status(&app_tx_for_clause, "réflexion", &detail, AMBER);
             },
@@ -517,7 +533,18 @@ async fn run_turn(
         final_content = content;
         pt_last = pt;
         if calls.is_empty() {
+            replied = true;
             break;
+        }
+        // Narration interdite pendant les actions (demande utilisateur 09/12) :
+        // le texte streamé d'une itération avec tool calls est tué — l'utilisateur
+        // n'entend que la réponse finale.
+        if iter_spoke.swap(false, Ordering::Relaxed) {
+            if let Some(sc) = &sidecar {
+                sc.cancel();
+            }
+            queue.lock().expect("queue mutex").clear();
+            lat.event("narration_killed", json!({ "iter": iter }));
         }
         lat.event(
             "llm_tool_calls",
@@ -536,6 +563,19 @@ async fn run_turn(
         let mut tool_msgs: Vec<Value> = Vec::with_capacity(calls.len());
         let mut img_msgs: Vec<Value> = Vec::new();
         for c in &calls {
+            // Garde anti-répétition : même appel consécutif = aucun effet visible,
+            // on ne l'exécute pas et on prévient le modèle (vu 09/12 : clic ×3).
+            let sig = (c.name.clone(), c.arguments.clone());
+            if last_sig.as_ref() == Some(&sig) {
+                lat.event("repeat_guard", json!({ "name": c.name }));
+                tool_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": c.id,
+                    "content": "RÉPÉTITION DÉTECTÉE : exactement le même appel qu'à l'itération précédente, sans effet visible. Ne le répète pas : change de cible ou de méthode (double-clic, clavier, scroll, autre fenêtre) ou termine le tour en disant honnêtement ce qui bloque.",
+                }));
+                continue;
+            }
+            last_sig = Some(sig);
             status(&app_tx, "outil", &c.name, AMBER);
             tools_used.push(c.name.clone());
             let args: Value = serde_json::from_str(&c.arguments).unwrap_or(json!({}));
@@ -592,10 +632,10 @@ async fn run_turn(
     // (cache de session serveur probable) : le tour se terminait dans le silence
     // et la machine d'états restait figée. Une dernière passe sans outils force
     // une réponse orale. Le message de nudge est retiré de l'historique ensuite.
-    if final_content.trim().is_empty() {
+    if !replied {
         messages.push(json!({
             "role": "user",
-            "content": "Réponds maintenant en une phrase orale courte, sans appeler d'outils.",
+            "content": "Réponds maintenant en une phrase orale courte, sans appeler d'outils : dis ce qui a été fait ou ce qui bloque — jamais ce que tu vas faire.",
         }));
         let sc_for_clause = sidecar.clone();
         let lat_clause = lat.clone();
