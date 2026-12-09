@@ -19,12 +19,18 @@ const MAX_VALUE_CHARS: usize = 80;
 pub struct Event {
     epoch_ms: i64,
     name: String,
+    /// Résumé sur une ligne, valeurs abrégées.
     fields: String,
+    /// Tous les champs en entier, un par ligne, pour la rangée dépliée.
+    full: String,
 }
 
 pub struct Journal {
     /// Le plus récent d'abord.
     events: Vec<Event>,
+    /// Rangée dépliée, désignée par son horodatage et son nom : la liste est
+    /// relue chaque seconde, donc un numéro de rangée ne suffirait pas.
+    open: Option<(i64, String)>,
     missing: bool,
     inject: Entity<InputState>,
 }
@@ -33,6 +39,7 @@ impl Journal {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
         Self {
             events: Vec::new(),
+            open: None,
             missing: false,
             inject: field_on(window, cx, "Ouvre le bloc-notes", line, |s, ev, _, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -75,14 +82,18 @@ fn tail(path: &std::path::Path) -> std::io::Result<String> {
 pub fn parse_event(line: &str) -> Option<Event> {
     let v: Value = serde_json::from_str(line).ok()?;
     let obj = v.as_object()?;
-    let fields = obj
+    let values: Vec<(&String, String)> = obj
         .iter()
         .filter(|(k, _)| !matches!(k.as_str(), "event" | "epoch_ms" | "t_rel_ms"))
+        .map(|(k, v)| match v {
+            Value::String(s) => (k, s.clone()),
+            other => (k, other.to_string()),
+        })
+        .collect();
+    let full = values.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join("\n");
+    let fields = values
+        .iter()
         .map(|(k, v)| {
-            let v = match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
             // Une valeur sur plusieurs lignes (sortie de commande) déborderait
             // de sa rangée : tout tient sur une ligne.
             let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -96,6 +107,7 @@ pub fn parse_event(line: &str) -> Option<Event> {
         epoch_ms: obj.get("epoch_ms")?.as_i64()?,
         name: obj.get("event")?.as_str()?.to_string(),
         fields,
+        full,
     })
 }
 
@@ -124,23 +136,56 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let events = if j.missing {
         ui::status(FAINT, "Aucun journal pour l'instant.")
     } else {
-        div().flex().flex_col().children(j.events.iter().map(|e| {
-            div()
+        div().flex().flex_col().children(j.events.iter().enumerate().map(|(i, e)| {
+            let key = (e.epoch_ms, e.name.clone());
+            let open = j.open.as_ref() == Some(&key);
+            let row = div()
+                .id(("event", i))
                 .h(px(26.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(|d| d.bg(c(SURFACE)))
+                .child(div().w(px(10.)).flex_none().text_color(c(FAINT)).child(if open { "▾" } else { "▸" }))
+                .child(div().w(px(60.)).flex_none().text_color(c(FAINT)).child(clock(e.epoch_ms)))
+                .child(div().w(px(150.)).flex_none().truncate().text_color(c(TEXT)).child(e.name.clone()))
+                .child(div().flex_1().min_w(px(0.)).truncate().text_color(c(MUTED)).child(e.fields.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let j = &mut this.journal;
+                    j.open = if j.open.as_ref() == Some(&key) { None } else { Some(key.clone()) };
+                    cx.notify();
+                }));
+            div()
+                .flex()
+                .flex_col()
                 .border_b_1()
                 .border_color(c(LINE_SOFT))
                 .font_family(FONT_MONO)
                 .text_size(px(TEXT_META))
-                .child(div().w(px(60.)).flex_none().text_color(c(FAINT)).child(clock(e.epoch_ms)))
-                .child(div().w(px(150.)).flex_none().truncate().text_color(c(TEXT)).child(e.name.clone()))
-                .child(div().flex_1().min_w(px(0.)).truncate().text_color(c(MUTED)).child(e.fields.clone()))
+                .child(row)
+                .when(open, |d| {
+                    // Une ligne de texte par élément : le texte se replie dans la
+                    // largeur et rien ne déborde sur les rangées voisines.
+                    d.child(
+                        div()
+                            .ml(px(22.))
+                            .mb(px(8.))
+                            .p(px(10.))
+                            .rounded(px(RADIUS))
+                            .bg(c(SURFACE))
+                            .text_color(c(TEXT))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(e.full.lines().map(|l| div().w_full().child(l.to_string()))),
+                    )
+                })
         }))
     };
     div()
-        .child(ui::page_title("Journal", "200 derniers événements · relu chaque seconde · le plus récent en haut"))
+        .child(ui::page_title("Journal", "200 derniers événements · relu chaque seconde · le plus récent en haut · cliquer une ligne pour la déplier"))
         .child(
             ui::section(
                 "Envoyer une demande",
