@@ -3,7 +3,6 @@
 //!   stdin  : "<id>\t<texte>" par ligne ; "QUIT" pour fermer.
 //!   stdout : '{"ready":true}' au démarrage, puis par requête une ligne d'en-tête
 //!            {"sr":N,"n":M,"id":I} suivie de M échantillons i16 LE bruts.
-use anyhow::Result;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};

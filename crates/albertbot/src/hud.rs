@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    hsla, point, prelude::*, px, size, Bounds, App, Application, Context, Entity, Render,
+    point, prelude::*, px, size, Bounds, App, Application, Context, Entity, Render,
     SharedString, Timer, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
     WindowOptions, div,
 };
@@ -29,15 +29,75 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 // ---------------------------------------------------------------- messages
 
-/// Messages destinés à la UI gpui (producteurs : orchestrateur tokio, thread tray).
+/// État affiché par le HUD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum State {
+    Boot,
+    Ready,
+    Listening,
+    Thinking,
+    Tool,
+    Speaking,
+    /// L'agent attend un oui ou un non.
+    Confirm,
+    Error,
+}
+
+impl State {
+    fn label(self) -> &'static str {
+        match self {
+            State::Boot => "démarrage",
+            State::Ready => "prêt",
+            State::Listening => "écoute",
+            State::Thinking => "réflexion",
+            State::Tool => "outil",
+            State::Speaking => "parole",
+            State::Confirm => "confirmer : oui ou non",
+            State::Error => "erreur",
+        }
+    }
+
+    /// Couleur du point d'état : jetons de statut de Prime Agent Studio.
+    fn color(self) -> u32 {
+        match self {
+            State::Boot | State::Ready => 0x96979d,
+            State::Listening => 0x96bca5,
+            State::Thinking | State::Tool => 0xb7b2e7,
+            State::Speaking => 0x88b6f6,
+            State::Confirm => 0xdab982,
+            State::Error => 0xe8a2a2,
+        }
+    }
+}
+
+/// Messages destinés au HUD (producteurs : orchestrateur, agent, zone de notification).
 #[derive(Debug, Clone)]
 pub enum AppMsg {
-    Status {
-        text: String,
-        detail: String,
-        accent: [f32; 3],
-    },
+    Status { state: State, detail: String },
     Quit,
+}
+
+/// Poignée d'envoi vers le HUD, clonable et utilisable depuis tout thread.
+#[derive(Clone)]
+pub struct Handle {
+    tx: Sender<AppMsg>,
+    last: std::sync::Arc<std::sync::Mutex<State>>,
+}
+
+impl Handle {
+    pub fn new(tx: Sender<AppMsg>) -> Self {
+        Self { tx, last: std::sync::Arc::new(std::sync::Mutex::new(State::Boot)) }
+    }
+
+    pub fn status(&self, state: State, detail: &str) {
+        *self.last.lock().expect("hud") = state;
+        let _ = self.tx.send(AppMsg::Status { state, detail: detail.chars().take(160).collect() });
+    }
+
+    /// Dernier état envoyé.
+    pub fn state(&self) -> State {
+        *self.last.lock().expect("hud")
+    }
 }
 
 // ------------------------------------------------------- styles HWND (Win32)
@@ -295,7 +355,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         if GetCursorPos(&mut pt).is_ok() {
             // indispensable pour que le menu se referme au clic extérieur
             let _ = SetForegroundWindow(hwnd);
-            TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
+            let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
         }
         let _ = DestroyMenu(menu);
     }
@@ -372,7 +432,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                TranslateMessage(&msg);
+                let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             println!("[hud] tray : boucle de messages terminée");
@@ -382,77 +442,51 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
 
 // ------------------------------------------------------------ vue HUD
 
-static LAUNCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-
 struct Hud {
-    status: SharedString,
+    state: State,
     detail: SharedString,
-    accent: [f32; 3],
-    updated_at: String,
 }
 
 impl Hud {
-    fn new() -> Self {
-        Self {
-            status: "démarrage…".into(),
-            detail: "AlbertBot — boucle vocale MVP".into(),
-            accent: [0.45, 0.5, 0.55],
-            updated_at: "t+0.0s".into(),
-        }
-    }
-
     fn apply(&mut self, msg: AppMsg) {
-        match msg {
-            AppMsg::Status {
-                text,
-                detail,
-                accent,
-            } => {
-                self.status = text.into();
-                self.detail = detail.into();
-                self.accent = accent;
-                self.updated_at = format!("t+{:.1}s", LAUNCH.elapsed().as_secs_f32());
-            }
-            AppMsg::Quit => {}
+        if let AppMsg::Status { state, detail } = msg {
+            self.state = state;
+            self.detail = detail.into();
         }
     }
 }
 
 impl Render for Hud {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = hsla(self.accent[0], self.accent[1], self.accent[2], 1.0);
+        // Surface, ligne et textes : jetons sombres de Prime Agent Studio.
         div()
             .size_full()
-            .bg(hsla(0.0, 0.0, 0.07, 0.75))
+            .bg(gpui::rgba(0x26272bf0))
             .border_1()
-            .border_color(hsla(0.0, 0.0, 1.0, 0.15))
-            .rounded_md()
+            .border_color(gpui::rgba(0x303135ff))
+            .rounded(px(12.))
             .flex()
             .flex_col()
             .justify_center()
-            .px_4()
-            .gap_1()
+            .px(px(16.))
+            .gap(px(6.))
+            .font_family("Segoe UI Variable Text")
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .text_xl()
-                    .text_color(gpui::white())
-                    .child(div().size(px(10.)).rounded_md().bg(accent))
-                    .child(self.status.clone()),
+                    .gap(px(8.))
+                    .text_size(px(14.))
+                    .text_color(gpui::rgb(0xededea))
+                    .child(div().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
+                    .child(self.state.label()),
             )
             .child(
                 div()
-                    .text_sm()
-                    .text_color(hsla(0.0, 0.0, 1.0, 0.65))
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(gpui::rgb(0x96979d))
                     .child(self.detail.clone()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(hsla(0.0, 0.0, 1.0, 0.4))
-                    .child(format!("HUD click-through · maj {}", self.updated_at)),
             )
     }
 }
@@ -464,7 +498,7 @@ pub fn run(app_rx: Receiver<AppMsg>, corner: String, no_affinity: bool) {
     // Receiver non-Clone : transmis au callback open_window via Arc<Mutex<Option<..>>>.
     let app_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(app_rx)));
     let hud_w = px(420.0);
-    let hud_h = px(140.0);
+    let hud_h = px(96.0);
     let margin = px(24.0);
 
     Application::new().run(move |cx: &mut App| {
@@ -506,7 +540,7 @@ pub fn run(app_rx: Receiver<AppMsg>, corner: String, no_affinity: bool) {
                 ..Default::default()
             },
             move |window, cx| {
-                let hud = cx.new(|_| Hud::new());
+                let hud = cx.new(|_| Hud { state: State::Boot, detail: "chargement".into() });
                 apply_styles(window, no_affinity, corner.as_str());
                 let rx = app_rx
                     .lock()

@@ -1,9 +1,9 @@
-//! Capture à la demande : duplication DXGI (spike-io, GO p50 15,1 ms), rognage
+//! Capture à la demande : duplication DXGI (albertbot-io, p50 15,1 ms), rognage
 //! fenêtre/région, resize ≤ maxWidth (JAMAIS d'upscale — corromprait le repère de
 //! coordonnées), JPEG q75. Pixels RAM uniquement — jamais loggés.
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use spike_io::capture_dxgi::{self, DesktopDup, OutputInfo};
+use albertbot_io::capture_dxgi::{self, DesktopDup, OutputInfo};
 use std::time::Duration;
 
 use super::frames::Rect;
@@ -42,7 +42,7 @@ pub fn capture_output(
     let max_width = max_width.clamp(16, HARD_MAX_PX);
 
     // Écran statique → DWM ne présente rien → AcquireNextFrame time out
-    // (vérifié 09/12/2026). Correctif spike-io : basculer le nudge sur la sortie
+    // (vérifié 09/12/2026). Correctif : basculer le nudge sur la sortie
     // cible avant chaque tentative → present garanti (~8-16 ms, vsync 60 Hz).
     let kick = || {
         if let Some(n) = nudge {
@@ -52,7 +52,7 @@ pub fn capture_output(
     kick();
     let mut dup = DesktopDup::new(output_index).context("DesktopDup::new")?;
     let mut tries = 0;
-    let info = loop {
+    let _info = loop {
         match dup.acquire(2000) {
             Ok(i) if i.LastPresentTime != 0 => break i,
             Ok(_) => {
@@ -148,7 +148,7 @@ pub fn output_containing(x: i32, y: i32) -> Result<u32> {
 
 /// HRESULT du premier windows::core::Error dans la chaîne (diagnostic DXGI).
 fn hr(e: &anyhow::Error) -> String {
-    use anyhow::Chain as _;
+    
     e.chain()
         .filter_map(|c| c.downcast_ref::<windows::core::Error>())
         .next()

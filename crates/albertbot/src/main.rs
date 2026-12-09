@@ -1,137 +1,90 @@
-//! AlbertBot — boucle vocale MVP (Phase 1) :
-//! PTT Raw Input -> STT parakeet (CPU) -> cerveau basalt (SSE streaming)
-//! -> sidecar piper (voix FR) -> lecture cpal -> HUD gpui. Barge-in par PTT, Échap stop.
-//! Journal de latence JSONL : logs/albertbot-latency.jsonl.
-mod audio;
-mod config;
-mod desktop;
-mod hud;
-mod latency;
-mod llm;
-mod orchestrator;
-mod sidecar;
-mod stt;
-mod tools;
-
+//! AlbertBot : point d'entrée. Charge la configuration, démarre l'audio, la
+//! voix, la transcription et l'agent, puis affiche le HUD.
+use albertbot::{agent::Agent, audio, config, confirm::Confirm, desktop, hud, latency, llm, orchestrator, sidecar, stt, tools, voice::Voice};
+use anyhow::Context as _;
+use serde_json::json;
 use std::sync::Arc;
 
-use anyhow::Context as _;
-
-fn repo_root() -> anyhow::Result<std::path::PathBuf> {
-    if let Ok(v) = std::env::var("ALBERTBOT_ROOT") {
-        return Ok(std::path::PathBuf::from(v));
-    }
-    // exe : <root>/target/{debug,release}/albertbot.exe
-    let exe = std::env::current_exe()?;
-    let root = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .context("racine du repo introuvable depuis le chemin de l'exécutable")?;
-    Ok(root.to_path_buf())
-}
-
 fn main() -> anyhow::Result<()> {
-    // Config : albertbot.toml à la racine du repo (ou ALBERTBOT_CONFIG).
-    let cfg_path = match std::env::var("ALBERTBOT_CONFIG") {
-        Ok(p) => std::path::PathBuf::from(p),
-        Err(_) => repo_root().unwrap_or_default().join("albertbot.toml"),
-    };
-    config::init(Some(&cfg_path));
+    let config_error = config::init();
+    let cfg = config::get();
     if std::env::args().any(|a| a == "--print-config") {
-        println!("{:?}", config::get());
+        println!("{cfg:#?}");
         return Ok(());
     }
-    // Awareness DPI per-monitor v2 AVANT toute fenêtre : sans ça, les coordonnées
-    // physiques DXGI divergent des coordonnées logiques virtualisées (échelle 125 %).
-    // Premier appel gagnant — si gpui pose la même valeur après, c'est un no-op.
-    #[cfg(windows)]
+    // Avant toute fenêtre : sans cela, les coordonnées physiques de la capture
+    // divergent des coordonnées logiques dès que l'échelle d'affichage n'est pas 100 %.
     unsafe {
         windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         )
     }
     .ok();
-    // ponytail: escape hatch de debug — capture unique sans UI (diagnostic DXGI/nudge).
-    if std::env::args().any(|a| a == "--capture-test") {
-        let d = desktop::Desktop::new();
-        std::thread::sleep(std::time::Duration::from_millis(300)); // laisse le thread nudge s'installer
-        match d.observe(desktop::ObserveScope::Fullscreen { output: None, region: None, max_width: 1280 }) {
-            Ok(f) => {
-                std::fs::write("../../target/capture_test.jpg", &f.jpeg).ok();
-                println!(
-                    "CAPTURE OK {}x{} jpeg={}o base64={}o frame={}",
-                    f.meta.width, f.meta.height, f.jpeg.len(), f.base64.len(), f.meta.frame_id
-                );
-            }
-            Err(e) => println!("CAPTURE ÉCHEC {e:#}"),
-        }
-        return Ok(());
-    }
-    println!("[albertbot] boucle vocale (Phase 2)");
-    let root = repo_root().context("détermination de la racine")?;
-    println!("[albertbot] racine projet : {}", root.display());
 
-    let lat = Arc::new(latency::LatencyLog::new(
-        root.join("logs").join("albertbot-latency.jsonl"),
-    )?);
-    lat.event("app_start", serde_json::json!({ "root": root.display().to_string() }));
-
-    let corner =
-        std::env::var("ALBERTBOT_HUD_CORNER")
-            .unwrap_or_else(|_| config::get().hud_corner.clone());
-    let no_affinity =
-        std::env::var("ALBERTBOT_HUD_NO_AFFINITY").ok().as_deref() == Some("1");
+    let root = config::root();
+    let lat = Arc::new(latency::LatencyLog::new(root.join("logs").join("albertbot-latency.jsonl"))?);
+    lat.event("app_start", json!({ "root": root.display().to_string() }));
 
     let (app_tx, app_rx) = std::sync::mpsc::channel::<hud::AppMsg>();
-
-    // Audio : micro (pré-roll + capture) + sortie (file de lecture).
-    let audio = audio::start()?;
-
-    // Sidecar piper (binaire voisin dans le même dossier target).
-    let sidecar_exe = std::env::current_exe()?.with_file_name("tts-sidecar.exe");
-    let sidecar_for_shutdown =
-        sidecar::spawn(&sidecar_exe, audio.queue.clone(), audio.device_rate);
-    if sidecar_for_shutdown.is_none() {
-        eprintln!(
-            "[albertbot] sidecar piper introuvable ({}) — poursuite SANS voix",
-            sidecar_exe.display()
-        );
-        lat.event(
-            "sidecar_missing",
-            serde_json::json!({ "exe": sidecar_exe.display().to_string() }),
-        );
+    let hud_handle = hud::Handle::new(app_tx.clone());
+    if let Some(e) = &config_error {
+        eprintln!("[config] {e} : valeurs par défaut");
+        lat.event("config_error", json!({ "err": e }));
     }
 
-    let deps = orchestrator::Deps {
-        audio_state: audio.state.clone(),
-        queue: audio.queue.clone(),
-        native_rate: audio.native_rate,
-        sidecar: sidecar_for_shutdown,
-        app_tx: app_tx.clone(),
-        lat: lat.clone(),
-        stt_model_dir: root.join("models").join("parakeet"),
-        history: Arc::new(std::sync::Mutex::new(Vec::new())),
-        desktop: desktop::Desktop::new(),
-    };
+    let audio = audio::start()?;
+    let sidecar_exe = std::env::current_exe()?.with_file_name("tts-sidecar.exe");
+    let sidecar = sidecar::spawn(&sidecar_exe, audio.queue.clone(), audio.device_rate);
+    if sidecar.is_none() {
+        eprintln!("[albertbot] {} introuvable : pas de voix", sidecar_exe.display());
+        lat.event("sidecar_missing", json!({}));
+    }
+    let voice = Arc::new(Voice::new(sidecar.clone(), audio.queue.clone()));
+    let confirm = Arc::new(Confirm::new(voice.clone(), hud_handle.clone()));
+    let desktop = desktop::Desktop::new();
+    let llm = llm::Client::new(cfg).context("configuration du modèle")?;
 
-    // Runtime tokio : orchestrateur (le thread principal gardera la HUD gpui).
     let rt = tokio::runtime::Runtime::new()?;
+    let boot = {
+        let (hud, lat, voice, confirm, desktop) =
+            (hud_handle.clone(), lat.clone(), voice.clone(), confirm.clone(), desktop.clone());
+        let audio_state = audio.state.clone();
+        let native_rate = audio.native_rate;
+        async move {
+            hud.status(hud::State::Boot, "chargement de la transcription et des outils");
+            let t = std::time::Instant::now();
+            let model_dir = root.join("models").join("parakeet");
+            // La transcription (quelques secondes) et les serveurs MCP se chargent en parallèle.
+            let (stt, (registry, mcp_errors)) = tokio::join!(
+                tokio::task::spawn_blocking(move || stt::Stt::load(&model_dir)),
+                tools::Registry::new(cfg, desktop.clone()),
+            );
+            let stt = Arc::new(stt?.context("chargement de la transcription")?);
+            for e in &mcp_errors {
+                eprintln!("[outils] {e}");
+                lat.event("mcp_error", json!({ "err": e }));
+            }
+            lat.event("boot", json!({ "ms": t.elapsed().as_millis(), "tools": registry.names() }));
+            let agent = Arc::new(Agent::new(cfg, llm, registry, voice.clone(), confirm.clone(), hud.clone(), lat.clone()));
+            orchestrator::run(orchestrator::Deps { audio_state, native_rate, stt, agent, voice, confirm, desktop, hud, lat }).await
+        }
+    };
+    let hud_for_errors = hud_handle.clone();
     rt.spawn(async move {
-        if let Err(e) = orchestrator::run(deps).await {
-            eprintln!("[orchestrator] erreur fatale : {e:#}");
+        if let Err(e) = boot.await {
+            eprintln!("[albertbot] erreur fatale : {e:#}");
+            hud_for_errors.status(hud::State::Error, &format!("{e:#}"));
         }
     });
 
-    // Tray (clic droit -> Quitter).
     hud::spawn_tray(app_tx);
+    // Bloque le thread principal jusqu'à « Quitter ».
+    hud::run(app_rx, cfg.hud.corner.clone(), false);
 
-    // HUD gpui : bloque le thread principal jusqu'à Quitter.
-    hud::run(app_rx, corner, no_affinity);
-
-    // Nettoyage.
-    lat.event("app_exit", serde_json::json!({}));
-    drop(rt); // stoppe l'orchestrateur
-    println!("[albertbot] au revoir");
+    lat.event("app_exit", json!({}));
+    drop(rt);
+    if let Some(sc) = sidecar {
+        sc.shutdown();
+    }
     Ok(())
 }

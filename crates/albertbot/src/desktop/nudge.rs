@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_KICK: u32 = 0x8001; // WM_APP + 1
 static DARK: AtomicBool = AtomicBool::new(true);
 
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT { unsafe {
     match msg {
         WM_KICK => {
             DARK.store(!DARK.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -37,11 +37,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut r = std::mem::zeroed::<RECT>();
-                GetClientRect(hwnd, &mut r);
+                let _ = GetClientRect(hwnd, &mut r);
                 let brush = CreateSolidBrush(COLORREF(if dark { 0x000000 } else { 0xFFFFFF }));
                 FillRect(hdc, &r, brush);
-                DeleteObject(HGDIOBJ(brush.0));
-                EndPaint(hwnd, &ps);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+                let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }
@@ -51,7 +51,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
-}
+}}
 
 pub struct Nudge {
     hwnd: Arc<AtomicI64>,
@@ -99,7 +99,7 @@ impl Nudge {
                 slot.store(hwnd.0 as i64, Ordering::Relaxed);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    TranslateMessage(&msg);
+                    let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             })

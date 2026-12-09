@@ -54,11 +54,25 @@ pub struct ActOutcome {
     pub stopped_early: bool,
 }
 
-/// Intervalle minimal entre deux actions d'un même act (demande utilisateur
-/// 09/12/2026) : les UI ont besoin de temps pour réagir à un clic/touche — sinon
-/// le re-observe suivant capture un écran pas encore à jour. Pour les délais plus
-/// longs (chargement de page), le modèle a l'action wait explicite (1-5000 ms).
+impl Action {
+    fn is_click(&self) -> bool {
+        matches!(self, Action::Click { .. } | Action::DoubleClick { .. })
+    }
+    fn is_keyboard(&self) -> bool {
+        matches!(self, Action::KeyPress { .. } | Action::Type { .. })
+    }
+}
 
+/// Pause avant une action. Une interface a besoin de temps pour réagir à
+/// l'action précédente. Après un clic, le champ visé doit avoir pris le focus
+/// avant la première touche, sinon le début du texte est perdu (« ttps://… »).
+fn gap_before(prev: &Action, next: &Action, cfg: &crate::config::Agent) -> u64 {
+    if prev.is_click() && next.is_keyboard() {
+        cfg.action_gap_ms.max(cfg.focus_settle_ms)
+    } else {
+        cfg.action_gap_ms
+    }
+}
 
 pub struct Desktop {
     lease: Lease,
@@ -187,22 +201,14 @@ impl Desktop {
         let frame = store.put(
             frame_gen, cap.width, cap.height, cap.bounds, window_id, foreground, cap.jpeg, cap.base64,
         );
-        // Debug : ALBERTBOT_DUMP_FRAMES=<dir> sauve chaque frame observée en JPEG
-        // (analyse de grounding des tests automatisés).
-        let dump_dir = std::env::var("ALBERTBOT_DUMP_FRAMES")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let c = crate::config::get().dump_frames;
-                (!c.is_empty()).then_some(c)
-            });
-        if let Some(dir) = dump_dir {
+        let dump_dir = &crate::config::get().agent.dump_frames;
+        if !dump_dir.is_empty() {
             let name = match window_id {
-                Some(w) => format!("f{gen}_win{w}.jpg", gen = frame_gen, w = window_id.unwrap()),
-                None => format!("f{gen}_out{o}.jpg", gen = frame_gen, o = output),
+                Some(w) => format!("f{frame_gen}_win{w}.jpg"),
+                None => format!("f{frame_gen}_out{output}.jpg"),
             };
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(std::path::Path::new(&dir).join(name), &frame.jpeg);
+            if std::fs::create_dir_all(dump_dir).is_ok() {
+                let _ = std::fs::write(std::path::Path::new(dump_dir).join(name), &frame.jpeg);
             }
         }
         Ok(frame)
@@ -210,7 +216,9 @@ impl Desktop {
 
     /// computer_act — validation frame + latch + attendus, conversion coordonnées,
     /// exécution séquentielle, invalidation des frames après coup (règle référence).
-    pub fn act(&self, frame_id: &str, actions: Vec<Action>) -> Result<ActOutcome> {
+    /// `cancelled` (Échap, nouvelle demande) interrompt la séquence entre deux actions,
+    /// pendant une frappe et pendant une attente.
+    pub fn act(&self, frame_id: &str, actions: Vec<Action>, cancelled: &dyn Fn() -> bool) -> Result<ActOutcome> {
         self.lease.touch();
         if actions.is_empty() || actions.len() > 12 {
             bail!("INVALID : 1 à 12 actions par act");
@@ -240,7 +248,8 @@ impl Desktop {
         .map_err(|code| anyhow::anyhow!("{code} : expectedFrame non satisfait"))?;
 
         let mut inp = self.input.lock().expect("input mutex");
-        let stop = || self.lease.is_latched();
+        let stop = || self.lease.is_latched() || cancelled();
+        let cfg = &crate::config::get().agent;
         let mut executed = 0usize;
         let mut stopped_early = false;
         for (idx, action) in actions.iter().enumerate() {
@@ -249,9 +258,7 @@ impl Desktop {
                 break;
             }
             if idx > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    crate::config::get().action_gap_ms
-                ));
+                inp.wait(gap_before(&actions[idx - 1], action, cfg) as u32, &stop)?;
             }
             match action {
                 Action::Click { x, y, button } => {
@@ -296,7 +303,7 @@ impl Desktop {
                     inp.key_press(&vks)?;
                 }
                 Action::Type { text } => {
-                    inp.type_text(text, &stop)?;
+                    inp.type_text(text, cfg.type_delay_ms, &stop)?;
                 }
                 Action::Wait { ms } => {
                     if !(1..=5000).contains(ms) {
@@ -327,5 +334,22 @@ impl Desktop {
         self.input.lock().expect("input mutex").release_held();
         self.frames.lock().expect("frames mutex").invalidate_all();
         self.lease.touch();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_after_a_click_waits_for_focus() {
+        let cfg = crate::config::Agent { action_gap_ms: 150, focus_settle_ms: 350, ..Default::default() };
+        let click = Action::Click { x: 0.0, y: 0.0, button: Button::Left };
+        let typing = Action::Type { text: "https://www".into() };
+        let key = Action::KeyPress { keys: vec!["enter".into()] };
+        assert_eq!(gap_before(&click, &typing, &cfg), 350);
+        assert_eq!(gap_before(&click, &key, &cfg), 350);
+        assert_eq!(gap_before(&typing, &key, &cfg), 150);
+        assert_eq!(gap_before(&click, &click, &cfg), 150);
     }
 }

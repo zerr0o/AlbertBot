@@ -15,6 +15,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",
     "Win32_Globalization",
+    "Win32_Security_Credentials",
 ] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 base64 = "0.22"
@@ -27,12 +28,10 @@ parakeet-rs = { version = "0.4", features = ["ort"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-spike-io = { path = "../spike-io" }
+albertbot-io = { path = "../albertbot-io" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 
 [[bin]]
 name = "albertbot"
 path = "src/main.rs"
-
-[[bin]]
-name = "albertbot-tools"
-path = "src/bin/tools.rs"

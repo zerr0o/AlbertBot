@@ -156,7 +156,7 @@ pub struct PttHandle {
 impl PttHandle {
     pub fn stop(&mut self) {
         if let Some(tid) = LISTENER_THREAD_ID.get() {
-            unsafe { PostThreadMessageW(*tid, WM_QUIT_CONST, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostThreadMessageW(*tid, WM_QUIT_CONST, WPARAM(0), LPARAM(0)) };
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -228,13 +228,13 @@ fn run_listener() {
             if ret.0 == 0 || ret.0 == -1 {
                 break; // WM_QUIT ou erreur
             }
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT { unsafe {
     if msg == WM_INPUT {
         // wParam = code d'entree : RIM_INPUT (0, app au premier plan) ou
         // RIM_INPUTSINK (1, input sans focus). lParam = handle HRAWINPUT.
@@ -246,9 +246,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wp, lp)
-}
+}}
 
-unsafe fn handle_raw_input(lparam: LPARAM) {
+unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
     DBG_WM_INPUT.fetch_add(1, Ordering::Relaxed);
     let Some(state) = STATE.get() else { return };
     // lParam de WM_INPUT = handle HRAWINPUT (PAS wParam, qui est le code
@@ -333,7 +333,7 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         }
         _ => {}
     }
-}
+}}
 
 fn ticks_now() -> u64 {
     use windows::Win32::System::Performance::QueryPerformanceCounter;

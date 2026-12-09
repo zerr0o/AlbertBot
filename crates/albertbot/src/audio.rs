@@ -4,7 +4,6 @@
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Une entrée de file de lecture : (numéro de requête sidecar, échantillons f32).
@@ -93,7 +92,7 @@ pub fn start() -> Result<Audio> {
         recording: false,
         preroll: VecDeque::new(),
         capture: Vec::new(),
-        preroll_cap: (crate::config::get().preroll_s * native_rate as f64) as usize,
+        preroll_cap: (crate::config::get().audio.preroll_s * native_rate as f64) as usize,
     }));
 
     // Config appareil (peut être stéréo) ; déinterleave manuel dans le callback :

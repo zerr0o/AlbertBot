@@ -3,14 +3,13 @@
 //! texte ≤ 2000 caractères, touches ≤ 8 par press, drag ≤ 20 points,
 //! scroll ± 100 ticks (Y inversé : Windows positif = haut), chunks ≤ 3 × WHEEL_DELTA,
 //! 15 ms entre chunks, clic move+20 ms → down+40 ms → up, double-clic 60 ms,
-//! type : 1 événement KEYEVENTF_UNICODE par unité UTF-16, checkpoint toutes les
-//! 32 unités, 5 ms / 16 unités.
+//! type : appui + relâchement KEYEVENTF_UNICODE par caractère, pause réglable.
 //! Relâchement : uniquement NOS presses taggées — jamais de key-up « large ».
 use anyhow::{bail, Result};
 use std::collections::HashSet;
 use std::time::Duration;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    MapVirtualKeyW, SendInput, MAPVK_VK_TO_VSC, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
@@ -90,7 +89,8 @@ impl InputSession {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
+                    // Certaines applications lisent le code matériel, pas la touche virtuelle.
+                    wScan: unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: INPUT_TAG,
@@ -207,6 +207,8 @@ impl InputSession {
             self.send_kb(vk, KEYBD_EVENT_FLAGS(0))?;
             self.held_keys.insert(vk);
         }
+        // Maintien court : un accord relâché dans la même milliseconde est parfois ignoré.
+        std::thread::sleep(Duration::from_millis(30));
         for &vk in keys.iter().rev() {
             self.send_kb(vk, KEYEVENTF_KEYUP)?;
             self.held_keys.remove(&vk);
@@ -214,56 +216,43 @@ impl InputSession {
         Ok(())
     }
 
-    /// Typage : 1 événement UNICODE par unité UTF-16, checkpoint toutes les 32 unités
-    /// (arrêt si `stop`), 5 ms de sleep toutes les 16 unités.
-    pub fn type_text(&mut self, text: &str, stop: &dyn Fn() -> bool) -> Result<()> {
+    /// Frappe de texte : un appui ET un relâchement KEYEVENTF_UNICODE par caractère,
+    /// puis `char_delay_ms` de pause. Sans relâchement ni pause, les applications
+    /// perdent des caractères (lettres répétées, début d'URL). Arrêt testé à chaque
+    /// caractère.
+    pub fn type_text(&mut self, text: &str, char_delay_ms: u64, stop: &dyn Fn() -> bool) -> Result<()> {
         if text.chars().count() > 2000 {
             bail!("type : > 2000 caractères");
         }
-        let mut units = 0usize;
-        let mut since_checkpoint = 0usize;
-        let mut since_sleep = 0usize;
+        let unit = |code: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: code,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INPUT_TAG,
+                },
+            },
+        };
         for ch in text.chars() {
             if stop() {
-                self.release_held();
                 bail!("STOPPED (type interrompu)");
             }
-            let mut units_buf = [0u16; 2];
-            for unit in ch.encode_utf16(&mut units_buf) {
-                let input = INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: *unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            time: 0,
-                            dwExtraInfo: INPUT_TAG,
-                        },
-                    },
-                };
-                let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-                if sent != 1 {
-                    self.release_held();
-                    bail!("SendInput unicode : {sent}/1 injecté");
-                }
-                units += 1;
-                since_checkpoint += 1;
-                since_sleep += 1;
-                if since_checkpoint >= 32 {
-                    since_checkpoint = 0;
-                    if stop() {
-                        self.release_held();
-                        bail!("STOPPED (type interrompu au checkpoint)");
-                    }
-                }
-                if since_sleep >= 16 {
-                    since_sleep = 0;
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+            let mut buf = [0u16; 2];
+            let units = ch.encode_utf16(&mut buf);
+            // Paire de substitution : les deux appuis, puis les deux relâchements.
+            let mut events: Vec<INPUT> = units.iter().map(|u| unit(*u, KEYEVENTF_UNICODE)).collect();
+            events.extend(units.iter().map(|u| unit(*u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)));
+            let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+            if sent as usize != events.len() {
+                bail!("SendInput unicode : {sent}/{} injecté", events.len());
+            }
+            if char_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(char_delay_ms));
             }
         }
-        let _ = units;
         Ok(())
     }
 
@@ -344,10 +333,29 @@ pub fn name_to_vk(name: &str) -> Option<u16> {
             // a..z, 0..9
             let mut chars = n.chars();
             match (chars.next(), chars.next()) {
-                (Some(c), None) if c.is_ascii_alphabetic() => Some(c as u16),
+                // Le code de touche virtuelle d'une lettre est celui de sa MAJUSCULE :
+                // 'a' (0x61) désignerait le pavé numérique 1.
+                (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase() as u16),
                 (Some(c), None) if c.is_ascii_digit() => Some(c as u16),
                 _ => None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::name_to_vk;
+
+    #[test]
+    fn key_names_map_to_virtual_keys() {
+        assert_eq!(name_to_vk("a"), Some(0x41));
+        assert_eq!(name_to_vk("L"), Some(0x4C));
+        assert_eq!(name_to_vk("7"), Some(0x37));
+        assert_eq!(name_to_vk("ctrl"), Some(0x11));
+        assert_eq!(name_to_vk("F5"), Some(0x74));
+        assert_eq!(name_to_vk("Enter"), Some(0x0D));
+        assert_eq!(name_to_vk("f25"), None);
+        assert_eq!(name_to_vk("ab"), None);
     }
 }

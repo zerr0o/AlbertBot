@@ -1,84 +1,248 @@
-//! Configuration au démarrage : albertbot.toml à la racine du repo (ou
-//! ALBERTBOT_CONFIG). Parser plat maison — lignes `clef = valeur`, valeurs
-//! entre guillemets ou numériques, commentaires `#` sur leur propre ligne.
-//! Zéro dépendance ; le binaire compagnon albertbot-tools édite le même fichier.
+//! Configuration : `albertbot.toml` à la racine du projet (ou `ALBERTBOT_CONFIG`).
+//! Lue au démarrage par albertbot, éditée par albertbot-tools. Tout champ absent
+//! prend sa valeur par défaut, donc un fichier partiel ou vide est valide.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use std::sync::RwLock;
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Config {
-    pub brain_base_url: String,
-    pub brain_model: String,
-    pub brain_effort: String,
-    pub hud_corner: String,
+    pub brain: Brain,
+    /// Fournisseurs OpenAI-compatibles, par nom. `brain.provider` choisit l'actif.
+    pub providers: BTreeMap<String, Provider>,
+    pub hud: Hud,
+    pub agent: Agent,
+    pub audio: Audio,
+    pub files: Files,
+    pub mcp: BTreeMap<String, McpServer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Brain {
+    pub provider: String,
+    /// `reasoning_effort` envoyé au fournisseur ; vide = champ omis.
+    pub effort: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Provider {
+    pub base_url: String,
+    pub model: String,
+    /// Nom de la variable d'environnement qui porte la clé API ; vide = sans clé.
+    /// La clé elle-même n'est jamais écrite dans ce fichier.
+    pub api_key_env: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Hud {
+    /// tl, tr, bl ou br.
+    pub corner: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Agent {
     pub max_tool_iters: u32,
+    /// Pause entre deux actions d'un même computer_act.
     pub action_gap_ms: u64,
+    /// Pause minimale entre un clic et la frappe qui le suit : le champ cliqué
+    /// doit avoir pris le focus, sinon le début du texte est perdu.
+    pub focus_settle_ms: u64,
+    /// Pause après chaque caractère tapé.
+    pub type_delay_ms: u64,
+    /// Dossier où sauver chaque capture (diagnostic) ; vide = désactivé.
     pub dump_frames: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Audio {
     pub preroll_s: f64,
 }
 
-impl Default for Config {
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Files {
+    /// Dossiers où l'agent écrit, déplace, supprime et exécute sans confirmation.
+    /// Partout ailleurs, il demande une confirmation vocale.
+    pub allowed_dirs: Vec<String>,
+    /// Délai maximal d'une commande PowerShell.
+    pub shell_timeout_s: Option<u64>,
+}
+
+/// Serveur MCP : stdio (`command`) ou HTTP (`url`). Même vocabulaire que le
+/// format `mcpServers` des autres clients.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct McpServer {
+    pub enabled: bool,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    /// Liste blanche d'outils ; vide = tous. Chaque outil allonge le préfixe du
+    /// prompt, donc la latence à froid.
+    pub tools: Vec<String>,
+}
+
+impl Default for Brain {
+    fn default() -> Self {
+        Self { provider: "basalt".into(), effort: "medium".into() }
+    }
+}
+impl Default for Hud {
+    fn default() -> Self {
+        Self { corner: "tr".into() }
+    }
+}
+impl Default for Agent {
     fn default() -> Self {
         Self {
-            brain_base_url: "http://127.0.0.1:8080/v1".into(),
-            brain_model: "qwen4-35b-a3b".into(),
-            brain_effort: "medium".into(),
-            hud_corner: "tr".into(),
-            max_tool_iters: 8,
+            max_tool_iters: 24,
             action_gap_ms: 150,
+            focus_settle_ms: 350,
+            type_delay_ms: 8,
             dump_frames: String::new(),
-            preroll_s: 0.48,
+        }
+    }
+}
+impl Default for Audio {
+    fn default() -> Self {
+        Self { preroll_s: 0.48 }
+    }
+}
+impl Default for McpServer {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: String::new(),
+            headers: BTreeMap::new(),
+            tools: Vec::new(),
         }
     }
 }
 
-fn unquote(v: &str) -> Option<String> {
-    let v = v.trim();
-    v.strip_prefix('"')?.strip_suffix('"').map(str::to_string)
-}
-
-fn parse_line(line: &str, cfg: &mut Config) {
-    let Some(eq) = line.find('=') else { return };
-    let key = line[..eq].trim();
-    let val = line[eq + 1..].trim();
-    match key {
-        "brain.base_url" => { if let Some(s) = unquote(val) { cfg.brain_base_url = s; } }
-        "brain.model" => { if let Some(s) = unquote(val) { cfg.brain_model = s; } }
-        "brain.effort" => { if let Some(s) = unquote(val) { cfg.brain_effort = s; } }
-        "hud.corner" => { if let Some(s) = unquote(val) { cfg.hud_corner = s; } }
-        "agent.max_tool_iters" => { if let Ok(n) = val.parse() { cfg.max_tool_iters = n; } }
-        "agent.action_gap_ms" => { if let Ok(n) = val.parse() { cfg.action_gap_ms = n; } }
-        "agent.dump_frames" => { if let Some(s) = unquote(val) { cfg.dump_frames = s; } }
-        "audio.preroll_s" => { if let Ok(n) = val.parse() { cfg.preroll_s = n; } }
-        _ => {}
-    }
-}
-
-pub fn parse(text: &str, cfg: Config) -> Config {
-    let mut cfg = cfg;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+impl Config {
+    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let mut cfg: Config = toml::from_str(text)?;
+        if cfg.providers.is_empty() {
+            cfg.providers.insert(
+                "basalt".into(),
+                Provider {
+                    base_url: "http://127.0.0.1:8080/v1".into(),
+                    model: "qwen4-35b-a3b".into(),
+                    api_key_env: String::new(),
+                },
+            );
         }
-        parse_line(line, &mut cfg);
+        Ok(cfg)
     }
-    cfg
-}
 
-static CFG: RwLock<Option<Config>> = RwLock::new(None);
-
-pub fn init(path: Option<&std::path::Path>) {
-    let mut cfg = Config::default();
-    if let Some(p) = path {
-        match std::fs::read_to_string(p) {
-            Ok(s) => cfg = parse(&s, cfg),
-            Err(e) => eprintln!("[config] {p:?} illisible : {e} — valeurs par défaut"),
+    /// Lit le fichier ; absent ou invalide = valeurs par défaut, avec l'erreur
+    /// renvoyée pour affichage.
+    pub fn load(path: &Path) -> (Self, Option<String>) {
+        let default = || Self::parse("").expect("config par défaut");
+        match std::fs::read_to_string(path) {
+            Ok(text) => match Self::parse(&text) {
+                Ok(cfg) => (cfg, None),
+                Err(e) => (default(), Some(format!("{} invalide : {e}", path.display()))),
+            },
+            Err(e) => (default(), Some(format!("{} illisible : {e}", path.display()))),
         }
     }
-    *CFG.write().expect("config mutex") = Some(cfg);
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// Fournisseur actif ; `None` si `brain.provider` ne désigne rien.
+    pub fn provider(&self) -> Option<&Provider> {
+        self.providers.get(&self.brain.provider)
+    }
 }
 
-pub fn get() -> Config {
-    CFG.read().expect("config mutex").clone().unwrap_or_default()
+/// Racine du projet : `ALBERTBOT_ROOT`, sinon trois niveaux au-dessus de
+/// l'exécutable (`<racine>/target/<profil>/albertbot.exe`).
+pub fn root() -> PathBuf {
+    if let Ok(v) = std::env::var("ALBERTBOT_ROOT") {
+        return PathBuf::from(v);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.ancestors().nth(3).map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+pub fn path() -> PathBuf {
+    match std::env::var("ALBERTBOT_CONFIG") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => root().join("albertbot.toml"),
+    }
+}
+
+static CFG: OnceLock<Config> = OnceLock::new();
+
+/// Charge la configuration une fois pour le processus.
+pub fn init() -> Option<String> {
+    let (cfg, err) = Config::load(&path());
+    let _ = CFG.set(cfg);
+    err
+}
+
+/// Configuration du processus. Avant `init` (tests), valeurs par défaut.
+pub fn get() -> &'static Config {
+    CFG.get_or_init(|| Config::parse("").expect("config par défaut"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults_with_basalt() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.provider().unwrap().base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(c.agent.max_tool_iters, 24);
+    }
+
+    #[test]
+    fn round_trip_keeps_everything() {
+        let text = r#"
+            [brain]
+            provider = "cloud"
+            effort = ""
+            [providers.cloud]
+            base_url = "https://example.test/v1"
+            model = "m"
+            api_key_env = "CLOUD_KEY"
+            [files]
+            allowed_dirs = ["C:/travail"]
+            [mcp.fs]
+            command = "npx"
+            args = ["-y", "server"]
+            tools = ["read_file"]
+        "#;
+        let c = Config::parse(text).unwrap();
+        assert_eq!(c.provider().unwrap().api_key_env, "CLOUD_KEY");
+        assert!(c.mcp["fs"].enabled);
+        let again = Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(c, again);
+    }
+
+    #[test]
+    fn unknown_provider_is_reported_as_none() {
+        let c = Config::parse("[brain]\nprovider = \"absent\"").unwrap();
+        assert!(c.provider().is_none());
+    }
 }

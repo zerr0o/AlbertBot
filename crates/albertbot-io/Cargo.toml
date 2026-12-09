@@ -1,5 +1,5 @@
 [package]
-name = "spike-io"
+name = "albertbot-io"
 version = "0.1.0"
 edition = "2024"
 
@@ -21,23 +21,3 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 anyhow = "1"
-
-# Spike 1 stabilite : windows-capture 2.0.1 (verif build + API uniquement, voir
-# src/bin/check_windows_capture.rs).
-windows-capture = "2.0.1"
-
-[[bin]]
-name = "bench-capture"
-path = "src/bin/bench_capture.rs"
-
-[[bin]]
-name = "bench-ptt"
-path = "src/bin/bench_ptt.rs"
-
-[[bin]]
-name = "dump-frame"
-path = "src/bin/dump_frame.rs"
-
-[[bin]]
-name = "check-windows-capture"
-path = "src/bin/check_windows_capture.rs"
