@@ -10,17 +10,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<()> {
-    let root: PathBuf = match std::env::var("ALBERTBOT_ROOT") {
-        Ok(v) => PathBuf::from(v),
-        Err(_) => {
-            // exe : <root>/target/{debug,release}/tts-sidecar.exe
-            let exe = std::env::current_exe().context("current_exe")?;
-            exe.parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .context("racine du repo introuvable")?
-                .to_path_buf()
-        }
+    // Même règle qu'albertbot : dossier de l'exécutable s'il contient `models`
+    // (dossier de release), sinon la racine du dépôt.
+    let exe = std::env::current_exe().context("current_exe")?;
+    let root: PathBuf = match (std::env::var("ALBERTBOT_ROOT"), exe.parent()) {
+        (Ok(v), _) => PathBuf::from(v),
+        (_, Some(dir)) if dir.join("models").is_dir() => dir.to_path_buf(),
+        _ => exe.ancestors().nth(3).context("racine du dépôt introuvable")?.to_path_buf(),
     };
     let model_dir = root.join("models").join("piper");
     let voice =
@@ -48,7 +44,7 @@ fn main() -> Result<()> {
     writeln!(out, r#"{{"ready":true}}"#)?;
     out.flush()?;
 
-    let mut stdin = std::io::stdin();
+    let stdin = std::io::stdin();
     let mut line = String::new();
     loop {
         line.clear();

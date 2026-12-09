@@ -1,7 +1,7 @@
 //! AlbertBot : point d'entrée. Charge les réglages, démarre l'audio, la voix,
 //! la transcription et l'agent, puis affiche le HUD.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use albertbot::{agent::Agent, audio, config, confirm::Confirm, desktop, hud, latency, orchestrator, sidecar, stt, voice::Voice};
+use albertbot::{agent::Agent, audio, config, confirm::Confirm, desktop, hud, latency, orchestrator, stt, voice::Voice};
 use anyhow::Context as _;
 use serde_json::json;
 use std::sync::Arc;
@@ -27,18 +27,16 @@ fn main() -> anyhow::Result<()> {
     let (app_tx, app_rx) = std::sync::mpsc::channel::<hud::AppMsg>();
     let hud_handle = hud::Handle::new(app_tx.clone());
     let audio = audio::start()?;
-    let sidecar_exe = std::env::current_exe()?.with_file_name("tts-sidecar.exe");
-    let sidecar = sidecar::spawn(&sidecar_exe, audio.queue.clone(), audio.device_rate);
-    if sidecar.is_none() {
-        lat.event("sidecar_missing", json!({ "exe": sidecar_exe.display().to_string() }));
+    let rt = tokio::runtime::Runtime::new()?;
+    let voice = Arc::new(Voice::new(audio.queue.clone(), audio.device_rate, rt.handle().clone()));
+    if let Some(e) = voice.configure(&config::get().voice) {
+        lat.event("voice_error", json!({ "err": e }));
     }
-    let voice = Arc::new(Voice::new(sidecar.clone(), audio.queue.clone()));
     let confirm = Arc::new(Confirm::new(voice.clone(), hud_handle.clone()));
     let desktop = desktop::Desktop::new();
 
-    let rt = tokio::runtime::Runtime::new()?;
     let boot = {
-        let (hud, lat) = (hud_handle.clone(), lat.clone());
+        let (hud, lat, voice) = (hud_handle.clone(), lat.clone(), voice.clone());
         let audio_state = audio.state.clone();
         let native_rate = audio.native_rate;
         async move {
@@ -70,8 +68,6 @@ fn main() -> anyhow::Result<()> {
 
     lat.event("app_exit", json!({}));
     drop(rt);
-    if let Some(sc) = sidecar {
-        sc.shutdown();
-    }
+    voice.shutdown();
     Ok(())
 }

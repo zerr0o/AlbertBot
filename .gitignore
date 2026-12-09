@@ -6,3 +6,4 @@ models/
 *.wav.tmp
 REPORT.md.bak
 logs/
+/release/

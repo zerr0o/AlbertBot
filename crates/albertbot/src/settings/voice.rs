@@ -1,0 +1,214 @@
+//! Page « Voix » : moteur piper local ou service en ligne compatible OpenAI.
+use super::pages::{num, number};
+use super::ui::{self, Kind};
+use super::{field, field_on, input, line, set, Settings};
+use crate::config::VoiceCfg;
+use crate::secrets;
+use crate::theme::*;
+use gpui::{prelude::*, *};
+use gpui_component::input::{InputEvent, InputState};
+
+/// Entrée du gestionnaire d'identifiants qui porte la clé du service de voix.
+const SECRET: &str = "voice";
+
+/// Préréglages : libellé, URL de base, modèle, voix, variable d'environnement.
+const PRESETS: [(&str, &str, &str, &str, &str); 2] = [
+    ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini-tts", "alloy", "OPENAI_API_KEY"),
+    ("Serveur local", "http://127.0.0.1:8880/v1", "kokoro", "ff_siwis", ""),
+];
+
+pub struct Voice {
+    url: Entity<InputState>,
+    model: Entity<InputState>,
+    voice: Entity<InputState>,
+    key: Entity<InputState>,
+    env: Entity<InputState>,
+    rate: Entity<InputState>,
+    /// Mis en cache : lire le gestionnaire d'identifiants à chaque rendu serait inutile.
+    key_stored: bool,
+    /// Voix piper installées, relues à l'ouverture de la page.
+    voices: Vec<String>,
+}
+
+impl Voice {
+    pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
+        Self {
+            url: field(window, cx, "https://api.openai.com/v1", line, |s, v| s.cfg.voice.api_base_url = v.trim().to_string()),
+            model: field(window, cx, "gpt-4o-mini-tts", line, |s, v| s.cfg.voice.api_model = v.trim().to_string()),
+            voice: field(window, cx, "alloy", line, |s, v| s.cfg.voice.api_voice = v.trim().to_string()),
+            key: field_on(window, cx, "Coller la clé", |s| s.masked(true), |s, ev, _, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    store_key(s, false, window, cx);
+                }
+            }),
+            env: field(window, cx, "OPENAI_API_KEY", line, |s, v| s.cfg.voice.api_key_env = v.trim().to_string()),
+            rate: field(window, cx, "24000", line, |s, v| num(v, &mut s.cfg.voice.api_sample_rate)),
+            key_stored: false,
+            voices: Vec::new(),
+        }
+    }
+}
+
+/// Remplit les champs depuis la configuration chargée.
+pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
+    let v = s.cfg.voice.clone();
+    let f = &s.voice;
+    set(&f.url, v.api_base_url, window, cx);
+    set(&f.model, v.api_model, window, cx);
+    set(&f.voice, v.api_voice, window, cx);
+    set(&f.env, v.api_key_env, window, cx);
+    set(&f.rate, v.api_sample_rate.to_string(), window, cx);
+    reload(s);
+}
+
+/// Relit les voix installées et l'état de la clé.
+pub fn reload(s: &mut Settings) {
+    s.voice.voices = crate::voice::piper_voices();
+    s.voice.key_stored = secrets::stored(SECRET).is_some();
+}
+
+/// Remplit URL, modèle, voix et variable d'un préréglage.
+fn preset(v: &mut VoiceCfg, (_, url, model, voice, env): (&str, &str, &str, &str, &str)) {
+    v.api_base_url = url.into();
+    v.api_model = model.into();
+    v.api_voice = voice.into();
+    v.api_key_env = env.into();
+}
+
+/// Enregistre la clé saisie, ou l'efface. La valeur n'est jamais réaffichée.
+fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Context<Settings>) {
+    let key = if clear { String::new() } else { s.voice.key.read(cx).value().trim().to_string() };
+    if !clear && key.is_empty() {
+        return;
+    }
+    s.note = match secrets::store(SECRET, &key) {
+        Ok(()) if clear => "Clé de la voix effacée.".into(),
+        Ok(()) => "Clé de la voix enregistrée dans le gestionnaire d'identifiants Windows.".into(),
+        Err(e) => format!("La clé n'a pas pu être enregistrée : {e:#}"),
+    };
+    s.voice.key_stored = secrets::stored(SECRET).is_some();
+    set(&s.voice.key, "", window, cx);
+}
+
+pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let api = s.cfg.voice.provider == "api";
+    let engine = ui::segmented([("piper", "Piper · local"), ("api", "Service en ligne")].map(|(value, text)| {
+        ui::segment(SharedString::from(format!("engine-{value}")), text, api == (value == "api"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.cfg.voice.provider = value.to_string();
+                cx.notify();
+            }))
+    }));
+    div()
+        .child(ui::page_title("Voix", "Moteur · voix piper · service en ligne"))
+        .child(ui::setting_row("Moteur", "Synthèse vocale des réponses d'AlbertBot.", engine))
+        .child(if api { render_api(s, cx) } else { render_piper(s, cx) })
+}
+
+fn render_piper(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let voices = &s.voice.voices;
+    ui::section(
+        "Voix piper",
+        Some("Local et très rapide. Pour ajouter une voix, placez son modèle .onnx et son fichier .onnx.json dans models/piper."),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .when(voices.is_empty(), |d| d.child(ui::status(AMBER, "Aucune voix installée dans models/piper.")))
+            .children(voices.iter().map(|name| {
+                let pick = name.clone();
+                ui::list_row(SharedString::from(format!("v-{name}")), *name == s.cfg.voice.piper_voice)
+                    .child(ui::mono(name.clone()).truncate())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cfg.voice.piper_voice = pick.clone();
+                        cx.notify();
+                    }))
+            })),
+    )
+}
+
+fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let f = &s.voice;
+    let presets = div().flex().flex_wrap().gap(px(6.)).children(PRESETS.iter().map(|&p| {
+        ui::button(SharedString::from(format!("vp-{}", p.0)), p.0, Kind::Secondary)
+            .h(px(28.))
+            .px(px(10.))
+            .text_size(px(TEXT_META))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                preset(&mut this.cfg.voice, p);
+                let (v, f) = (this.cfg.voice.clone(), &this.voice);
+                set(&f.url, v.api_base_url, window, cx);
+                set(&f.model, v.api_model, window, cx);
+                set(&f.voice, v.api_voice, window, cx);
+                set(&f.env, v.api_key_env, window, cx);
+                cx.notify();
+            }))
+    }));
+    let key_status = if f.key_stored { ui::status(GREEN, "Clé enregistrée") } else { ui::status(FAINT, "Aucune clé enregistrée") };
+    ui::section(
+        "Service en ligne",
+        Some("Tout service compatible avec l'API OpenAI /audio/speech (réponse PCM 16 bits mono). Voix plus naturelles, avec un délai réseau à chaque phrase."),
+    )
+    .gap(px(18.))
+    .child(ui::block("Préréglages").child(presets))
+    .child(ui::block("URL de base").child(input(&f.url, true)))
+    .child(
+        div()
+            .flex()
+            .gap(px(12.))
+            .child(ui::block("Modèle").flex_1().child(input(&f.model, true)))
+            .child(ui::block("Voix").flex_1().child(input(&f.voice, true))),
+    )
+    .child(
+        ui::block("Clé API")
+            .child(key_status)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(input(&f.key, false)))
+                    .child(
+                        ui::button("vk-save", "Enregistrer la clé", Kind::Secondary)
+                            .on_click(cx.listener(|this, _, window, cx| store_key(this, false, window, cx))),
+                    )
+                    .when(f.key_stored, |d| {
+                        d.child(
+                            ui::button("vk-clear", "Effacer la clé", Kind::Danger)
+                                .on_click(cx.listener(|this, _, window, cx| store_key(this, true, window, cx))),
+                        )
+                    }),
+            )
+            .child(ui::help("Rangée dans le gestionnaire d'identifiants Windows, jamais dans albertbot.toml.")),
+    )
+    .child(
+        ui::block("Variable d'environnement de repli")
+            .child(input(&f.env, true))
+            .child(ui::help("Lue seulement si aucune clé n'est enregistrée. Vide : sans clé.")),
+    )
+    .child(
+        ui::block("Fréquence d'échantillonnage")
+            .child(number(&f.rate, "Hz"))
+            .child(ui::help("Fréquence du son renvoyé par le service. OpenAI : 24000.")),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{preset, PRESETS};
+    use crate::config::VoiceCfg;
+
+    #[test]
+    fn presets_fill_url_model_voice_and_env() {
+        let mut v = VoiceCfg { api_sample_rate: 22050, ..VoiceCfg::default() };
+        preset(&mut v, PRESETS[1]);
+        assert_eq!(
+            (v.api_base_url.as_str(), v.api_model.as_str(), v.api_voice.as_str(), v.api_key_env.as_str()),
+            ("http://127.0.0.1:8880/v1", "kokoro", "ff_siwis", "")
+        );
+        assert_eq!(v.api_sample_rate, 22050);
+        preset(&mut v, PRESETS[0]);
+        assert_eq!(v.api_key_env, "OPENAI_API_KEY");
+    }
+}

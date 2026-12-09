@@ -188,9 +188,13 @@ fn set_type(s: &mut Settings, http: bool, window: &mut Window, cx: &mut Context<
     }
 }
 
-/// Connecte le serveur tel qu'il est édité et liste ses outils.
-fn test(s: &mut Settings, cx: &mut Context<Settings>) {
-    let name = s.servers.selected.clone();
+/// Serveurs activés, ceux que « Actualiser la découverte » teste.
+fn enabled(mcp: &BTreeMap<String, McpServer>) -> Vec<String> {
+    mcp.iter().filter(|(_, m)| m.enabled).map(|(n, _)| n.clone()).collect()
+}
+
+/// Connecte le serveur `name` tel qu'il est édité et liste ses outils.
+fn test(s: &mut Settings, name: String, cx: &mut Context<Settings>) {
     let Some(cfg) = s.cfg.mcp.get(&name).cloned() else { return };
     s.servers.probes.insert(name.clone(), Probe::Running);
     let job = tokio().spawn(async move {
@@ -273,7 +277,17 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                         cx.notify();
                     },
                 )))
-                .child(ui::help("Relance les serveurs en service et relit leurs outils. Utile après la mise à jour d'un serveur.")),
+                .child(ui::button("s-discover", "Actualiser la découverte", Kind::Secondary).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        for name in enabled(&this.cfg.mcp) {
+                            test(this, name, cx);
+                        }
+                        cx.notify();
+                    },
+                )))
+                .child(div().flex_1().min_w(px(0.)).child(ui::help(
+                    "Actualiser : relit les outils de chaque serveur dans cette fenêtre. Reconnecter : relance les serveurs utilisés par AlbertBot.",
+                ))),
         )
         .child(
             div()
@@ -387,7 +401,7 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
             div().flex().items_center().gap(px(12.)).child(
                 ui::button("s-test", "Tester", Kind::Secondary).on_click(cx.listener(move |this, _, _, cx| {
                     if !running {
-                        test(this, cx);
+                        test(this, this.servers.selected.clone(), cx);
                         cx.notify();
                     }
                 })),
@@ -425,7 +439,9 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{pairs_text, parse_args, parse_pairs, toggle};
+    use super::{enabled, pairs_text, parse_args, parse_pairs, toggle};
+    use crate::config::McpServer;
+    use std::collections::BTreeMap;
 
     #[test]
     fn args_split_on_spaces_with_quotes() {
@@ -446,6 +462,14 @@ mod tests {
         let headers = parse_pairs("Authorization: Bearer t", ':');
         assert_eq!(headers["Authorization"], "Bearer t");
         assert_eq!(parse_pairs(&pairs_text(&env, "="), '='), env);
+    }
+
+    #[test]
+    fn discovery_tests_only_enabled_servers() {
+        let off = McpServer { enabled: false, ..McpServer::default() };
+        let on = McpServer { enabled: true, ..McpServer::default() };
+        let mcp = BTreeMap::from([("b".to_string(), on.clone()), ("a".to_string(), off), ("c".to_string(), on)]);
+        assert_eq!(enabled(&mcp), ["b", "c"]);
     }
 
     #[test]

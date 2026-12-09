@@ -57,6 +57,11 @@ impl Registry {
                 "contains": { "type": "string" }
             } }),
         ));
+        schemas.push(schema(
+            "settings_reload",
+            "Recharge les réglages d'AlbertBot depuis son fichier, à la fin de la réponse en cours : fournisseur, touches, voix, serveurs MCP (reconnexion et nouvelle liste d'outils). À appeler après avoir modifié le fichier de réglages.",
+            json!({ "type": "object", "properties": {} }),
+        ));
         schemas.extend(computer::schemas());
         schemas.extend(files::schemas());
         schemas.push(shell::spec());
@@ -79,6 +84,12 @@ impl Registry {
     pub async fn execute(&self, name: &str, args: Value, ctx: &Ctx) -> Result<Output> {
         match name {
             "get_time" => Ok(Output::Text(chrono::Local::now().format("%A %d/%m/%Y %H:%M").to_string())),
+            "settings_reload" => {
+                let text = std::fs::read_to_string(crate::config::path())?;
+                let cfg = Config::parse(&text).map_err(|e| anyhow::anyhow!("fichier de réglages invalide, rien n'est rechargé : {e}"))?;
+                crate::orchestrator::apply_config_after_turn(cfg);
+                Ok(Output::Text("réglages valides : ils seront rechargés à la fin de cette réponse".into()))
+            }
             "log_read" => {
                 let text = std::fs::read_to_string(&self.log_path)?;
                 Ok(Output::Text(log_tail(&text, args["last"].as_u64().unwrap_or(100) as usize, args["contains"].as_str())))

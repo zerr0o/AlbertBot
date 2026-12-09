@@ -8,7 +8,9 @@ mod keys;
 mod model;
 mod pages;
 mod servers;
+mod skills;
 mod ui;
+mod voice;
 
 use crate::config::{self, Config};
 use crate::theme::*;
@@ -24,18 +26,22 @@ use ui::{c, Kind};
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Model,
+    Voice,
     Keys,
     Tools,
     Servers,
+    Skills,
     Behavior,
     Journal,
 }
 
-const PAGES: [(Page, &str); 6] = [
+const PAGES: [(Page, &str); 8] = [
     (Page::Model, "Modèle"),
+    (Page::Voice, "Voix"),
     (Page::Keys, "Touches"),
     (Page::Tools, "Outils"),
     (Page::Servers, "Serveurs MCP"),
+    (Page::Skills, "Skills"),
     (Page::Behavior, "Comportement"),
     (Page::Journal, "Journal"),
 ];
@@ -50,8 +56,10 @@ pub struct Settings {
     /// Résultat de la dernière action.
     note: String,
     model: model::Model,
+    voice: voice::Voice,
     tools: pages::Tools,
     servers: servers::Servers,
+    skills: skills::Skills,
     behavior: pages::Behavior,
     keys: keys::Keys,
     journal: journal::Journal,
@@ -135,8 +143,10 @@ impl Settings {
             page: Page::Model,
             note: String::new(),
             model: model::Model::new(window, cx),
+            voice: voice::Voice::new(window, cx),
             tools: pages::Tools::new(window, cx),
             servers: servers::Servers::new(window, cx),
+            skills: skills::Skills::default(),
             behavior: pages::Behavior::new(window, cx),
             keys: keys::Keys::new(window, cx),
             journal: journal::Journal::new(window, cx),
@@ -145,6 +155,7 @@ impl Settings {
         servers::select(&mut this, None, window, cx);
         pages::load(&mut this, window, cx);
         keys::load(&mut this, window, cx);
+        voice::load(&mut this, window, cx);
         // Le journal se relit chaque seconde, seulement quand il est affiché.
         cx.spawn(async move |this, cx| {
             loop {
@@ -205,8 +216,11 @@ impl Settings {
                 div().flex_1().px(px(10.)).flex().flex_col().gap(px(2.)).children(PAGES.iter().map(|&(page, name)| {
                     ui::list_row(name, self.page == page).child(name).on_click(cx.listener(move |this, _, _, cx| {
                         this.page = page;
-                        if page == Page::Journal {
-                            this.journal.reload();
+                        match page {
+                            Page::Journal => this.journal.reload(),
+                            Page::Voice => voice::reload(this),
+                            Page::Skills => skills::reload(this),
+                            _ => {}
                         }
                         cx.notify();
                     }))
@@ -269,9 +283,11 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
             Page::Model => model::render(self, window, cx),
+            Page::Voice => voice::render(self, cx),
             Page::Keys => keys::render(self, cx),
             Page::Tools => pages::render_tools(self, cx),
             Page::Servers => servers::render(self, cx),
+            Page::Skills => skills::render(self, cx),
             Page::Behavior => pages::render_behavior(self, cx),
             Page::Journal => journal::render(self, cx),
         };

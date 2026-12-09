@@ -41,9 +41,12 @@ fn system_prompt(cfg: &Config) -> String {
 Réponse : orale, 1 à 3 phrases, naturelle, sans markdown, sans liste, sans emoji. Ne lis jamais à voix haute un chemin complet, du code ou une sortie brute : résume.\n\
 Outils : pendant une séquence d'outils tu n'écris AUCUN texte. Ton texte n'existe que dans la réponse finale, sans appel d'outil. Pas de phrase d'intention (« je vais… »). Tu as au plus {iters} appels au modèle par demande : groupe les actions. Si une demande est impossible, dis-le brièvement. Ne prétends jamais un succès que tu n'as pas vérifié.\n\
 Journal : log_read lit le journal d'AlbertBot (demandes, appels d'outils, erreurs, latences) quand on te demande ce qui s'est passé.\n\
-Fichiers et commandes : file_read, file_list, file_write, file_edit, file_move, file_delete (corbeille) et shell (PowerShell). Dossier de travail : {work}. Dossiers autorisés : {dirs}. {outside} Préfère ces outils au pilotage de l'écran quand ils suffisent.\n\
-Écran : computer_observe capture l'écran (coordonnées 0-1000 sur la capture), computer_act agit (clic, frappe, scroll, attente), computer_windows liste, met au premier plan ou attend une fenêtre. Travaille toujours sur la capture la plus récente. Pour agir dans une fenêtre qui n'est pas au premier plan : computer_windows focus, puis computer_observe, puis computer_act. Ouvrir une URL dans un navigateur au premier plan : keypress ctrl+l, type de l'URL complète (https://…), keypress enter, dans un seul computer_act. Après tout ce qui charge (page, vidéo, application), ajoute une action wait de 800 à 2000 ms avant de reobserver. Avant de déclarer la tâche finie, reobserve et vérifie que le résultat est visible. Si un appel identique n'a rien changé, ne le répète pas.",
+Fichiers et commandes : file_read, file_list, file_write, file_edit, file_move, file_delete (corbeille) et shell (PowerShell, non interactif : ne lance jamais un programme qui ne se termine pas seul, comme un serveur ou une interface). Dossier de travail : {work}. Dossiers autorisés : {dirs}. {outside} Préfère ces outils au pilotage de l'écran quand ils suffisent.\n\
+Écran : computer_observe capture l'écran (coordonnées 0-1000 sur la capture), computer_act agit (clic, frappe, scroll, attente), computer_windows liste, met au premier plan ou attend une fenêtre. Travaille toujours sur la capture la plus récente. Pour agir dans une fenêtre qui n'est pas au premier plan : computer_windows focus, puis computer_observe, puis computer_act. Ouvrir une URL dans un navigateur au premier plan : keypress ctrl+l, type de l'URL complète (https://…), keypress enter, dans un seul computer_act. Après tout ce qui charge (page, vidéo, application), ajoute une action wait de 800 à 2000 ms avant de reobserver. Avant de déclarer la tâche finie, reobserve et vérifie que le résultat est visible. Si un appel identique n'a rien changé, ne le répète pas.\n\
+Réglages : fichier {settings} (TOML). Pour ajouter un serveur MCP, ajoute une section [mcp.nom] avec command et args (ou url), puis appelle settings_reload : les réglages sont rechargés à la fin de ta réponse et les nouveaux outils sont disponibles à la demande suivante. Ne dis jamais de redémarrer AlbertBot.{skills}",
         iters = cfg.agent.max_tool_iters,
+        settings = crate::config::path().display(),
+        skills = crate::skills::prompt(&crate::skills::list(&crate::config::skills_dir()), &crate::config::skills_dir()),
         outside = if cfg.files.ask_outside {
             "Hors de ces dossiers, l'utilisateur doit confirmer de vive voix ; s'il refuse, n'essaie pas un autre moyen."
         } else {
@@ -125,15 +128,17 @@ impl Agent {
     /// Exécute un appel d'outil ; renvoie le message `tool` et, s'il y en a une,
     /// la capture d'écran à joindre.
     async fn run_tool(&self, call: &llm::ToolCall, ctx: &Ctx) -> (Value, Option<Value>) {
-        self.hud.status(hud::State::Tool, &call.name);
+        // Arguments journalisés pour le diagnostic (précision des clics, commandes).
+        let args: String = call.arguments.chars().take(300).collect();
+        // Journalisé au départ : si l'outil ne revient pas, le journal dit lequel.
+        self.lat.event("tool_start", json!({ "name": call.name, "args": args }));
+        self.hud.status(hud::State::Tool, &format!("{} · {}", call.name, args));
         let started = Instant::now();
         let result = match serde_json::from_str::<Value>(&call.arguments) {
             Ok(args) => self.tools.execute(&call.name, args, ctx).await,
             Err(e) => Err(anyhow::anyhow!("INVALID : arguments JSON illisibles ({e})")),
         };
         let ms = started.elapsed().as_millis();
-        // Arguments journalisés pour le diagnostic (précision des clics, commandes).
-        let args: String = call.arguments.chars().take(300).collect();
         let (text, image) = match result {
             Ok(Output::Text(t)) => (t, None),
             Ok(Output::Image(t, jpeg)) => (t, Some(llm::image_message(&jpeg))),
@@ -171,6 +176,7 @@ impl Agent {
 
         for iter in 0..self.max_iters {
             llm::prune_images(&mut messages, 1);
+            self.lat.event("llm_request", json!({ "iter": iter, "ms": t0.elapsed().as_millis() }));
             let (reply, spoke) = match self.ask(&messages, self.tools.schemas(), t0, &first_clause).await {
                 Ok(r) => r,
                 Err(e) => return self.fail(&e),

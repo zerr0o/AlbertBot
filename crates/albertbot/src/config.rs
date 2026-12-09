@@ -18,6 +18,7 @@ pub struct Config {
     pub files: Files,
     pub keys: Keys,
     pub dictation: Dictation,
+    pub voice: VoiceCfg,
     pub mcp: BTreeMap<String, McpServer>,
 }
 
@@ -39,6 +40,39 @@ pub struct Dictation {
     pub silence_ms: u64,
     /// Pause après chaque caractère tapé.
     pub type_delay_ms: u64,
+}
+
+/// Voix de l'assistant.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VoiceCfg {
+    /// `piper` : synthèse locale, très rapide. `api` : service compatible avec
+    /// l'API OpenAI `/audio/speech` (voix plus naturelles, délai réseau en plus).
+    pub provider: String,
+    /// Voix piper : nom d'un modèle de `models/piper` (sans `.onnx`).
+    pub piper_voice: String,
+    pub api_base_url: String,
+    pub api_model: String,
+    pub api_voice: String,
+    /// Variable d'environnement de la clé, si elle n'est pas dans le
+    /// gestionnaire d'identifiants (entrée `voice`).
+    pub api_key_env: String,
+    /// Fréquence du PCM 16 bits mono renvoyé par le service (OpenAI : 24000).
+    pub api_sample_rate: u32,
+}
+
+impl Default for VoiceCfg {
+    fn default() -> Self {
+        Self {
+            provider: "piper".into(),
+            piper_voice: "fr_FR-siwis-medium".into(),
+            api_base_url: "https://api.openai.com/v1".into(),
+            api_model: "gpt-4o-mini-tts".into(),
+            api_voice: "alloy".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            api_sample_rate: 24000,
+        }
+    }
 }
 
 impl Default for Keys {
@@ -214,16 +248,25 @@ impl Config {
     }
 }
 
-/// Racine du projet : `ALBERTBOT_ROOT`, sinon trois niveaux au-dessus de
-/// l'exécutable (`<racine>/target/<profil>/albertbot.exe`).
+/// Dossier d'AlbertBot : celui qui contient `models`, `skills`, `logs` et
+/// `albertbot.toml`. C'est `ALBERTBOT_ROOT`, sinon le dossier de l'exécutable
+/// s'il contient `models` (dossier de release), sinon trois niveaux au-dessus
+/// (`<dépôt>/target/<profil>/albertbot.exe`, pendant le développement).
 pub fn root() -> PathBuf {
     if let Ok(v) = std::env::var("ALBERTBOT_ROOT") {
         return PathBuf::from(v);
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.ancestors().nth(3).map(Path::to_path_buf))
-        .unwrap_or_default()
+    let exe = std::env::current_exe().unwrap_or_default();
+    match exe.parent() {
+        Some(dir) if dir.join("models").is_dir() => dir.to_path_buf(),
+        _ => exe.ancestors().nth(3).map(Path::to_path_buf).unwrap_or_default(),
+    }
+}
+
+/// Dossier des skills : fiches de savoir-faire que le modèle lit à la demande.
+/// Toujours autorisé en lecture et en écriture.
+pub fn skills_dir() -> PathBuf {
+    root().join("skills")
 }
 
 pub fn path() -> PathBuf {

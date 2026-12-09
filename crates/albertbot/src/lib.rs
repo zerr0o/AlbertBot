@@ -14,6 +14,7 @@ pub mod orchestrator;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
+pub mod skills;
 pub mod speech;
 pub mod stt;
 pub mod theme;

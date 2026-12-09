@@ -41,6 +41,14 @@ Les champs sont décrits dans `crates/albertbot/src/config.rs`.
   gestionnaire d'identifiants Windows, jamais dans ce fichier.
 - `[files] allowed_dirs` : dossiers où l'agent agit sans demander. Ailleurs, il
   demande une confirmation vocale (oui ou non). La suppression envoie à la corbeille.
+  `ask_outside = false` supprime cette confirmation : l'agent agit partout, avec vos droits.
+- `[voice]` : `provider = "piper"` (local, très rapide, voix de `models/piper`
+  choisie par `piper_voice`) ou `"api"` (service compatible OpenAI
+  `/audio/speech` : `api_base_url`, `api_model`, `api_voice`, `api_sample_rate`).
+  Sa clé va dans le gestionnaire d'identifiants, sinon dans `api_key_env`.
+- Skills : fiches de savoir-faire dans le dossier `skills` à côté d'AlbertBot
+  (`<nom>/SKILL.md` ou `<nom>.md`). Le modèle lit une fiche quand la demande
+  s'y rapporte. Ce dossier est toujours autorisé.
 - `[mcp.<nom>]` : serveur MCP stdio (`command`, `args`, `env`) ou HTTP (`url`,
   `headers`). `tools` limite les outils exposés.
 - `[keys]` : touches du mode agent (`agent`) et du mode dictée (`dictation`).

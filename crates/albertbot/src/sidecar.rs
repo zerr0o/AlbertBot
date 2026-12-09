@@ -59,8 +59,9 @@ impl SidecarClient {
 
 /// Lance le processus et branche le lecteur de frames sur la file de lecture audio.
 /// Retourne None si le binaire est absent (le MVP continue sans voix, log d'erreur).
-pub fn spawn(exe: &std::path::Path, queue: PlaybackQueue, device_rate: u32) -> Option<Arc<SidecarClient>> {
+pub fn spawn(exe: &std::path::Path, voice: &str, queue: PlaybackQueue, device_rate: u32) -> Option<Arc<SidecarClient>> {
     let mut child = Command::new(exe)
+        .env("ALBERTBOT_PIPER_VOICE", voice)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -13,7 +13,7 @@ const MAX_OUTPUT_CHARS: usize = 8_000;
 pub fn spec() -> Value {
     schema(
         "shell",
-        "Exécute une commande Windows PowerShell et renvoie sa sortie. Non interactif. cwd = dossier d'exécution (dossier de travail par défaut). Préfère les outils file_* pour lire et modifier des fichiers.",
+        "Exécute une commande Windows PowerShell et renvoie sa sortie. Non interactif, arrêté après un délai : ne lance pas de programme qui ne se termine pas seul (serveur, interface). cwd = dossier d'exécution (dossier de travail par défaut). Préfère les outils file_* pour lire et modifier des fichiers.",
         json!({ "type": "object", "properties": {
             "command": { "type": "string" },
             "cwd": { "type": "string" }

@@ -43,7 +43,9 @@ impl Client {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         Ok(Self {
-            http: reqwest::Client::new(),
+            // Un flux muet pendant deux minutes est abandonné : sans cela un
+            // fournisseur qui ne répond plus bloquerait le tour sans fin.
+            http: reqwest::Client::builder().read_timeout(std::time::Duration::from_secs(120)).build()?,
             url: format!("{}/chat/completions", p.base_url.trim_end_matches('/')),
             model: p.model.clone(),
             effort: cfg.brain.effort.clone(),
