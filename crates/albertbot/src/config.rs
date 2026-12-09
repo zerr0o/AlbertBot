@@ -100,12 +100,14 @@ pub struct Audio {
     pub preroll_s: f64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Files {
     /// Dossiers où l'agent écrit, déplace, supprime et exécute sans confirmation.
     /// Partout ailleurs, il demande une confirmation vocale.
     pub allowed_dirs: Vec<String>,
+    /// `false` : aucune confirmation, l'agent agit partout comme l'utilisateur.
+    pub ask_outside: bool,
     /// Délai maximal d'une commande PowerShell.
     pub shell_timeout_s: Option<u64>,
 }
@@ -126,6 +128,11 @@ pub struct McpServer {
     pub tools: Vec<String>,
 }
 
+impl Default for Files {
+    fn default() -> Self {
+        Self { allowed_dirs: Vec::new(), ask_outside: true, shell_timeout_s: None }
+    }
+}
 impl Default for Brain {
     fn default() -> Self {
         Self { provider: "basalt".into(), effort: "medium".into() }

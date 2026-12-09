@@ -36,3 +36,6 @@ gpui-component = "0.5.1"
 [[bin]]
 name = "albertbot"
 path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"

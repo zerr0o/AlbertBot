@@ -53,7 +53,7 @@ pub const RIM_INPUTSINK: usize = 1;
 pub const RIM_INPUT: usize = 0;
 
 pub const RI_KEY_BREAK: u16 = 0x0001; // bit "up" du FLAGS RAWKEYBOARD
-pub const RI_KEY_E0: u16 = 0x0100; // touche etendue (prefixe scancode E0)
+pub const RI_KEY_E0: u16 = 0x0002; // touche etendue (prefixe scancode E0)
 pub const RIM_TYPEMOUSE: u32 = 0;
 pub const RIM_TYPEKEYBOARD: u32 = 1;
 pub const RI_MOUSE_LEFT_BUTTON_DOWN: u32 = 0x0001;
@@ -283,7 +283,13 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
                 DBG_FILTERED_TAG.fetch_add(1, Ordering::Relaxed);
                 return; // injection de l'agent : ignoree
             }
-            let vkey = kb.VKey;
+            // Raw Input donne Ctrl et Alt sans leur côté : la touche de droite
+            // se reconnaît au préfixe E0 (Alt droit = AltGr sur un clavier AZERTY).
+            let vkey = match (kb.VKey, kb.Flags & RI_KEY_E0 != 0) {
+                (0x11, true) => VK_RCONTROL,
+                (0x12, true) => 0xA5, // VK_RMENU
+                (v, _) => v,
+            };
             if !state.config.keyboard_vkeys.contains(&vkey) {
                 DBG_VKEY_REJ.fetch_add(1, Ordering::Relaxed);
                 return;

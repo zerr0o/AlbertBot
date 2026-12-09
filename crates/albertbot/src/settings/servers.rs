@@ -263,6 +263,21 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(
             div()
                 .flex()
+                .items_center()
+                .gap(px(12.))
+                .pb(px(14.))
+                .child(ui::button("s-refresh", "Reconnecter les serveurs", Kind::Secondary).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        crate::orchestrator::refresh();
+                        this.note = "Serveurs reconnectés avec les réglages appliqués.".into();
+                        cx.notify();
+                    },
+                )))
+                .child(ui::help("Relance les serveurs en service et relit leurs outils. Utile après la mise à jour d'un serveur.")),
+        )
+        .child(
+            div()
+                .flex()
                 .gap(px(28.))
                 .py(px(18.))
                 .border_t_1()

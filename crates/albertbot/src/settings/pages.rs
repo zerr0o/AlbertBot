@@ -1,4 +1,5 @@
 //! Pages « Outils » et « Comportement » : réglages simples, un champ par valeur.
+use gpui_component::{switch::Switch, Sizable as _};
 use super::ui::{self, c, Kind};
 use super::{field, field_on, input, line, set, Settings};
 use crate::theme::*;
@@ -142,6 +143,16 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     ),
             ),
         )
+        .child(ui::setting_row(
+            "Confirmation hors des dossiers autorisés",
+            "Désactivé : l'agent lit, écrit, supprime et exécute partout sans demander, avec vos droits.",
+            Switch::new("ask-outside").small().checked(s.cfg.files.ask_outside).on_click(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.cfg.files.ask_outside = *checked;
+                    cx.notify();
+                },
+            )),
+        ))
         .child(ui::setting_row(
             "Délai maximal d'une commande",
             "Au-delà, la commande PowerShell est arrêtée. Vide : 60 s.",

@@ -53,6 +53,8 @@ pub fn schemas() -> Vec<Value> {
 
 pub struct Files {
     pub allowed_dirs: Vec<String>,
+    /// Faux : l'utilisateur a levé la confirmation hors des dossiers autorisés.
+    pub ask_outside: bool,
     pub work_dir: PathBuf,
     pub shell_timeout_s: u64,
 }
@@ -71,6 +73,7 @@ impl Files {
     pub fn new(cfg: &crate::config::Files) -> Self {
         Self {
             allowed_dirs: cfg.allowed_dirs.clone(),
+            ask_outside: cfg.ask_outside,
             work_dir: access::work_dir(&cfg.allowed_dirs),
             shell_timeout_s: cfg.shell_timeout_s.unwrap_or(60),
         }
@@ -80,7 +83,7 @@ impl Files {
     /// `verb` décrit l'action à l'infinitif (« Supprimer »).
     async fn checked(&self, raw: &str, verb: &str, ctx: &Ctx) -> Result<PathBuf> {
         let path = access::resolve(raw, &self.work_dir);
-        if !access::is_allowed(&path, &self.allowed_dirs) {
+        if self.ask_outside && !access::is_allowed(&path, &self.allowed_dirs) {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| show(&path));
             let spoken = format!("{verb} {name}, hors des dossiers autorisés ?");
             if !ctx.confirm.ask(&spoken, &format!("{verb} {} ?", show(&path))).await {

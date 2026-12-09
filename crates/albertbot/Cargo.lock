@@ -53,6 +53,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "cpal",
+ "embed-resource",
  "futures",
  "gpui",
  "gpui-component",

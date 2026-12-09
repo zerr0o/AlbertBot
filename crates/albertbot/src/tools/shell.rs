@@ -30,8 +30,8 @@ pub async fn execute(files: &Files, args: &Value, ctx: &Ctx) -> Result<String> {
     if !cwd.is_dir() {
         bail!("dossier introuvable : {}", show(&cwd));
     }
-    let free = access::is_allowed(&cwd, &files.allowed_dirs)
-        && !access::shell_leaves_allowed(command, &files.allowed_dirs);
+    let free = !files.ask_outside
+        || (access::is_allowed(&cwd, &files.allowed_dirs) && !access::shell_leaves_allowed(command, &files.allowed_dirs));
     if !free {
         let shown: String = command.chars().take(160).collect();
         if !ctx.confirm.ask("Exécuter une commande hors des dossiers autorisés ?", &format!("Exécuter : {shown}")).await {
@@ -47,6 +47,7 @@ pub async fn execute(files: &Files, args: &Value, ctx: &Ctx) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
+        .creation_flags(crate::NO_WINDOW)
         .spawn()
         .context("lancement de powershell.exe")?;
     let timeout = Duration::from_secs(files.shell_timeout_s);

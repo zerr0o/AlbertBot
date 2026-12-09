@@ -5,6 +5,7 @@
 //!            {"sr":N,"n":M,"id":I} suivie de M échantillons i16 LE bruts.
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,7 +63,8 @@ pub fn spawn(exe: &std::path::Path, queue: PlaybackQueue, device_rate: u32) -> O
     let mut child = Command::new(exe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::null())
+        .creation_flags(crate::NO_WINDOW)
         .spawn()
         .ok()?;
     let stdin = child.stdin.take()?;

@@ -19,3 +19,7 @@ pub mod stt;
 pub mod theme;
 pub mod tools;
 pub mod voice;
+
+/// Drapeau de création `CREATE_NO_WINDOW` : AlbertBot n'a pas de console, donc
+/// sans lui chaque processus enfant en console ouvrirait sa propre fenêtre.
+pub const NO_WINDOW: u32 = 0x0800_0000;

@@ -59,6 +59,12 @@ pub fn apply_config(cfg: Config) {
     }
 }
 
+/// Reconstruit l'agent avec les réglages courants : reconnecte les serveurs
+/// MCP et relit leurs listes d'outils.
+pub fn refresh() {
+    apply_config((*config::get()).clone());
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum State {
     Ready,

@@ -362,6 +362,7 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
 const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_QUIT: usize = 101;
 const ID_SETTINGS: usize = 102;
+const ID_REFRESH: usize = 103;
 
 static TRAY_TX: OnceLock<Sender<AppMsg>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -384,6 +385,10 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let msg = match wp.0 & 0xFFFF {
                     ID_QUIT => Some(AppMsg::Quit),
                     ID_SETTINGS => Some(AppMsg::OpenSettings),
+                    ID_REFRESH => {
+                        crate::orchestrator::refresh();
+                        None
+                    }
                     _ => None,
                 };
                 if let (Some(msg), Some(tx)) = (msg, TRAY_TX.get()) {
@@ -416,6 +421,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             return;
         };
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Réglages"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH, w!("Reconnecter les serveurs MCP"));
         if let Err(e) = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quitter")) {
             eprintln!("[hud] AppendMenuW a échoué : {e}");
         }
@@ -480,7 +486,11 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
             };
             TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-            let icon = LoadIconW(None, IDI_APPLICATION).ok();
+            // Icône de l'exécutable (ressource n° 1), sinon l'icône générique de Windows.
+            let icon = LoadImageW(Some(hinstance), PCWSTR(1 as _), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED)
+                .map(|h| HICON(h.0))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                .ok();
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;

@@ -110,6 +110,7 @@ impl Server {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
+                .creation_flags(crate::NO_WINDOW)
                 .spawn()
                 .with_context(|| format!("lancement de {}", cfg.command))?;
             let stdin = child.stdin.take().context("stdin du serveur")?;
