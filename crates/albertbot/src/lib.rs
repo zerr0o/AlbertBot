@@ -14,5 +14,6 @@ pub mod secrets;
 pub mod sidecar;
 pub mod speech;
 pub mod stt;
+pub mod theme;
 pub mod tools;
 pub mod voice;

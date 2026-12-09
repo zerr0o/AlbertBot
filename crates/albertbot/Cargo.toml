@@ -31,7 +31,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 albertbot-io = { path = "../albertbot-io" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+gpui-component = "0.5.1"
 
 [[bin]]
 name = "albertbot"
 path = "src/main.rs"
+
+[[bin]]
+name = "albertbot-tools"
+path = "src/bin/tools/main.rs"

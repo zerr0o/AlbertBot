@@ -1,0 +1,64 @@
+# AlbertBot
+
+Assistant vocal de bureau pour Windows, en Rust. Appui sur une touche, parole,
+réponse orale. L'agent peut piloter l'écran, gérer des fichiers, exécuter des
+commandes PowerShell et appeler des serveurs MCP.
+
+## Structure
+
+| Dossier | Rôle |
+|---|---|
+| `crates/albertbot` | L'application : `albertbot.exe` (assistant) et `albertbot-tools.exe` (paramétrage) |
+| `crates/albertbot-io` | Capture d'écran DXGI et push-to-talk Raw Input |
+| `crates/tts-sidecar` | Voix piper, dans un processus séparé |
+| `spikes/` | Mesures et prototypes de la phase 0, hors build |
+| `models/` | Modèles parakeet (transcription) et piper (voix), non versionnés |
+
+`albertbot` est hors du workspace Cargo : piper et parakeet demandent deux
+versions incompatibles d'ONNX Runtime. C'est aussi la raison du sidecar.
+
+## Compiler et lancer
+
+```
+cargo build --release
+cd crates/albertbot
+cargo build --release
+cargo test --lib
+../../target/release/albertbot.exe
+```
+
+## Configuration
+
+`albertbot.toml` à la racine, ou le fichier désigné par `ALBERTBOT_CONFIG`.
+Les changements prennent effet au redémarrage. Les champs sont décrits dans
+`crates/albertbot/src/config.rs`.
+
+- `[providers.<nom>]` : toute API compatible OpenAI (`base_url`, `model`).
+  `[brain] provider` choisit le fournisseur actif. Les clés API vont dans le
+  gestionnaire d'identifiants Windows, jamais dans ce fichier.
+- `[files] allowed_dirs` : dossiers où l'agent agit sans demander. Ailleurs, il
+  demande une confirmation vocale (oui ou non). La suppression envoie à la corbeille.
+- `[mcp.<nom>]` : serveur MCP stdio (`command`, `args`, `env`) ou HTTP (`url`,
+  `headers`). `tools` limite les outils exposés.
+- `[agent]` : pauses du pilotage de l'écran (`action_gap_ms`, `focus_settle_ms`,
+  `type_delay_ms`) et nombre maximal d'appels au modèle par demande.
+
+## Utilisation
+
+- F13 ou bouton latéral de la souris, maintenu : parler.
+- Nouvel appui pendant une réponse : coupe et écoute.
+- Échap : arrête tout.
+
+## Diagnostic
+
+- `logs/albertbot-latency.jsonl` : un événement par ligne (latences, appels d'outils).
+- Envoyer une demande sans micro : un datagramme UDP texte sur `127.0.0.1:39017`
+  (`tests/inject_test.py`).
+- `cargo run --release --example type_check` : vérifie la frappe dans le
+  Bloc-notes. Ouvre une fenêtre et prend le clavier pendant quelques secondes.
+
+## Limites connues
+
+- L'outil `shell` n'est pas un bac à sable. Le contrôle des chemins d'une
+  commande est une heuristique sur son texte.
+- Le client MCP couvre les outils seulement : pas d'OAuth ni de ressources.

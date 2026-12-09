@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::theme;
 use gpui::{
     point, prelude::*, px, size, Bounds, App, Application, Context, Entity, Render,
     SharedString, Timer, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
@@ -60,12 +61,12 @@ impl State {
     /// Couleur du point d'état : jetons de statut de Prime Agent Studio.
     fn color(self) -> u32 {
         match self {
-            State::Boot | State::Ready => 0x96979d,
-            State::Listening => 0x96bca5,
-            State::Thinking | State::Tool => 0xb7b2e7,
-            State::Speaking => 0x88b6f6,
-            State::Confirm => 0xdab982,
-            State::Error => 0xe8a2a2,
+            State::Boot | State::Ready => theme::MUTED,
+            State::Listening => theme::GREEN,
+            State::Thinking | State::Tool => theme::ACCENT,
+            State::Speaking => theme::BLUE,
+            State::Confirm => theme::AMBER,
+            State::Error => theme::RED,
         }
     }
 }
@@ -461,23 +462,23 @@ impl Render for Hud {
         // Surface, ligne et textes : jetons sombres de Prime Agent Studio.
         div()
             .size_full()
-            .bg(gpui::rgba(0x26272bf0))
+            .bg(gpui::rgba(theme::SURFACE_RAISED << 8 | 0xf0))
             .border_1()
-            .border_color(gpui::rgba(0x303135ff))
+            .border_color(gpui::rgb(theme::LINE))
             .rounded(px(12.))
             .flex()
             .flex_col()
             .justify_center()
             .px(px(16.))
             .gap(px(6.))
-            .font_family("Segoe UI Variable Text")
+            .font_family(theme::FONT_UI)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(14.))
-                    .text_color(gpui::rgb(0xededea))
+                    .text_color(gpui::rgb(theme::TEXT))
                     .child(div().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
                     .child(self.state.label()),
             )
@@ -485,7 +486,7 @@ impl Render for Hud {
                 div()
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .text_color(gpui::rgb(0x96979d))
+                    .text_color(gpui::rgb(theme::MUTED))
                     .child(self.detail.clone()),
             )
     }

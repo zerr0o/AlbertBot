@@ -1,0 +1,443 @@
+//! Page « Serveurs MCP » : serveurs stdio ou HTTP, test de connexion et liste
+//! blanche d'outils.
+use super::ui::{self, c, Kind};
+use super::{field, field_on, input, line, set, tokio, unique_name, Settings};
+use albertbot::config::McpServer;
+use albertbot::theme::*;
+use albertbot::tools::mcp;
+use gpui::{prelude::*, *};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::switch::Switch;
+use gpui_component::Sizable;
+use std::collections::BTreeMap;
+
+pub enum Probe {
+    Running,
+    /// Outils annoncés : (nom, description).
+    Done(Vec<(String, String)>),
+    Failed(String),
+}
+
+pub struct Servers {
+    selected: String,
+    /// Type affiché ; AlbertBot choisit HTTP dès que `url` est rempli.
+    http: bool,
+    name: Entity<InputState>,
+    command: Entity<InputState>,
+    args: Entity<InputState>,
+    env: Entity<InputState>,
+    url: Entity<InputState>,
+    headers: Entity<InputState>,
+    /// Dernier test de chaque serveur, gardé pendant la session.
+    probes: BTreeMap<String, Probe>,
+}
+
+fn current(s: &mut Settings) -> Option<&mut McpServer> {
+    s.cfg.mcp.get_mut(&s.servers.selected)
+}
+
+fn lines(s: InputState) -> InputState {
+    s.auto_grow(2, 8)
+}
+
+impl Servers {
+    pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
+        Self {
+            selected: String::new(),
+            http: false,
+            name: field_on(window, cx, "nom", line, |s, ev, v, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    rename(s, v, window, cx);
+                }
+            }),
+            command: field(window, cx, "npx", line, |s, v| {
+                if let Some(m) = current(s) {
+                    m.command = v.trim().to_string();
+                }
+            }),
+            args: field(window, cx, "-y @modelcontextprotocol/server-filesystem C:/travail", lines, |s, v| {
+                if let Some(m) = current(s) {
+                    m.args = parse_args(v);
+                }
+            }),
+            env: field(window, cx, "CLE=valeur", lines, |s, v| {
+                if let Some(m) = current(s) {
+                    m.env = parse_pairs(v, '=');
+                }
+            }),
+            url: field(window, cx, "https://exemple.com/mcp", line, |s, v| {
+                if let Some(m) = current(s) {
+                    m.url = v.trim().to_string();
+                }
+            }),
+            headers: field(window, cx, "Authorization: Bearer …", lines, |s, v| {
+                if let Some(m) = current(s) {
+                    m.headers = parse_pairs(v, ':');
+                }
+            }),
+            probes: BTreeMap::new(),
+        }
+    }
+}
+
+/// Arguments : un par ligne si le texte a plusieurs lignes, sinon séparés par
+/// des espaces, les guillemets regroupant un argument qui contient des espaces.
+pub fn parse_args(text: &str) -> Vec<String> {
+    if text.trim().contains('\n') {
+        return text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    }
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    args.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        args.push(cur);
+    }
+    args
+}
+
+/// Une paire par ligne, `CLE=valeur` ou `Nom: valeur` selon `sep` ; les lignes
+/// sans séparateur ou sans clé sont ignorées.
+pub fn parse_pairs(text: &str, sep: char) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.split_once(sep))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+fn pairs_text(map: &BTreeMap<String, String>, sep: &str) -> String {
+    map.iter().map(|(k, v)| format!("{k}{sep}{v}")).collect::<Vec<_>>().join("\n")
+}
+
+/// Ajoute l'outil à la liste blanche, ou l'en retire.
+fn toggle(list: &mut Vec<String>, tool: &str) {
+    match list.iter().position(|t| t == tool) {
+        Some(i) => {
+            list.remove(i);
+        }
+        None => list.push(tool.to_string()),
+    }
+}
+
+pub fn select(s: &mut Settings, name: Option<String>, window: &mut Window, cx: &mut Context<Settings>) {
+    let name = name
+        .filter(|n| s.cfg.mcp.contains_key(n))
+        .or_else(|| s.cfg.mcp.keys().next().cloned())
+        .unwrap_or_default();
+    let m = s.cfg.mcp.get(&name).cloned().unwrap_or_default();
+    s.servers.selected = name.clone();
+    s.servers.http = !m.url.is_empty();
+    let f = &s.servers;
+    set(&f.name, name, window, cx);
+    set(&f.command, m.command, window, cx);
+    set(&f.args, m.args.join("\n"), window, cx);
+    set(&f.env, pairs_text(&m.env, "="), window, cx);
+    set(&f.url, m.url, window, cx);
+    set(&f.headers, pairs_text(&m.headers, ": "), window, cx);
+}
+
+fn rename(s: &mut Settings, new: &str, window: &mut Window, cx: &mut Context<Settings>) {
+    let new = new.trim();
+    let old = s.servers.selected.clone();
+    if old.is_empty() || new == old {
+        return;
+    }
+    if new.is_empty() || s.cfg.mcp.contains_key(new) {
+        s.note = format!("Nom refusé : « {new} » est vide ou déjà pris.");
+        set(&s.servers.name, old, window, cx);
+        return;
+    }
+    let m = s.cfg.mcp.remove(&old).unwrap_or_default();
+    s.cfg.mcp.insert(new.to_string(), m);
+    if let Some(p) = s.servers.probes.remove(&old) {
+        s.servers.probes.insert(new.to_string(), p);
+    }
+    s.servers.selected = new.to_string();
+}
+
+/// Change de type ; les champs de l'autre type sont vidés, sinon AlbertBot
+/// choisirait HTTP dès qu'une URL traîne.
+fn set_type(s: &mut Settings, http: bool, window: &mut Window, cx: &mut Context<Settings>) {
+    if s.servers.http == http {
+        return;
+    }
+    s.servers.http = http;
+    let f = &s.servers;
+    let cleared: &[&Entity<InputState>] = if http { &[&f.command, &f.args, &f.env] } else { &[&f.url, &f.headers] };
+    for state in cleared {
+        set(state, "", window, cx);
+    }
+}
+
+/// Connecte le serveur tel qu'il est édité et liste ses outils.
+fn test(s: &mut Settings, cx: &mut Context<Settings>) {
+    let name = s.servers.selected.clone();
+    let Some(cfg) = s.cfg.mcp.get(&name).cloned() else { return };
+    s.servers.probes.insert(name.clone(), Probe::Running);
+    let job = tokio().spawn(async move {
+        match mcp::probe(&cfg).await {
+            // Le serveur est arrêté ici, dans le runtime, à la fin du bloc.
+            Ok((_server, tools)) => Ok(tools.into_iter().map(|(n, d, _)| (n, d)).collect()),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    });
+    cx.spawn(async move |this, cx| {
+        let result = job.await.unwrap_or_else(|e| Err(e.to_string()));
+        let _ = this.update(cx, |s, cx| {
+            let probe = match result {
+                Ok(tools) => Probe::Done(tools),
+                Err(e) => Probe::Failed(e),
+            };
+            s.servers.probes.insert(name, probe);
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn state_color(s: &Settings, name: &str) -> u32 {
+    match s.servers.probes.get(name) {
+        _ if !s.cfg.mcp[name].enabled => FAINT,
+        Some(Probe::Running) => BLUE,
+        Some(Probe::Done(_)) => GREEN,
+        Some(Probe::Failed(_)) => RED,
+        None => FAINT,
+    }
+}
+
+pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let list = div()
+        .w(px(208.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .children(s.cfg.mcp.iter().map(|(name, m)| {
+            let n = name.clone();
+            ui::list_row(SharedString::from(format!("s-{name}")), *name == s.servers.selected)
+                .child(ui::dot(state_color(s, name)))
+                .child(div().flex_1().truncate().child(name.clone()))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(c(FAINT))
+                        .child(if m.enabled { "activé" } else { "désactivé" }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| select(this, Some(n.clone()), window, cx)))
+        }))
+        .child(div().pt(px(8.)).child(ui::button("s-add", "Ajouter un serveur", Kind::Secondary).on_click(
+            cx.listener(|this, _, window, cx| {
+                let name = unique_name(&this.cfg.mcp, "serveur");
+                this.cfg.mcp.insert(name.clone(), McpServer::default());
+                select(this, Some(name), window, cx);
+            }),
+        )));
+
+    let detail = if s.servers.selected.is_empty() {
+        div().child(ui::help("Aucun serveur. Ajoutez-en un pour donner de nouveaux outils à AlbertBot."))
+    } else {
+        render_detail(s, cx)
+    };
+
+    div()
+        .child(ui::page_title("Serveurs MCP", "Outils externes · stdio ou HTTP · liste blanche"))
+        .child(
+            div()
+                .flex()
+                .gap(px(28.))
+                .py(px(18.))
+                .border_t_1()
+                .border_color(c(LINE))
+                .child(list)
+                .child(div().flex_1().min_w(px(0.)).child(detail)),
+        )
+}
+
+fn lines_input(state: &Entity<InputState>) -> Input {
+    Input::new(state).font_family(FONT_MONO).text_size(px(TEXT_UI))
+}
+
+fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let f = &s.servers;
+    let m = &s.cfg.mcp[&f.selected];
+    let enabled = div()
+        .h(px(CONTROL_H))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            Switch::new("s-enabled")
+                .small()
+                .checked(m.enabled)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    if let Some(m) = current(this) {
+                        m.enabled = *checked;
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(div().text_color(c(MUTED)).child("Activé"));
+
+    let kind = ui::segmented([("stdio", false), ("HTTP", true)].map(|(text, http)| {
+        ui::segment(SharedString::from(format!("type-{text}")), text, f.http == http)
+            .on_click(cx.listener(move |this, _, window, cx| set_type(this, http, window, cx)))
+    }));
+
+    let transport = if f.http {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(ui::block("URL").child(input(&f.url, true)))
+            .child(ui::block("En-têtes").child(lines_input(&f.headers)).child(ui::help("Un par ligne : Nom: valeur.")))
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                ui::block("Commande")
+                    .child(input(&f.command, true))
+                    .child(ui::help("Lancée par cmd /C : npx, uvx et les scripts .cmd fonctionnent.")),
+            )
+            .child(ui::block("Arguments").child(lines_input(&f.args)).child(ui::help(
+                "Un par ligne, ou séparés par des espaces. Guillemets pour un argument qui contient des espaces.",
+            )))
+            .child(
+                ui::block("Variables d'environnement")
+                    .child(lines_input(&f.env))
+                    .child(ui::help("Une par ligne : CLE=valeur.")),
+            )
+    };
+
+    let probe = f.probes.get(&f.selected);
+    let outcome = match probe {
+        None => ui::status(FAINT, "Pas encore testé"),
+        Some(Probe::Running) => ui::status(BLUE, "Connexion…"),
+        Some(Probe::Done(t)) => ui::status(GREEN, format!("Connecté · {} outil{}", t.len(), if t.len() > 1 { "s" } else { "" })),
+        Some(Probe::Failed(e)) => ui::status(RED, format!("Échec · {e}")),
+    };
+    let running = matches!(probe, Some(Probe::Running));
+
+    // Outils annoncés, plus ceux de la liste blanche que le serveur n'annonce pas (ou pas encore).
+    let mut tools: Vec<(String, String)> = match probe {
+        Some(Probe::Done(t)) => t.clone(),
+        _ => Vec::new(),
+    };
+    for name in &m.tools {
+        if !tools.iter().any(|(n, _)| n == name) {
+            tools.push((name.clone(), "Absent du dernier test".into()));
+        }
+    }
+    let summary = match (m.tools.len(), tools.len()) {
+        (_, 0) => "Testez le serveur pour lister ses outils.".to_string(),
+        (0, n) => format!("Aucune case cochée : les {n} outils sont exposés."),
+        (k, n) => format!("{k} outil{} exposé{} sur {n}.", if k > 1 { "s" } else { "" }, if k > 1 { "s" } else { "" }),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(18.))
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .gap(px(16.))
+                .child(ui::block("Nom").flex_1().child(input(&f.name, false)))
+                .child(enabled),
+        )
+        .child(ui::block("Type").child(div().flex().child(kind)))
+        .child(transport)
+        .child(
+            div().flex().items_center().gap(px(12.)).child(
+                ui::button("s-test", "Tester", Kind::Secondary).on_click(cx.listener(move |this, _, _, cx| {
+                    if !running {
+                        test(this, cx);
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(div().flex_1().min_w(px(0.)).child(outcome)),
+        )
+        .child(
+            ui::block("Outils exposés")
+                .child(ui::status(AMBER, "Chaque outil exposé allonge le prompt et ralentit la première réponse."))
+                .child(ui::help(summary))
+                .child(div().flex().flex_col().gap(px(2.)).children(tools.into_iter().map(|(name, description)| {
+                    let checked = m.tools.contains(&name);
+                    let tool = name.clone();
+                    ui::list_row(SharedString::from(format!("t-{name}")), false)
+                        .child(ui::checkbox(checked))
+                        .child(ui::mono(name).flex_none().text_color(c(TEXT)))
+                        .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(TEXT_META)).child(description))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(m) = current(this) {
+                                toggle(&mut m.tools, &tool);
+                            }
+                            cx.notify();
+                        }))
+                }))),
+        )
+        .child(div().child(
+            ui::button("s-remove", "Supprimer le serveur", Kind::Danger).on_click(cx.listener(|this, _, window, cx| {
+                let name = this.servers.selected.clone();
+                this.cfg.mcp.remove(&name);
+                this.servers.probes.remove(&name);
+                select(this, None, window, cx);
+            })),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pairs_text, parse_args, parse_pairs, toggle};
+
+    #[test]
+    fn args_split_on_spaces_with_quotes() {
+        assert_eq!(parse_args("-y  pkg \"C:/Mes documents\" \"\""), ["-y", "pkg", "C:/Mes documents", ""]);
+        assert!(parse_args("   ").is_empty());
+    }
+
+    #[test]
+    fn args_one_per_line_keep_spaces() {
+        assert_eq!(parse_args("-y\nC:/Mes documents\n\n"), ["-y", "C:/Mes documents"]);
+    }
+
+    #[test]
+    fn pairs_parse_env_and_headers() {
+        let env = parse_pairs("A=1\nB = x=y\nsans\n=vide", '=');
+        assert_eq!(env.len(), 2);
+        assert_eq!(env["B"], "x=y");
+        let headers = parse_pairs("Authorization: Bearer t", ':');
+        assert_eq!(headers["Authorization"], "Bearer t");
+        assert_eq!(parse_pairs(&pairs_text(&env, "="), '='), env);
+    }
+
+    #[test]
+    fn toggle_adds_then_removes() {
+        let mut list = vec!["a".to_string()];
+        toggle(&mut list, "b");
+        toggle(&mut list, "a");
+        assert_eq!(list, ["b"]);
+    }
+}
