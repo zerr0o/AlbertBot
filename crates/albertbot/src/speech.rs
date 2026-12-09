@@ -80,6 +80,37 @@ pub fn yes_no(text: &str) -> Option<bool> {
     }
 }
 
+const FRAME_MS: usize = 20;
+/// Sous ce niveau (RMS), une trame est du silence quel que soit le micro.
+const NOISE_FLOOR: f32 = 0.003;
+
+fn frame_levels(samples: &[f32], rate: u32) -> Vec<f32> {
+    let frame = (rate as usize * FRAME_MS / 1000).max(1);
+    samples
+        .chunks(frame)
+        .map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt())
+        .collect()
+}
+
+/// Vrai si l'enregistrement contient autre chose que du silence.
+pub fn has_speech(samples: &[f32], rate: u32) -> bool {
+    frame_levels(samples, rate).into_iter().any(|l| l > NOISE_FLOOR)
+}
+
+/// Vrai si l'enregistrement finit par au moins `silence_ms` de silence : la
+/// phrase en cours est terminée. Le seuil suit le niveau de la voix (12 % de
+/// la trame la plus forte), donc il ne dépend pas du gain du micro.
+pub fn phrase_ended(samples: &[f32], rate: u32, silence_ms: u64) -> bool {
+    let levels = frame_levels(samples, rate);
+    let needed = (silence_ms as usize / FRAME_MS).max(1);
+    if levels.len() < needed {
+        return false;
+    }
+    let peak = levels.iter().copied().fold(0.0f32, f32::max);
+    let quiet = NOISE_FLOOR.max(peak * 0.12);
+    levels[levels.len() - needed..].iter().all(|&l| l < quiet)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +153,23 @@ mod tests {
         assert_eq!(yes_no("oui euh non"), None);
         assert_eq!(yes_no("peut-être"), None);
         assert_eq!(yes_no("nonobstant"), None);
+    }
+
+    fn tone(ms: usize, level: f32) -> Vec<f32> {
+        (0..16 * ms).map(|i| level * (i as f32 * 0.3).sin()).collect()
+    }
+
+    #[test]
+    fn phrase_ends_after_enough_silence_whatever_the_mic_gain() {
+        for gain in [0.02f32, 0.5] {
+            let mut rec = tone(600, gain);
+            assert!(has_speech(&rec, 16000));
+            assert!(!phrase_ended(&rec, 16000, 400));
+            rec.extend(tone(200, gain * 0.02));
+            assert!(!phrase_ended(&rec, 16000, 400));
+            rec.extend(tone(300, gain * 0.02));
+            assert!(phrase_ended(&rec, 16000, 400));
+        }
+        assert!(!has_speech(&tone(500, 0.001), 16000));
     }
 }

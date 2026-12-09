@@ -1,7 +1,7 @@
 //! Pages « Outils » et « Comportement » : réglages simples, un champ par valeur.
 use super::ui::{self, c, Kind};
 use super::{field, field_on, input, line, set, Settings};
-use albertbot::theme::*;
+use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 
@@ -17,12 +17,14 @@ pub struct Behavior {
     type_delay: Entity<InputState>,
     preroll: Entity<InputState>,
     dump_frames: Entity<InputState>,
+    /// Libellés des écrans, lus à l'ouverture de la fenêtre.
+    monitors: Vec<String>,
 }
 
 const CORNERS: [(&str, &str); 4] = [("tl", "Haut gauche"), ("tr", "Haut droite"), ("bl", "Bas gauche"), ("br", "Bas droite")];
 
 /// Nombre saisi ; une saisie invalide laisse la valeur précédente.
-fn num<T: std::str::FromStr>(v: &str, slot: &mut T) {
+pub fn num<T: std::str::FromStr>(v: &str, slot: &mut T) {
     if let Ok(n) = v.trim().parse() {
         *slot = n;
     }
@@ -53,6 +55,11 @@ impl Behavior {
             type_delay: field(window, cx, "8", line, |s, v| num(v, &mut s.cfg.agent.type_delay_ms)),
             preroll: field(window, cx, "0.48", line, |s, v| num(v, &mut s.cfg.audio.preroll_s)),
             dump_frames: field(window, cx, "vide = désactivé", line, |s, v| s.cfg.agent.dump_frames = v.trim().to_string()),
+            monitors: crate::hud::monitors()
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("Écran {} · {} × {}", i + 1, m.work.right - m.work.left, m.work.bottom - m.work.top))
+                .collect(),
         }
     }
 }
@@ -80,7 +87,7 @@ fn add_dir(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
 }
 
 /// Champ numérique étroit suivi de son unité.
-fn number(state: &Entity<InputState>, unit: &'static str) -> Div {
+pub fn number(state: &Entity<InputState>, unit: &'static str) -> Div {
     div()
         .flex()
         .items_center()
@@ -152,8 +159,18 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
             }),
         )
     }));
+    let names = std::iter::once("Écran principal".to_string()).chain(b.monitors.iter().cloned());
+    let monitor = ui::segmented(names.enumerate().map(|(i, text)| {
+        let n = i as u32;
+        ui::segment(("monitor", i), text, s.cfg.hud.monitor == n).on_click(cx.listener(move |this, _, _, cx| {
+            this.cfg.hud.monitor = n;
+            cx.notify();
+        }))
+    }))
+    .flex_wrap();
     div()
         .child(ui::page_title("Comportement", "HUD · actions sur le bureau · audio · diagnostic"))
+        .child(ui::setting_row("Écran du HUD", "Écran où s'affiche la petite fenêtre d'état.", monitor))
         .child(ui::setting_row("Coin du HUD", "Position de la petite fenêtre d'état.", corner))
         .child(ui::setting_row(
             "Itérations d'outils max",

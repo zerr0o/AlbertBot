@@ -2,9 +2,9 @@
 //! envoi d'une demande texte à AlbertBot.
 use super::ui::{self, c, Kind};
 use super::{field_on, input, line, set, Settings};
-use albertbot::config;
-use albertbot::orchestrator::INJECT_PORT;
-use albertbot::theme::*;
+use crate::config;
+use crate::orchestrator::INJECT_PORT;
+use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::Value;
@@ -119,7 +119,7 @@ fn send(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let j = &s.journal;
     let events = if j.missing {
-        ui::status(FAINT, "Aucun journal pour l'instant : AlbertBot n'a pas encore démarré.")
+        ui::status(FAINT, "Aucun journal pour l'instant.")
     } else {
         div().flex().flex_col().children(j.events.iter().map(|e| {
             div()
@@ -141,7 +141,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(
             ui::section(
                 "Envoyer une demande",
-                Some("Le texte arrive à AlbertBot comme une phrase dictée. AlbertBot doit être lancé."),
+                Some("Le texte arrive à AlbertBot comme une phrase dictée."),
             )
             .child(
                 div().flex().gap(px(8.)).child(div().flex_1().child(input(&j.inject, false))).child(

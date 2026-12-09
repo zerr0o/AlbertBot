@@ -1,7 +1,7 @@
 //! Petits éléments d'interface au style Prime Agent Studio. Les champs texte
 //! viennent de gpui-component ; le reste est écrit ici pour tenir les jetons
 //! exacts (les boutons de gpui-component 0.5.1 passent leur texte en rouge au survol).
-use albertbot::theme::*;
+use crate::theme::*;
 use gpui::{prelude::*, *};
 
 pub fn c(hex: u32) -> Rgba {
@@ -159,7 +159,7 @@ pub fn checkbox(checked: bool) -> Div {
 }
 
 /// Option d'un choix segmenté (cadre posé par `segmented`).
-pub fn segment(id: impl Into<ElementId>, text: &'static str, on: bool) -> Stateful<Div> {
+pub fn segment(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(28.))
@@ -177,7 +177,7 @@ pub fn segment(id: impl Into<ElementId>, text: &'static str, on: bool) -> Statef
                 d.text_color(c(MUTED)).hover(|s| s.text_color(c(TEXT)))
             }
         })
-        .child(text)
+        .child(text.into())
 }
 
 pub fn segmented(options: impl IntoIterator<Item = Stateful<Div>>) -> Div {

@@ -91,6 +91,9 @@ pub fn schemas() -> Vec<Value> {
 /// Exécution bloquante (captures, pauses entre actions) : à lancer hors du
 /// runtime async. `stop` interrompt une séquence d'actions en cours.
 pub fn execute(desktop: &Desktop, name: &str, args: &Value, stop: &dyn Fn() -> bool) -> Result<Output> {
+    if name != "computer_release" {
+        desktop.engage();
+    }
     match name {
         "computer_status" => Ok(Output::Text(
             serde_json::to_string(&desktop.status()).unwrap_or_else(|_| "{}".into()),

@@ -1,10 +1,10 @@
 //! Configuration : `albertbot.toml` à la racine du projet (ou `ALBERTBOT_CONFIG`).
-//! Lue au démarrage par albertbot, éditée par albertbot-tools. Tout champ absent
+//! Lue au démarrage, éditée par la fenêtre de réglages. Tout champ absent
 //! prend sa valeur par défaut, donc un fichier partiel ou vide est valide.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -16,7 +16,40 @@ pub struct Config {
     pub agent: Agent,
     pub audio: Audio,
     pub files: Files,
+    pub keys: Keys,
+    pub dictation: Dictation,
     pub mcp: BTreeMap<String, McpServer>,
+}
+
+/// Touches de déclenchement, par nom (voir `keys::NAMES`). Maintenir = parler.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Keys {
+    /// Mode agent : la demande va au modèle.
+    pub agent: Vec<String>,
+    /// Mode dictée : la parole est tapée au clavier, sans passer par le modèle.
+    pub dictation: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Dictation {
+    /// Silence qui termine une phrase : elle est alors transcrite et tapée,
+    /// sans attendre le relâchement de la touche.
+    pub silence_ms: u64,
+    /// Pause après chaque caractère tapé.
+    pub type_delay_ms: u64,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self { agent: vec!["F13".into(), "Souris précédent".into()], dictation: vec!["Souris suivant".into()] }
+    }
+}
+impl Default for Dictation {
+    fn default() -> Self {
+        Self { silence_ms: 450, type_delay_ms: 2 }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -42,6 +75,8 @@ pub struct Provider {
 pub struct Hud {
     /// tl, tr, bl ou br.
     pub corner: String,
+    /// Écran du HUD : 0 = écran principal, sinon numéro d'écran à partir de 1.
+    pub monitor: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -98,7 +133,7 @@ impl Default for Brain {
 }
 impl Default for Hud {
     fn default() -> Self {
-        Self { corner: "tr".into() }
+        Self { corner: "tr".into(), monitor: 0 }
     }
 }
 impl Default for Agent {
@@ -191,18 +226,26 @@ pub fn path() -> PathBuf {
     }
 }
 
-static CFG: OnceLock<Config> = OnceLock::new();
+static CFG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 
-/// Charge la configuration une fois pour le processus.
+/// Charge la configuration du fichier. Renvoie l'erreur de lecture, s'il y en a une.
 pub fn init() -> Option<String> {
     let (cfg, err) = Config::load(&path());
-    let _ = CFG.set(cfg);
+    set(cfg);
     err
 }
 
-/// Configuration du processus. Avant `init` (tests), valeurs par défaut.
-pub fn get() -> &'static Config {
-    CFG.get_or_init(|| Config::parse("").expect("config par défaut"))
+/// Remplace la configuration du processus (réglages appliqués à chaud).
+pub fn set(cfg: Config) {
+    *CFG.write().expect("config") = Some(Arc::new(cfg));
+}
+
+/// Configuration courante. Avant `init` (tests), valeurs par défaut.
+pub fn get() -> Arc<Config> {
+    if let Some(cfg) = CFG.read().expect("config").as_ref() {
+        return cfg.clone();
+    }
+    Arc::new(Config::parse("").expect("config par défaut"))
 }
 
 #[cfg(test)]

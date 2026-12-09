@@ -1,38 +1,41 @@
-//! Orchestrateur : relie le push-to-talk, le micro, la transcription, l'agent
-//! et la voix.
+//! Orchestrateur : relie les touches de déclenchement, le micro, la
+//! transcription, l'agent, la dictée et la voix.
 //!
-//! Prêt → Écoute (touche enfoncée) → Travail (transcription, agent, parole) → Prêt.
-//! Appuyer pendant le travail coupe le tour en cours et écoute la nouvelle
-//! demande. Échap arrête tout. Si l'agent attend un oui ou un non, l'appui
-//! enregistre la réponse sans couper le tour.
+//! Mode agent : Prêt → Écoute (touche tenue) → Travail (transcription, agent,
+//! parole) → Prêt. Appuyer pendant le travail coupe le tour en cours et écoute
+//! la nouvelle demande. Si l'agent attend un oui ou un non, l'appui enregistre
+//! la réponse sans couper le tour.
+//! Mode dictée : tant que la touche est tenue, chaque phrase terminée est
+//! transcrite et tapée au clavier, sans passer par le modèle.
+//! Échap arrête tout.
 use albertbot_io::ptt::{self, MouseButton, PtEvent, PttConfig};
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
 use crate::audio::{self, AudioState};
+use crate::config::{self, Config};
 use crate::confirm::Confirm;
 use crate::desktop::Desktop;
 use crate::hud;
+use crate::keys::{self, Trigger};
 use crate::latency::LatencyLog;
 use crate::speech;
 use crate::stt::Stt;
 use crate::voice::Voice;
 
-const VK_F13: u16 = 0x7C;
 const VK_ESCAPE: u16 = 0x1B;
 /// Un appui plus court est ignoré (touche effleurée).
 const MIN_SPEECH_S: f64 = 0.25;
 /// Port local d'injection de texte : un datagramme UDP = une demande, sans
-/// micro ni transcription. Sert aux tests et à l'app de paramétrage.
+/// micro ni transcription. Sert aux tests et à la fenêtre de réglages.
 pub const INJECT_PORT: u16 = 39017;
-const READY_HINT: &str = "F13 ou bouton latéral : parler · Échap : arrêter";
 
 pub struct Deps {
     pub audio_state: Arc<Mutex<AudioState>>,
@@ -46,10 +49,21 @@ pub struct Deps {
     pub lat: Arc<LatencyLog>,
 }
 
+static RELOAD: OnceLock<mpsc::UnboundedSender<Config>> = OnceLock::new();
+
+/// Applique de nouveaux réglages tout de suite, sans redémarrer. Appelé par la
+/// fenêtre de réglages après l'enregistrement du fichier.
+pub fn apply_config(cfg: Config) {
+    if let Some(tx) = RELOAD.get() {
+        let _ = tx.send(cfg);
+    }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum State {
     Ready,
     Listening,
+    Dictating,
     /// Un tour est en cours ; `speaking` dès que le premier son est sorti.
     Working { speaking: bool },
 }
@@ -70,14 +84,15 @@ struct Orchestrator {
     turn: Option<Turn>,
     /// Début de l'appui ou du tour en cours, pour les mesures de latence.
     t0: Instant,
-    /// Touches et boutons push-to-talk tenus (plusieurs à la fois possibles).
-    held: HashSet<Held>,
+    /// Déclencheurs tenus (plusieurs à la fois possibles).
+    held: HashSet<Trigger>,
+    /// Phrases dictées à transcrire et taper, dans l'ordre.
+    dictation: mpsc::UnboundedSender<Vec<f32>>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum Held {
-    Key(u16),
-    Button(MouseButton),
+fn ready_hint(cfg: &Config) -> String {
+    let list = |names: &[String]| if names.is_empty() { "aucune touche".to_string() } else { names.join(" ou ") };
+    format!("{} : parler · {} : dicter · Échap : arrêter", list(&cfg.keys.agent), list(&cfg.keys.dictation))
 }
 
 impl Orchestrator {
@@ -97,55 +112,54 @@ impl Orchestrator {
         self.deps.lat.event(why, json!({ "ms": self.t0.elapsed().as_millis() }));
     }
 
-    fn start_listening(&mut self) {
-        // Le pré-roll n'est gardé qu'au repos : pendant un tour, le micro a pu
-        // capter la voix de l'assistant.
+    /// Démarre l'enregistrement. Le pré-roll (ce que le micro a capté juste
+    /// avant l'appui) garde le début du premier mot ; il n'est repris qu'au
+    /// repos, car pendant un tour le micro a pu capter la voix de l'assistant.
+    fn start_recording(&mut self) {
         let keep_preroll = self.state == State::Ready && !self.deps.voice.playing();
-        if self.deps.confirm.is_pending() {
+        self.t0 = Instant::now();
+        let mut audio = self.deps.audio_state.lock().expect("audio");
+        let preroll: Vec<f32> = audio.preroll.drain(..).collect();
+        audio.capture = if keep_preroll { preroll } else { Vec::new() };
+        audio.recording = true;
+    }
+
+    /// Retire de l'enregistrement tout ce qui a été capté, rééchantillonné en 16 kHz.
+    /// `None` s'il n'y a pas assez de parole.
+    fn take_recording(&self) -> Option<Vec<f32>> {
+        let samples = std::mem::take(&mut self.deps.audio_state.lock().expect("audio").capture);
+        let rate = self.deps.native_rate;
+        let long_enough = samples.len() as f64 / rate as f64 >= MIN_SPEECH_S;
+        (long_enough && speech::has_speech(&samples, rate)).then(|| audio::resample(&samples, rate, 16000))
+    }
+
+    fn start_listening(&mut self) {
+        let answering = self.deps.confirm.is_pending();
+        self.start_recording();
+        if answering {
             // L'utilisateur répond à une question : le tour continue.
             self.deps.voice.silence();
         } else {
             self.cancel_turn("barge_in");
         }
-        self.t0 = Instant::now();
-        let mut audio = self.deps.audio_state.lock().expect("audio");
-        audio.recording = true;
-        audio.capture.clear();
-        if !keep_preroll {
-            audio.preroll.clear();
-        }
-        drop(audio);
         self.state = State::Listening;
         self.deps.lat.event("ptt_down", json!({}));
         self.deps.hud.status(hud::State::Listening, "enregistrement");
     }
 
     fn stop_listening(&mut self) {
-        let samples: Vec<f32> = {
-            let mut audio = self.deps.audio_state.lock().expect("audio");
-            audio.recording = false;
-            // Le pré-roll précède l'appui : il garde le début du premier mot.
-            let mut all: Vec<f32> = audio.preroll.drain(..).collect();
-            all.append(&mut audio.capture);
-            all
-        };
-        let dur_s = samples.len() as f64 / self.deps.native_rate as f64;
-        self.deps.lat.event("ptt_up", json!({ "dur_s": dur_s }));
-        let answering = self.deps.confirm.is_pending();
-        if dur_s < MIN_SPEECH_S {
-            if answering {
-                self.state = State::Working { speaking: true };
-            } else {
-                self.set_ready("trop court, réessayez");
-            }
-            return;
-        }
-        let samples = audio::resample(&samples, self.deps.native_rate, 16000);
-        if answering {
+        self.deps.audio_state.lock().expect("audio").recording = false;
+        let samples = self.take_recording();
+        self.deps.lat.event("ptt_up", json!({ "ms": self.t0.elapsed().as_millis(), "speech": samples.is_some() }));
+        if self.deps.confirm.is_pending() {
             self.state = State::Working { speaking: true };
-            self.answer_confirmation(samples);
-        } else {
+            if let Some(samples) = samples {
+                self.answer_confirmation(samples);
+            }
+        } else if let Some(samples) = samples {
             self.start_turn(Input::Speech(samples));
+        } else {
+            self.set_ready("rien entendu, réessayez");
         }
     }
 
@@ -159,6 +173,28 @@ impl Orchestrator {
             lat.event("confirm_answer", json!({ "text": text, "answer": answer }));
             confirm.answer(answer);
         });
+    }
+
+    fn start_dictation(&mut self) {
+        self.start_recording();
+        self.cancel_turn("barge_in");
+        self.state = State::Dictating;
+        self.deps.lat.event("dictation_down", json!({}));
+        self.deps.hud.status(hud::State::Dictation, "parlez, le texte est tapé à chaque pause");
+    }
+
+    /// Envoie à la frappe ce qui a été dit depuis la dernière phrase.
+    fn flush_dictation(&mut self) {
+        if let Some(samples) = self.take_recording() {
+            let _ = self.dictation.send(samples);
+        }
+    }
+
+    fn stop_dictation(&mut self) {
+        self.deps.audio_state.lock().expect("audio").recording = false;
+        self.flush_dictation();
+        let hint = ready_hint(&config::get());
+        self.set_ready(&hint);
     }
 
     fn start_turn(&mut self, input: Input) {
@@ -200,10 +236,25 @@ impl Orchestrator {
         self.turn = Some(Turn { task, cancel });
     }
 
+    fn tick(&mut self) {
+        match self.state {
+            State::Dictating => {
+                let ended = {
+                    let audio = self.deps.audio_state.lock().expect("audio");
+                    speech::phrase_ended(&audio.capture, self.deps.native_rate, config::get().dictation.silence_ms)
+                };
+                if ended {
+                    self.flush_dictation();
+                }
+            }
+            State::Working { speaking } => self.follow_turn(speaking),
+            _ => {}
+        }
+    }
+
     /// Suit l'avancement du tour : premier son, puis fin (tâche finie, plus rien
     /// à synthétiser ni à jouer).
-    fn tick(&mut self) {
-        let State::Working { speaking } = self.state else { return };
+    fn follow_turn(&mut self, speaking: bool) {
         let playing = self.deps.voice.playing();
         if !speaking && playing {
             self.state = State::Working { speaking: true };
@@ -215,41 +266,97 @@ impl Orchestrator {
         let finished = self.turn.as_ref().is_none_or(|t| t.task.is_finished());
         if finished && !playing && !self.deps.voice.synthesizing() {
             self.turn = None;
+            self.deps.desktop.release();
             self.deps.lat.event("turn_done", json!({ "ms": self.t0.elapsed().as_millis(), "silent": !speaking }));
             self.state = State::Ready;
             // Une erreur reste affichée jusqu'à la demande suivante.
             if self.deps.hud.state() != hud::State::Error {
-                self.deps.hud.status(hud::State::Ready, READY_HINT);
+                self.deps.hud.status(hud::State::Ready, &ready_hint(&config::get()));
             }
         }
     }
 
     fn on_ptt(&mut self, ev: PtEvent) {
-        let (held, down) = match ev {
+        let (trigger, down) = match ev {
             PtEvent::KeyDown { vkey: VK_ESCAPE, .. } => {
                 if self.state != State::Ready {
                     self.cancel_turn("escape_stop");
                     self.held.clear();
-                    self.deps.audio_state.lock().expect("audio").recording = false;
+                    let mut audio = self.deps.audio_state.lock().expect("audio");
+                    audio.recording = false;
+                    audio.capture.clear();
+                    drop(audio);
                     self.set_ready("arrêté");
                 }
                 return;
             }
             PtEvent::KeyUp { vkey: VK_ESCAPE, .. } => return,
-            PtEvent::KeyDown { vkey, .. } => (Held::Key(vkey), true),
-            PtEvent::KeyUp { vkey, .. } => (Held::Key(vkey), false),
-            PtEvent::MouseDown { button, .. } => (Held::Button(button), true),
-            PtEvent::MouseUp { button, .. } => (Held::Button(button), false),
+            PtEvent::KeyDown { vkey, .. } => (Trigger::Key(vkey), true),
+            PtEvent::KeyUp { vkey, .. } => (Trigger::Key(vkey), false),
+            PtEvent::MouseDown { button, .. } => (Trigger::Button(button), true),
+            PtEvent::MouseUp { button, .. } => (Trigger::Button(button), false),
         };
-        if down {
-            self.held.insert(held);
-            if self.state != State::Listening {
-                self.start_listening();
+        let cfg = config::get();
+        let (agent, dictation) = (keys::matches(trigger, &cfg.keys.agent), keys::matches(trigger, &cfg.keys.dictation));
+        if !agent && !dictation {
+            return;
+        }
+        if !down {
+            self.held.remove(&trigger);
+            if self.held.is_empty() {
+                match self.state {
+                    State::Listening => self.stop_listening(),
+                    State::Dictating => self.stop_dictation(),
+                    _ => {}
+                }
             }
+            return;
+        }
+        // Une touche tenue se répète : seul le premier appui compte.
+        if !self.held.insert(trigger) || matches!(self.state, State::Listening | State::Dictating) {
+            return;
+        }
+        if agent {
+            self.start_listening();
         } else {
-            self.held.remove(&held);
-            if self.held.is_empty() && self.state == State::Listening {
-                self.stop_listening();
+            self.start_dictation();
+        }
+    }
+
+    /// Applique de nouveaux réglages : reconstruit l'agent (modèle, outils,
+    /// serveurs MCP) en gardant la conversation.
+    /// ponytail: la boucle attend la connexion des serveurs MCP (20 s au pire) ;
+    /// passer la reconstruction en tâche de fond si cela gêne.
+    async fn reload(&mut self, cfg: Config) {
+        self.cancel_turn("reload");
+        self.deps.hud.status(hud::State::Boot, "application des réglages");
+        config::set(cfg);
+        let cfg = config::get();
+        {
+            let mut audio = self.deps.audio_state.lock().expect("audio");
+            audio.preroll_cap = (cfg.audio.preroll_s * self.deps.native_rate as f64) as usize;
+        }
+        self.deps.hud.place();
+        let d = &self.deps;
+        let built = Agent::build(
+            &cfg,
+            d.desktop.clone(),
+            d.voice.clone(),
+            d.confirm.clone(),
+            d.hud.clone(),
+            d.lat.clone(),
+            Some(d.agent.history()),
+        )
+        .await;
+        match built {
+            Ok(agent) => {
+                self.deps.agent = Arc::new(agent);
+                self.set_ready(&format!("réglages appliqués · {}", ready_hint(&cfg)));
+            }
+            Err(e) => {
+                self.state = State::Ready;
+                self.deps.lat.event("reload_error", json!({ "err": format!("{e:#}") }));
+                self.deps.hud.status(hud::State::Error, &format!("réglages : {e:#}"));
             }
         }
     }
@@ -277,11 +384,41 @@ fn spawn_inject_listener() -> mpsc::UnboundedReceiver<String> {
     rx
 }
 
+/// Transcrit et tape les phrases dictées, une à la fois, dans l'ordre.
+fn spawn_dictation_worker(stt: Arc<Stt>, desktop: Arc<Desktop>, lat: Arc<LatencyLog>) -> mpsc::UnboundedSender<Vec<f32>> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<f32>>();
+    std::thread::spawn(move || {
+        while let Some(samples) = rx.blocking_recv() {
+            let started = Instant::now();
+            let text = stt.transcribe(&samples).unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            let typed = desktop.type_text(&format!("{text} "), config::get().dictation.type_delay_ms);
+            lat.event(
+                "dictation",
+                json!({ "ms": started.elapsed().as_millis(), "text": text, "err": typed.err().map(|e| e.to_string()) }),
+            );
+        }
+    });
+    tx
+}
+
 pub async fn run(deps: Deps) -> Result<()> {
+    // Toutes les touches proposées sont surveillées : le rôle de chacune vient
+    // des réglages, qui peuvent changer sans redémarrer.
+    let mut keyboard_vkeys = vec![VK_ESCAPE];
+    let mut mouse_buttons: Vec<MouseButton> = Vec::new();
+    for (_, trigger) in keys::NAMES {
+        match trigger {
+            Trigger::Key(vk) => keyboard_vkeys.push(*vk),
+            Trigger::Button(b) => mouse_buttons.push(*b),
+        }
+    }
     let (ptt_std_rx, mut ptt_handle) = ptt::start(PttConfig {
-        keyboard_vkeys: vec![VK_F13, VK_ESCAPE],
-        mouse_buttons: vec![MouseButton::X1],
-        // Les entrées injectées par l'agent ne déclenchent pas le push-to-talk.
+        keyboard_vkeys,
+        mouse_buttons,
+        // Les entrées injectées par l'agent ne déclenchent rien.
         injection_tag: crate::desktop::input::INPUT_TAG,
     })?;
     let (ptt_tx, mut ptt_rx) = mpsc::unbounded_channel::<PtEvent>();
@@ -293,16 +430,21 @@ pub async fn run(deps: Deps) -> Result<()> {
         }
     });
     let mut inject_rx = spawn_inject_listener();
+    let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
+    let _ = RELOAD.set(reload_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(50));
 
-    let mut orch = Orchestrator { deps, state: State::Ready, turn: None, t0: Instant::now(), held: HashSet::new() };
-    orch.set_ready(READY_HINT);
+    let dictation = spawn_dictation_worker(deps.stt.clone(), deps.desktop.clone(), deps.lat.clone());
+    let mut orch =
+        Orchestrator { deps, state: State::Ready, turn: None, t0: Instant::now(), held: HashSet::new(), dictation };
+    orch.set_ready(&ready_hint(&config::get()));
     orch.deps.lat.event("app_ready", json!({}));
 
     loop {
         tokio::select! {
             _ = tick.tick() => orch.tick(),
             Some(text) = inject_rx.recv() => orch.start_turn(Input::Text(text)),
+            Some(cfg) = reload_rx.recv() => orch.reload(cfg).await,
             ev = ptt_rx.recv() => match ev {
                 Some(ev) => orch.on_ptt(ev),
                 None => break,

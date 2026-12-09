@@ -8,7 +8,7 @@ commandes PowerShell et appeler des serveurs MCP.
 
 | Dossier | Rôle |
 |---|---|
-| `crates/albertbot` | L'application : `albertbot.exe` (assistant) et `albertbot-tools.exe` (paramétrage) |
+| `crates/albertbot` | L'application `albertbot.exe` : assistant, HUD et fenêtre de réglages |
 | `crates/albertbot-io` | Capture d'écran DXGI et push-to-talk Raw Input |
 | `crates/tts-sidecar` | Voix piper, dans un processus séparé |
 | `spikes/` | Mesures et prototypes de la phase 0, hors build |
@@ -29,9 +29,12 @@ cargo test --lib
 
 ## Configuration
 
+Une seule application. Les réglages s'ouvrent depuis l'icône de la zone de
+notification (clic gauche, ou clic droit puis « Réglages »). « Appliquer »
+écrit le fichier et applique les réglages tout de suite, sans redémarrage.
+
 `albertbot.toml` à la racine, ou le fichier désigné par `ALBERTBOT_CONFIG`.
-Les changements prennent effet au redémarrage. Les champs sont décrits dans
-`crates/albertbot/src/config.rs`.
+Les champs sont décrits dans `crates/albertbot/src/config.rs`.
 
 - `[providers.<nom>]` : toute API compatible OpenAI (`base_url`, `model`).
   `[brain] provider` choisit le fournisseur actif. Les clés API vont dans le
@@ -40,12 +43,21 @@ Les changements prennent effet au redémarrage. Les champs sont décrits dans
   demande une confirmation vocale (oui ou non). La suppression envoie à la corbeille.
 - `[mcp.<nom>]` : serveur MCP stdio (`command`, `args`, `env`) ou HTTP (`url`,
   `headers`). `tools` limite les outils exposés.
+- `[keys]` : touches du mode agent (`agent`) et du mode dictée (`dictation`).
+  Une touche appartient à un seul mode.
+- `[dictation]` : silence de fin de phrase (`silence_ms`) et pause par
+  caractère tapé (`type_delay_ms`).
+- `[hud]` : coin (`corner`) et écran (`monitor`, 0 = écran principal).
 - `[agent]` : pauses du pilotage de l'écran (`action_gap_ms`, `focus_settle_ms`,
   `type_delay_ms`) et nombre maximal d'appels au modèle par demande.
 
 ## Utilisation
 
-- F13 ou bouton latéral de la souris, maintenu : parler.
+- Touche du mode agent, maintenue : parler à l'agent (par défaut F13 ou
+  « Souris précédent »).
+- Touche du mode dictée, maintenue : la parole est tapée au clavier, sans
+  passer par le modèle (par défaut « Souris suivant »).
+- Les touches ne sont pas bloquées : elles arrivent aussi à l'application active.
 - Nouvel appui pendant une réponse : coupe et écoute.
 - Échap : arrête tout.
 

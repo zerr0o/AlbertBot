@@ -9,6 +9,7 @@ pub mod frames;
 pub mod input;
 pub mod lease;
 pub mod nudge;
+pub mod overlay;
 pub mod windows;
 
 use anyhow::{bail, Result};
@@ -79,6 +80,7 @@ pub struct Desktop {
     frames: Mutex<FrameStore>,
     input: Mutex<InputSession>,
     nudge: Option<nudge::Nudge>,
+    overlay: overlay::Overlay,
 }
 
 /// Sortie par défaut de computer_observe : celle qui contient la fenêtre au
@@ -113,6 +115,7 @@ impl Desktop {
             frames: Mutex::new(FrameStore::new()),
             input: Mutex::new(InputSession::new()),
             nudge: nudge::Nudge::spawn(),
+            overlay: overlay::Overlay::spawn(),
         })
     }
 
@@ -329,8 +332,20 @@ impl Desktop {
         eprintln!("[desktop] STOP ({reason})");
     }
 
-    /// computer_release — idempotent, best-effort ; fin de tour.
+    /// Le modèle prend la main : affiche la bordure orange jusqu'à `release`.
+    pub fn engage(&self) {
+        self.overlay.show();
+    }
+
+    /// Frappe directe (dictée) : tape `text` dans la fenêtre au premier plan.
+    pub fn type_text(&self, text: &str, char_delay_ms: u64) -> Result<()> {
+        self.input.lock().expect("input mutex").type_text(text, char_delay_ms, &|| false)
+    }
+
+    /// Fin de tour ou annulation : relâche les touches tenues, vide les frames,
+    /// retire la bordure. Idempotent.
     pub fn release(&self) {
+        self.overlay.hide();
         self.input.lock().expect("input mutex").release_held();
         self.frames.lock().expect("frames mutex").invalidate_all();
         self.lease.touch();

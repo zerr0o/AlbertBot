@@ -1,7 +1,6 @@
-//! HUD gpui d'AlbertBot — portage du spike gpui (Phase 0, verdict GO) :
-//! fenêtre topmost semi-transparente 420x140, click-through, NOACTIVATE,
-//! WDA_EXCLUDEFROMCAPTURE, repositionnée dans la zone de travail (coin tr par défaut),
-//! garde topmost périodique, tray « Quitter », pont std-mpsc vers la UI (poll 80 ms).
+//! HUD : petite fenêtre d'état toujours au-dessus, qui laisse passer les clics,
+//! ne prend jamais le focus et n'apparaît pas dans les captures d'écran. Elle
+//! s'efface quand la souris approche. Icône de zone de notification : réglages, quitter.
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::OnceLock;
@@ -23,9 +22,7 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 // ---------------------------------------------------------------- messages
@@ -36,6 +33,8 @@ pub enum State {
     Boot,
     Ready,
     Listening,
+    /// Dictée : la parole est tapée au clavier.
+    Dictation,
     Thinking,
     Tool,
     Speaking,
@@ -50,6 +49,7 @@ impl State {
             State::Boot => "démarrage",
             State::Ready => "prêt",
             State::Listening => "écoute",
+            State::Dictation => "dictée",
             State::Thinking => "réflexion",
             State::Tool => "outil",
             State::Speaking => "parole",
@@ -62,7 +62,7 @@ impl State {
     fn color(self) -> u32 {
         match self {
             State::Boot | State::Ready => theme::MUTED,
-            State::Listening => theme::GREEN,
+            State::Listening | State::Dictation => theme::GREEN,
             State::Thinking | State::Tool => theme::ACCENT,
             State::Speaking => theme::BLUE,
             State::Confirm => theme::AMBER,
@@ -75,6 +75,9 @@ impl State {
 #[derive(Debug, Clone)]
 pub enum AppMsg {
     Status { state: State, detail: String },
+    /// Les réglages ont changé : replacer le HUD (coin, écran).
+    Place,
+    OpenSettings,
     Quit,
 }
 
@@ -93,6 +96,15 @@ impl Handle {
     pub fn status(&self, state: State, detail: &str) {
         *self.last.lock().expect("hud") = state;
         let _ = self.tx.send(AppMsg::Status { state, detail: detail.chars().take(160).collect() });
+    }
+
+    /// Replace le HUD selon les réglages courants (coin, écran).
+    pub fn place(&self) {
+        let _ = self.tx.send(AppMsg::Place);
+    }
+
+    pub fn open_settings(&self) {
+        let _ = self.tx.send(AppMsg::OpenSettings);
     }
 
     /// Dernier état envoyé.
@@ -116,10 +128,83 @@ fn hwnd_from_window(window: &Window) -> Option<HWND> {
     }
 }
 
+/// Un écran : zone de travail (hors barre des tâches) en pixels physiques.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    pub work: RECT,
+    pub primary: bool,
+}
+
+/// Écrans dans l'ordre de Windows. Sert au HUD et à la liste des réglages.
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn each(mon: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> windows::core::BOOL {
+        let list = unsafe { &mut *(out.0 as *mut Vec<Monitor>) };
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            list.push(Monitor { work: mi.rcWork, primary: mi.dwFlags & 1 != 0 });
+        }
+        true.into()
+    }
+    let mut list: Vec<Monitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
+}
+
+/// Place le HUD dans le coin et sur l'écran des réglages (`hud.monitor` : 0 =
+/// écran principal, sinon numéro d'écran à partir de 1).
+fn place(hwnd: HWND) {
+    let cfg = crate::config::get();
+    let all = monitors();
+    let chosen = match cfg.hud.monitor {
+        0 => all.iter().find(|m| m.primary),
+        n => all.get(n as usize - 1),
+    };
+    let Some(work) = chosen.or(all.first()).map(|m| m.work) else { return };
+    unsafe {
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let m = (24.0 * GetDpiForWindow(hwnd).max(96) as f64 / 96.0) as i32;
+        let (x, y) = match cfg.hud.corner.as_str() {
+            "tl" => (work.left + m, work.top + m),
+            "bl" => (work.left + m, work.bottom - h - m),
+            "br" => (work.right - w - m, work.bottom - h - m),
+            _ => (work.right - w - m, work.top + m),
+        };
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Opacité du HUD selon la distance du curseur : il s'efface quand la souris
+/// approche, pour ne pas cacher ce qu'elle vise (le HUD laisse passer les clics).
+fn opacity_for_distance(px: f64) -> f32 {
+    const NEAR: f64 = 30.0;
+    const FAR: f64 = 180.0;
+    (((px - NEAR) / (FAR - NEAR)).clamp(0.0, 1.0) * 0.92 + 0.08) as f32
+}
+
+/// Distance du curseur au rectangle du HUD, en pixels physiques (0 = dessus).
+fn cursor_distance() -> Option<f64> {
+    let raw = HUD_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return None;
+    }
+    let (mut r, mut p) = (RECT::default(), POINT::default());
+    unsafe {
+        GetWindowRect(HWND(raw as *mut std::ffi::c_void), &mut r).ok()?;
+        GetCursorPos(&mut p).ok()?;
+    }
+    let dx = (r.left - p.x).max(p.x - r.right).max(0) as f64;
+    let dy = (r.top - p.y).max(p.y - r.bottom).max(0) as f64;
+    Some(dx.hypot(dy))
+}
+
 /// Applique WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT et
 /// SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) sur le HWND gpui, puis
 /// repositionne dans la zone de travail du moniteur (px physiques, DPI du HWND).
-fn apply_styles(window: &Window, no_affinity: bool, corner: &str) {
+fn apply_styles(window: &Window) {
     let Some(hwnd) = hwnd_from_window(window) else {
         eprintln!("[hud] HWND introuvable — styles non appliqués");
         return;
@@ -140,49 +225,13 @@ fn apply_styles(window: &Window, no_affinity: bool, corner: &str) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
 
-        // Repositionnement dans la zone de travail du moniteur actuel.
-        {
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                rcMonitor: RECT::default(),
-                rcWork: RECT::default(),
-                dwFlags: 0,
-            };
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rect);
-            let w = rect.right - rect.left;
-            let h = rect.bottom - rect.top;
-            if !mon.is_invalid() && GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let dpi = GetDpiForWindow(hwnd).max(96);
-                let scale = dpi as f64 / 96.0;
-                let m = (24.0 * scale) as i32; // marge 24 px logiques
-                let work = mi.rcWork;
-                let (x, y) = match corner {
-                    "tl" => (work.left + m, work.top + m),
-                    "bl" => (work.left + m, work.bottom - h - m),
-                    "br" => (work.right - w - m, work.bottom - h - m),
-                    _ => (work.right - w - m, work.top + m), // "tr" par défaut
-                };
-                let rp =
-                    SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-                println!(
-                    "[hud] repositionnée coin='{corner}' : ({x},{y}) {w}x{h} phys | DPI={dpi} ok={}",
-                    rp.is_ok()
-                );
-            }
-        }
+        place(hwnd);
         // Workaround gpui 0.2.2 : la fenêtre PopUp est créée sans WS_VISIBLE.
         // SW_SHOWNOACTIVATE (pas SW_SHOW) : montre la HUD SANS qu'elle devienne
         // la fenêtre au premier plan — sinon « focus non volé = false » au boot
         // (mesuré 08/12/2026, run albertbot).
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let affinity = if no_affinity {
-            println!("[hud] ALBERTBOT_HUD_NO_AFFINITY=1 : display affinity sauté");
-            Ok(())
-        } else {
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-        };
+        let affinity = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let ex_after = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         println!(
             "[hud] HWND ex-style {:08X} -> {:08X} | TOPMOST={} CLICK_THROUGH={} | EXCLUDEFROMCAPTURE={}",
@@ -257,40 +306,50 @@ fn spawn_verify(window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-/// Poll 80 ms : draine les AppMsg vers la HUD, garde topmost (700 ms), quitte sur Quit.
+/// Boucle du HUD (33 ms) : applique les messages, suit le curseur pour le
+/// fondu, garde la fenêtre au-dessus des autres, quitte sur `Quit`.
 fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receiver<AppMsg>) {
     window
         .spawn(cx, async move |cx| {
             let mut last_topmost_guard = Instant::now();
             loop {
-                Timer::after(Duration::from_millis(80)).await;
-
+                Timer::after(Duration::from_millis(33)).await;
                 if last_topmost_guard.elapsed() >= Duration::from_millis(700) {
                     last_topmost_guard = Instant::now();
                     ensure_topmost();
                 }
-
-                let mut quit = false;
-                let mut msgs: Vec<AppMsg> = Vec::new();
-                while let Ok(m) = rx.try_recv() {
-                    if matches!(m, AppMsg::Quit) {
-                        quit = true;
+                let opacity = cursor_distance().map_or(1.0, opacity_for_distance);
+                let msgs: Vec<AppMsg> = rx.try_iter().collect();
+                let quit = msgs.iter().any(|m| matches!(m, AppMsg::Quit));
+                let _ = cx.update(|_window, app| {
+                    for m in msgs {
+                        match m {
+                            AppMsg::Place => {
+                                let raw = HUD_HWND.load(Ordering::Relaxed);
+                                if raw != 0 {
+                                    place(HWND(raw as *mut std::ffi::c_void));
+                                }
+                            }
+                            AppMsg::OpenSettings => crate::settings::open(app),
+                            AppMsg::Status { state, detail } => hud.update(app, |h, cx| {
+                                h.state = state;
+                                h.detail = detail.into();
+                                cx.notify();
+                            }),
+                            AppMsg::Quit => {}
+                        }
                     }
-                    msgs.push(m);
-                }
-                for m in msgs {
-                    let hud = hud.clone();
-                    let _ = cx.update(move |_window, app| {
-                        hud.update(app, |h, cx| {
-                            h.apply(m.clone());
+                    hud.update(app, |h, cx| {
+                        if (h.opacity - opacity).abs() > 0.01 {
+                            h.opacity = opacity;
                             cx.notify();
-                        });
+                        }
                     });
-                }
-
+                    if quit {
+                        app.quit();
+                    }
+                });
                 if quit {
-                    println!("[hud] AppMsg::Quit reçu -> app.quit()");
-                    let _ = cx.update(|_window, app| app.quit());
                     break;
                 }
             }
@@ -302,6 +361,7 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_QUIT: usize = 101;
+const ID_SETTINGS: usize = 102;
 
 static TRAY_TX: OnceLock<Sender<AppMsg>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -313,15 +373,21 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let event = (lp.0 as u32) & 0xFFFF;
                 if event == WM_RBUTTONUP {
                     show_tray_menu(hwnd);
+                } else if event == WM_LBUTTONUP {
+                    if let Some(tx) = TRAY_TX.get() {
+                        let _ = tx.send(AppMsg::OpenSettings);
+                    }
                 }
                 LRESULT(0)
             }
             WM_COMMAND => {
-                if (wp.0 as u32 & 0xFFFF) == ID_QUIT as u32 {
-                    println!("[hud] tray : « Quitter » cliqué");
-                    if let Some(tx) = TRAY_TX.get() {
-                        let _ = tx.send(AppMsg::Quit);
-                    }
+                let msg = match wp.0 & 0xFFFF {
+                    ID_QUIT => Some(AppMsg::Quit),
+                    ID_SETTINGS => Some(AppMsg::OpenSettings),
+                    _ => None,
+                };
+                if let (Some(msg), Some(tx)) = (msg, TRAY_TX.get()) {
+                    let _ = tx.send(msg);
                 }
                 LRESULT(0)
             }
@@ -349,6 +415,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             eprintln!("[hud] CreatePopupMenu a échoué");
             return;
         };
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Réglages"));
         if let Err(e) = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quitter")) {
             eprintln!("[hud] AppendMenuW a échoué : {e}");
         }
@@ -422,7 +489,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
             nid.uCallbackMessage = WM_TRAYICON;
             nid.hIcon = icon
                 .unwrap_or(windows::Win32::UI::WindowsAndMessaging::HICON(std::ptr::null_mut()));
-            let tip = "AlbertBot — HUD (clic droit = menu)\0";
+            let tip = "AlbertBot · clic : réglages · clic droit : menu\0";
             let mut sz_tip = [0u16; 128];
             for (i, ch) in tip.encode_utf16().enumerate().take(128) {
                 sz_tip[i] = ch;
@@ -446,15 +513,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
 struct Hud {
     state: State,
     detail: SharedString,
-}
-
-impl Hud {
-    fn apply(&mut self, msg: AppMsg) {
-        if let AppMsg::Status { state, detail } = msg {
-            self.state = state;
-            self.detail = detail.into();
-        }
-    }
+    opacity: f32,
 }
 
 impl Render for Hud {
@@ -462,6 +521,7 @@ impl Render for Hud {
         // Surface, ligne et textes : jetons sombres de Prime Agent Studio.
         div()
             .size_full()
+            .opacity(self.opacity)
             .bg(gpui::rgba(theme::SURFACE_RAISED << 8 | 0xf0))
             .border_1()
             .border_color(gpui::rgb(theme::LINE))
@@ -495,30 +555,16 @@ impl Render for Hud {
 // ------------------------------------------------------------------- app
 
 /// Bloque le thread appelant jusqu'à « Quitter » (tray). À appeler depuis main().
-pub fn run(app_rx: Receiver<AppMsg>, corner: String, no_affinity: bool) {
+pub fn run(app_rx: Receiver<AppMsg>) {
     // Receiver non-Clone : transmis au callback open_window via Arc<Mutex<Option<..>>>.
     let app_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(app_rx)));
     let hud_w = px(420.0);
     let hud_h = px(96.0);
-    let margin = px(24.0);
 
     Application::new().run(move |cx: &mut App| {
-        let (sw, sh) = cx
-            .primary_display()
-            .map(|d| (d.bounds().size.width, d.bounds().size.height))
-            .unwrap_or((px(1920.0), px(1080.0)));
-        let origin_x = match corner.as_str() {
-            "tl" | "bl" => margin,
-            _ => sw - hud_w - margin,
-        };
-        let origin_y = match corner.as_str() {
-            "tl" | "tr" => margin,
-            _ => sh - hud_h - margin,
-        };
-        let bounds = Bounds {
-            origin: point(origin_x, origin_y),
-            size: size(hud_w, hud_h),
-        };
+        crate::settings::init(cx);
+        // Position provisoire : `place` met le HUD au bon coin du bon écran.
+        let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(hud_w, hud_h) };
 
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -541,8 +587,8 @@ pub fn run(app_rx: Receiver<AppMsg>, corner: String, no_affinity: bool) {
                 ..Default::default()
             },
             move |window, cx| {
-                let hud = cx.new(|_| Hud { state: State::Boot, detail: "chargement".into() });
-                apply_styles(window, no_affinity, corner.as_str());
+                let hud = cx.new(|_| Hud { state: State::Boot, detail: "chargement".into(), opacity: 1.0 });
+                apply_styles(window);
                 let rx = app_rx
                     .lock()
                     .expect("app_rx mutex")

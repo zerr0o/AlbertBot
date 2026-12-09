@@ -36,7 +36,3 @@ gpui-component = "0.5.1"
 [[bin]]
 name = "albertbot"
 path = "src/main.rs"
-
-[[bin]]
-name = "albertbot-tools"
-path = "src/bin/tools/main.rs"

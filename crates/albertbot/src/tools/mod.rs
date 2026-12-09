@@ -32,6 +32,7 @@ pub struct Registry {
     desktop: Arc<Desktop>,
     files: files::Files,
     mcp: mcp::Hub,
+    log_path: std::path::PathBuf,
 }
 
 fn schema(name: &str, description: &str, parameters: Value) -> Value {
@@ -41,19 +42,27 @@ fn schema(name: &str, description: &str, parameters: Value) -> Value {
 impl Registry {
     /// Construit le registre et connecte les serveurs MCP activés. Renvoie aussi
     /// les erreurs de connexion : un serveur en panne n'empêche pas le démarrage.
-    pub async fn new(cfg: &Config, desktop: Arc<Desktop>) -> (Self, Vec<String>) {
+    pub async fn new(cfg: &Config, desktop: Arc<Desktop>, log_path: std::path::PathBuf) -> (Self, Vec<String>) {
         let (mcp, errors) = mcp::Hub::connect(&cfg.mcp).await;
         let mut schemas = vec![schema(
             "get_time",
             "Renvoie la date et l'heure locales.",
             json!({ "type": "object", "properties": {} }),
         )];
+        schemas.push(schema(
+            "log_read",
+            "Lit le journal d'AlbertBot depuis son démarrage : demandes, appels d'outils avec arguments et résultats, erreurs, latences. last = nombre d'événements les plus récents (100 par défaut). contains = ne garde que les lignes qui contiennent ce texte.",
+            json!({ "type": "object", "properties": {
+                "last": { "type": "integer", "minimum": 1 },
+                "contains": { "type": "string" }
+            } }),
+        ));
         schemas.extend(computer::schemas());
         schemas.extend(files::schemas());
         schemas.push(shell::spec());
         schemas.extend(mcp.schemas());
         let files = files::Files::new(&cfg.files);
-        (Self { schemas, desktop, files, mcp }, errors)
+        (Self { schemas, desktop, files, mcp, log_path }, errors)
     }
 
     pub fn schemas(&self) -> &[Value] {
@@ -70,6 +79,10 @@ impl Registry {
     pub async fn execute(&self, name: &str, args: Value, ctx: &Ctx) -> Result<Output> {
         match name {
             "get_time" => Ok(Output::Text(chrono::Local::now().format("%A %d/%m/%Y %H:%M").to_string())),
+            "log_read" => {
+                let text = std::fs::read_to_string(&self.log_path)?;
+                Ok(Output::Text(log_tail(&text, args["last"].as_u64().unwrap_or(100) as usize, args["contains"].as_str())))
+            }
             n if n.starts_with("computer_") => {
                 // Captures et pauses bloquantes : hors du runtime async.
                 let desktop = self.desktop.clone();
@@ -99,8 +112,22 @@ fn clip(mut text: String, max_chars: usize) -> String {
     text
 }
 
+/// Les `last` derniers événements du journal qui contiennent `contains`.
+fn log_tail(journal: &str, last: usize, contains: Option<&str>) -> String {
+    let lines: Vec<&str> = journal.lines().filter(|l| contains.is_none_or(|c| l.contains(c))).collect();
+    let kept = &lines[lines.len().saturating_sub(last)..];
+    clip(format!("[{} événements sur {}]\n{}", kept.len(), lines.len(), kept.join("\n")), 30_000)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_tail_filters_then_keeps_the_most_recent() {
+        let journal = "a outil\nb\nc outil\nd outil\n";
+        assert_eq!(super::log_tail(journal, 2, Some("outil")), "[2 événements sur 3]\nc outil\nd outil");
+        assert_eq!(super::log_tail(journal, 10, None).lines().count(), 5);
+    }
+
     #[test]
     fn clip_cuts_on_a_char_boundary_and_says_so() {
         let out = super::clip("é".repeat(50), 10);

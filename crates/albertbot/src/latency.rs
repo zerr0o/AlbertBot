@@ -6,6 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub struct LatencyLog {
     file: Mutex<std::fs::File>,
+    path: std::path::PathBuf,
     t0: Instant,
 }
 
@@ -15,9 +16,14 @@ impl LatencyLog {
             std::fs::create_dir_all(p)?;
         }
         Ok(Self {
-            file: Mutex::new(std::fs::File::create(path)?),
+            file: Mutex::new(std::fs::File::create(&path)?),
+            path: path.as_ref().to_path_buf(),
             t0: Instant::now(),
         })
+    }
+
+    pub fn path(&self) -> std::path::PathBuf {
+        self.path.clone()
     }
 
     /// Écrit un événement JSONL. Échec d'écriture = silencieux (le log ne doit jamais

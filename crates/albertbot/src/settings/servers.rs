@@ -2,9 +2,9 @@
 //! blanche d'outils.
 use super::ui::{self, c, Kind};
 use super::{field, field_on, input, line, set, tokio, unique_name, Settings};
-use albertbot::config::McpServer;
-use albertbot::theme::*;
-use albertbot::tools::mcp;
+use crate::config::McpServer;
+use crate::theme::*;
+use crate::tools::mcp;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;

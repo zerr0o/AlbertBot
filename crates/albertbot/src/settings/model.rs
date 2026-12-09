@@ -1,9 +1,9 @@
 //! Page « Modèle » : fournisseurs compatibles OpenAI, clé API, effort de raisonnement.
 use super::ui::{self, c, Kind};
 use super::{field, field_on, input, line, set, tokio, unique_name, Settings};
-use albertbot::config::Provider;
-use albertbot::secrets;
-use albertbot::theme::*;
+use crate::config::Provider;
+use crate::secrets;
+use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::Value;
@@ -37,6 +37,8 @@ pub struct Model {
     /// Mis en cache : lire le gestionnaire d'identifiants à chaque rendu serait inutile.
     key_stored: bool,
     models: Lookup,
+    /// Filtre de la liste des modèles.
+    search: Entity<InputState>,
 }
 
 fn current(s: &mut Settings) -> Option<&mut Provider> {
@@ -75,6 +77,7 @@ impl Model {
             }),
             key_stored: false,
             models: Lookup::Idle,
+            search: field_on(window, cx, "Rechercher un modèle", line, |_, _, _, _, _| {}),
         }
     }
 }
@@ -96,6 +99,7 @@ pub fn select(s: &mut Settings, name: Option<String>, window: &mut Window, cx: &
     set(&s.model.model, p.model, window, cx);
     set(&s.model.env, p.api_key_env, window, cx);
     set(&s.model.key, "", window, cx);
+    set(&s.model.search, "", window, cx);
 }
 
 fn rename(s: &mut Settings, new: &str, window: &mut Window, cx: &mut Context<Settings>) {
@@ -187,6 +191,12 @@ fn list_models(s: &mut Settings, cx: &mut Context<Settings>) {
         });
     })
     .detach();
+}
+
+/// Identifiants qui contiennent `query`, sans tenir compte de la casse.
+fn filter<'a>(ids: &'a [String], query: &str) -> Vec<&'a String> {
+    let q = query.trim().to_lowercase();
+    ids.iter().filter(|id| id.to_lowercase().contains(&q)).collect()
 }
 
 /// Identifiants triés de `data[].id`.
@@ -290,32 +300,37 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
     };
     let current_model = s.cfg.providers.get(&m.selected).map(|p| p.model.clone()).unwrap_or_default();
     let picker = match &m.models {
-        Lookup::Done(ids) if !ids.is_empty() => Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(ui::help(format!("{} modèles · cliquez pour choisir", ids.len())))
-                .child(
-                    div()
-                        .id("models")
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .p(px(4.))
-                        .rounded(px(RADIUS))
-                        .border_1()
-                        .border_color(c(LINE))
-                        .children(ids.iter().map(|id| {
-                            let pick = id.clone();
-                            ui::list_row(SharedString::from(format!("m-{id}")), *id == current_model)
-                                .h(px(28.))
-                                .child(ui::mono(id.clone()).truncate())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    set(&this.model.model, pick.clone(), window, cx)
-                                }))
-                        })),
-                ),
-        ),
+        Lookup::Done(ids) if !ids.is_empty() => {
+            let shown = filter(ids, &m.search.read(cx).value());
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(input(&m.search, false))
+                    .child(ui::help(format!("{} modèles sur {} · cliquez pour choisir", shown.len(), ids.len())))
+                    .child(
+                        div()
+                            .id("models")
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .p(px(4.))
+                            .rounded(px(RADIUS))
+                            .border_1()
+                            .border_color(c(LINE))
+                            .children(shown.into_iter().map(|id| {
+                                let pick = id.clone();
+                                ui::list_row(SharedString::from(format!("m-{id}")), *id == current_model)
+                                    .h(px(28.))
+                                    .flex_none()
+                                    .child(ui::mono(id.clone()).truncate())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        set(&this.model.model, pick.clone(), window, cx)
+                                    }))
+                            })),
+                    ),
+            )
+        }
         _ => None,
     };
     let running = matches!(m.models, Lookup::Running);
@@ -388,7 +403,14 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::model_ids;
+    use super::{filter, model_ids};
+
+    #[test]
+    fn filter_ignores_case_and_matches_substrings() {
+        let ids = ["GPT-4o".to_string(), "llama-3".to_string(), "gpt-5".to_string()];
+        assert_eq!(filter(&ids, " gpt"), [&ids[0], &ids[2]]);
+        assert_eq!(filter(&ids, "").len(), 3);
+    }
 
     #[test]
     fn model_ids_are_sorted_and_skip_bad_entries() {

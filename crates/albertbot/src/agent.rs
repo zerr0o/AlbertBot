@@ -40,6 +40,7 @@ fn system_prompt(cfg: &Config) -> String {
         "Tu es AlbertBot, assistant vocal personnel francophone sur un PC Windows. Tes réponses sont lues à voix haute.\n\
 Réponse : orale, 1 à 3 phrases, naturelle, sans markdown, sans liste, sans emoji. Ne lis jamais à voix haute un chemin complet, du code ou une sortie brute : résume.\n\
 Outils : pendant une séquence d'outils tu n'écris AUCUN texte. Ton texte n'existe que dans la réponse finale, sans appel d'outil. Pas de phrase d'intention (« je vais… »). Tu as au plus {iters} appels au modèle par demande : groupe les actions. Si une demande est impossible, dis-le brièvement. Ne prétends jamais un succès que tu n'as pas vérifié.\n\
+Journal : log_read lit le journal d'AlbertBot (demandes, appels d'outils, erreurs, latences) quand on te demande ce qui s'est passé.\n\
 Fichiers et commandes : file_read, file_list, file_write, file_edit, file_move, file_delete (corbeille) et shell (PowerShell). Dossier de travail : {work}. Dossiers autorisés : {dirs}. Hors de ces dossiers, l'utilisateur doit confirmer de vive voix ; s'il refuse, n'essaie pas un autre moyen. Préfère ces outils au pilotage de l'écran quand ils suffisent.\n\
 Écran : computer_observe capture l'écran (coordonnées 0-1000 sur la capture), computer_act agit (clic, frappe, scroll, attente), computer_windows liste, met au premier plan ou attend une fenêtre. Travaille toujours sur la capture la plus récente. Pour agir dans une fenêtre qui n'est pas au premier plan : computer_windows focus, puis computer_observe, puis computer_act. Ouvrir une URL dans un navigateur au premier plan : keypress ctrl+l, type de l'URL complète (https://…), keypress enter, dans un seul computer_act. Après tout ce qui charge (page, vidéo, application), ajoute une action wait de 800 à 2000 ms avant de reobserver. Avant de déclarer la tâche finie, reobserve et vérifie que le résultat est visible. Si un appel identique n'a rien changé, ne le répète pas.",
         iters = cfg.agent.max_tool_iters,
@@ -48,17 +49,28 @@ Fichiers et commandes : file_read, file_list, file_write, file_edit, file_move, 
 }
 
 impl Agent {
-    pub fn new(
+    /// Construit l'agent pour `cfg` : client du modèle, outils, serveurs MCP.
+    /// `previous` = conversation d'un agent remplacé (réglages appliqués à
+    /// chaud) : elle est reprise, avec le nouveau message système.
+    pub async fn build(
         cfg: &Config,
-        llm: llm::Client,
-        tools: Registry,
+        desktop: Arc<crate::desktop::Desktop>,
         voice: Arc<Voice>,
         confirm: Arc<Confirm>,
         hud: hud::Handle,
         lat: Arc<LatencyLog>,
-    ) -> Self {
-        let history = vec![json!({ "role": "system", "content": system_prompt(cfg) })];
-        Self {
+        previous: Option<Vec<Value>>,
+    ) -> anyhow::Result<Self> {
+        let llm = llm::Client::new(cfg)?;
+        let (tools, mcp_errors) = Registry::new(cfg, desktop, lat.path()).await;
+        for e in &mcp_errors {
+            eprintln!("[outils] {e}");
+            lat.event("mcp_error", json!({ "err": e }));
+        }
+        lat.event("agent_ready", json!({ "provider": cfg.brain.provider, "tools": tools.names() }));
+        let mut history = vec![json!({ "role": "system", "content": system_prompt(cfg) })];
+        history.extend(previous.into_iter().flatten().skip(1));
+        Ok(Self {
             llm,
             tools,
             history: Mutex::new(history),
@@ -67,7 +79,11 @@ impl Agent {
             confirm,
             hud,
             lat,
-        }
+        })
+    }
+
+    pub fn history(&self) -> Vec<Value> {
+        self.history.lock().expect("historique").clone()
     }
 
     /// Un appel au modèle. Chaque clause part vers la voix dès qu'elle est

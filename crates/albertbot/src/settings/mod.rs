@@ -1,17 +1,17 @@
-//! albertbot-tools : app de réglages d'AlbertBot. Édite `albertbot.toml`, range
-//! les clés API dans le gestionnaire d'identifiants Windows, teste les serveurs
-//! MCP et suit le journal. AlbertBot lit sa configuration au démarrage : un
-//! changement ne prend effet qu'après relance.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Fenêtre de réglages, ouverte depuis l'icône de la zone de notification.
+//! Édite `albertbot.toml`, range les clés API dans le gestionnaire
+//! d'identifiants Windows, teste les serveurs MCP et suit le journal.
+//! « Appliquer » écrit le fichier et applique les réglages tout de suite.
 
 mod journal;
+mod keys;
 mod model;
 mod pages;
 mod servers;
 mod ui;
 
-use albertbot::config::{self, Config};
-use albertbot::theme::*;
+use crate::config::{self, Config};
+use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Root, Theme, ThemeMode};
@@ -24,14 +24,16 @@ use ui::{c, Kind};
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Model,
+    Keys,
     Tools,
     Servers,
     Behavior,
     Journal,
 }
 
-const PAGES: [(Page, &str); 5] = [
+const PAGES: [(Page, &str); 6] = [
     (Page::Model, "Modèle"),
+    (Page::Keys, "Touches"),
     (Page::Tools, "Outils"),
     (Page::Servers, "Serveurs MCP"),
     (Page::Behavior, "Comportement"),
@@ -41,16 +43,17 @@ const PAGES: [(Page, &str); 5] = [
 pub struct Settings {
     path: PathBuf,
     cfg: Config,
-    /// Dernier état écrit sur disque : sert à détecter les modifications.
+    /// Dernier état appliqué : sert à détecter les modifications.
     saved: Config,
     load_error: Option<String>,
     page: Page,
-    /// Résultat de la dernière action (enregistrement, relance).
+    /// Résultat de la dernière action.
     note: String,
     model: model::Model,
     tools: pages::Tools,
     servers: servers::Servers,
     behavior: pages::Behavior,
+    keys: keys::Keys,
     journal: journal::Journal,
 }
 
@@ -135,11 +138,13 @@ impl Settings {
             tools: pages::Tools::new(window, cx),
             servers: servers::Servers::new(window, cx),
             behavior: pages::Behavior::new(window, cx),
+            keys: keys::Keys::new(window, cx),
             journal: journal::Journal::new(window, cx),
         };
         model::select(&mut this, None, window, cx);
         servers::select(&mut this, None, window, cx);
         pages::load(&mut this, window, cx);
+        keys::load(&mut this, window, cx);
         // Le journal se relit chaque seconde, seulement quand il est affiché.
         cx.spawn(async move |this, cx| {
             loop {
@@ -163,43 +168,16 @@ impl Settings {
         self.cfg != self.saved
     }
 
-    fn save(&mut self) -> bool {
-        match self.cfg.save(&self.path) {
-            Ok(()) => {
-                self.saved = self.cfg.clone();
-                self.load_error = None;
-                self.note = "Configuration enregistrée.".into();
-                true
-            }
-            Err(e) => {
-                self.note = format!("Échec de l'enregistrement : {e:#}");
-                false
-            }
-        }
-    }
-
-    /// Enregistre, arrête AlbertBot puis relance `albertbot.exe` voisin, détaché.
-    fn save_and_relaunch(&mut self) {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if !self.save() {
+    /// Écrit le fichier puis applique les réglages à AlbertBot, sans redémarrage.
+    fn apply(&mut self) {
+        if let Err(e) = self.cfg.save(&self.path) {
+            self.note = format!("Échec de l'enregistrement : {e:#}");
             return;
         }
-        // Code de sortie ignoré : AlbertBot peut ne pas tourner.
-        let _ = std::process::Command::new("taskkill")
-            .args(["/IM", "albertbot.exe", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let exe = std::env::current_exe().unwrap_or_default().with_file_name("albertbot.exe");
-        let started = std::process::Command::new(&exe)
-            .current_dir(exe.parent().unwrap_or(&exe))
-            .creation_flags(DETACHED_PROCESS)
-            .spawn();
-        self.note = match started {
-            Ok(_) => "Configuration enregistrée · AlbertBot relancé.".into(),
-            Err(e) => format!("Configuration enregistrée, mais {} n'a pas démarré : {e}", exe.display()),
-        };
+        self.saved = self.cfg.clone();
+        self.load_error = None;
+        crate::orchestrator::apply_config(self.cfg.clone());
+        self.note = "Réglages enregistrés et appliqués.".into();
     }
 
     fn render_nav(&self, cx: &mut Context<Self>) -> Div {
@@ -250,9 +228,9 @@ impl Settings {
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
         let (color, word) = if self.dirty() {
-            (AMBER, "Modifications non enregistrées")
+            (AMBER, "Modifications non appliquées")
         } else {
-            (GREEN, "Enregistré")
+            (GREEN, "Appliqué")
         };
         div()
             .h(px(56.))
@@ -277,22 +255,11 @@ impl Settings {
                             .text_size(px(TEXT_CAPTION))
                             .text_color(c(FAINT))
                             .truncate()
-                            .child(if self.note.is_empty() {
-                                "Les changements s'appliquent au prochain démarrage d'AlbertBot.".to_string()
-                            } else {
-                                self.note.clone()
-                            }),
+                            .child(self.note.clone()),
                     ),
             )
-            .child(
-                ui::button("relaunch", "Enregistrer et relancer AlbertBot", Kind::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_and_relaunch();
-                        cx.notify();
-                    })),
-            )
-            .child(ui::button("save", "Enregistrer", Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
-                this.save();
+            .child(ui::button("apply", "Appliquer", Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
+                this.apply();
                 cx.notify();
             })))
     }
@@ -302,6 +269,7 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
             Page::Model => model::render(self, window, cx),
+            Page::Keys => keys::render(self, cx),
             Page::Tools => pages::render_tools(self, cx),
             Page::Servers => servers::render(self, cx),
             Page::Behavior => pages::render_behavior(self, cx),
@@ -329,7 +297,7 @@ impl Render for Settings {
                                 .py(px(10.))
                                 .border_b_1()
                                 .border_color(c(LINE))
-                                .child(ui::status(RED, format!("{e}. Enregistrer remplacera ce fichier."))),
+                                .child(ui::status(RED, format!("{e}. Appliquer remplacera ce fichier."))),
                         )
                     })
                     .child(
@@ -387,32 +355,40 @@ fn apply_theme(cx: &mut App) {
     t.scrollbar_thumb_hover = h(FAINT);
 }
 
-fn main() {
-    Application::new().run(|cx: &mut App| {
-        gpui_component::init(cx);
-        apply_theme(cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(1120.), px(780.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("AlbertBot · réglages".into()), ..Default::default() }),
-            window_min_size: Some(size(px(860.), px(560.))),
-            ..Default::default()
-        };
-        let opened = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| Settings::new(window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
-        });
-        if let Err(e) = opened {
-            eprintln!("[albertbot-tools] fenêtre impossible : {e:#}");
-            cx.quit();
-        }
+/// Initialisation unique, au démarrage de l'application gpui.
+pub fn init(cx: &mut App) {
+    gpui_component::init(cx);
+    apply_theme(cx);
+}
+
+thread_local! {
+    /// Fenêtre de réglages ouverte, s'il y en a une (thread de l'interface).
+    static WINDOW: std::cell::Cell<Option<AnyWindowHandle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Ouvre la fenêtre de réglages, ou met au premier plan celle déjà ouverte.
+/// Une nouvelle fenêtre relit `albertbot.toml`.
+pub fn open(cx: &mut App) {
+    if let Some(handle) = WINDOW.get()
+        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+    {
+        return;
+    }
+    let bounds = Bounds::centered(None, size(px(1120.), px(780.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions { title: Some("AlbertBot · réglages".into()), ..Default::default() }),
+        window_min_size: Some(size(px(860.), px(560.))),
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| Settings::new(window, cx));
+        cx.new(|cx| Root::new(view, window, cx))
     });
+    match opened {
+        Ok(handle) => WINDOW.set(Some(handle.into())),
+        Err(e) => eprintln!("[réglages] fenêtre impossible : {e:#}"),
+    }
 }
 
 #[cfg(test)]
