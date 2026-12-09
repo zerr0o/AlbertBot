@@ -115,6 +115,22 @@ impl Tools {
         }
     }
 
+    fn relaunch(&mut self) {
+        self.save();
+        let _ = std::process::Command::new("taskkill").args(["/F", "/IM", "albertbot.exe"]).status();
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        let exe_dir = repo_root().join("target/release");
+        match std::process::Command::new(exe_dir.join("albertbot.exe"))
+            .current_dir(&exe_dir)
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+        {
+            Ok(_) => self.note = "albertbot relancé — config appliquée".into(),
+            Err(e) => self.note = format!("relance impossible : {e}"),
+        }
+    }
+
     fn inject(&mut self) {
         let text = std::mem::take(&mut self.inject_text);
         if text.trim().is_empty() {
@@ -203,13 +219,32 @@ impl Tools {
     }
 }
 
+fn scroll_box(w: f32, h: f32, content: Div) -> Div {
+    let mut d = div()
+        .w(px(w))
+        .h(px(h))
+        .border_1()
+        .border_color(hsla(0.0, 0.0, 1.0, 0.25))
+        .rounded_md()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(content);
+    d.interactivity().base_style.overflow.y = Some(Overflow::Scroll);
+    d
+}
+
 fn action_btn(entity: Entity<Tools>, label: &str, action: impl Fn(&mut Tools) + 'static) -> Div {
     div()
         .px_2()
         .py_1()
         .rounded_md()
-        .bg(hsla(0.0, 0.0, 1.0, 0.12))
+        .border_1()
+        .border_color(hsla(0.55, 0.6, 0.6, 0.55))
+        .bg(hsla(0.55, 0.5, 0.5, 0.28))
         .text_sm()
+        .text_color(gpui::white())
         .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
             entity.update(cx, |this, cx| {
                 action(this);
@@ -234,7 +269,7 @@ impl Render for Tools {
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .bg(if editing { hsla(0.55, 0.8, 0.5, 0.25) } else { hsla(0.0, 0.0, 1.0, 0.08) })
+                .border_1().border_color(hsla(0.0, 0.0, 1.0, 0.25)).bg(if editing { hsla(0.55, 0.8, 0.5, 0.35) } else { hsla(0.0, 0.0, 1.0, 0.14) })
                 .on_mouse_down(MouseButton::Left, move |_e: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                     ent.update(cx, |this, cx| {
                         this.edit_key = Some(k.clone());
@@ -292,13 +327,22 @@ impl Render for Tools {
             .child(div().flex().flex_row().gap_2()
                 .child(action_btn(entity.clone(), "Enregistrer", |t| t.save()))
                 .child(action_btn(entity.clone(), "Rafraîchir", |t| t.refresh()))
-                .child(action_btn(entity.clone(), "Envoyer (UDP)", |t| t.inject())))
+                .child(action_btn(entity.clone(), "Envoyer (UDP)", |t| t.inject()))
+                .child(action_btn(entity.clone(), "Relancer albertbot", |t| t.relaunch())))
             .child(div().flex().flex_col().gap_1().children(rows))
-            .child(div().text_sm().text_color(hsla(0.0, 0.0, 1.0, 0.6)).child("Événements (25 derniers)"))
-            .child(div().flex().flex_col().gap_1().child(events_col))
-            .child(div().text_sm().text_color(hsla(0.0, 0.0, 1.0, 0.6)).child("Frames dumpées (clic = ouvrir)"))
-            .child(div().flex().flex_row().gap_2()
-                .child(div().flex().flex_col().gap_1().child(frames_col)))
+            .child(div().flex().flex_row().gap_3()
+                .child(
+                    div()
+                        .flex().flex_col().gap_1()
+                        .child(div().text_sm().text_color(hsla(0.0, 0.0, 1.0, 0.6)).child("Événements (25 derniers)"))
+                        .child(scroll_box(640.0, 300.0, events_col)),
+                )
+                .child(
+                    div()
+                        .flex().flex_col().gap_1()
+                        .child(div().text_sm().text_color(hsla(0.0, 0.0, 1.0, 0.6)).child("Frames dumpées (clic = ouvrir)"))
+                        .child(scroll_box(320.0, 300.0, frames_col)),
+                ))
             .into_any_element()
     }
 }
