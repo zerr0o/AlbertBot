@@ -83,6 +83,9 @@ pub fn parse_event(line: &str) -> Option<Event> {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
+            // Une valeur sur plusieurs lignes (sortie de commande) déborderait
+            // de sa rangée : tout tient sur une ligne.
+            let v = v.split_whitespace().collect::<Vec<_>>().join(" ");
             let short: String = v.chars().take(MAX_VALUE_CHARS).collect();
             let more = if short.len() < v.len() { "…" } else { "" };
             format!("{k}={short}{more}")
@@ -173,6 +176,8 @@ mod tests {
         let line = format!(r#"{{"event":"e","epoch_ms":1,"text":"{}"}}"#, "é".repeat(100));
         let e = parse_event(&line).unwrap();
         assert_eq!(e.fields.chars().count(), "text=".len() + MAX_VALUE_CHARS + 1);
+        let multi = parse_event(r#"{"event":"e","epoch_ms":1,"result":"[code 0]\r\n\r\nName   Mode"}"#).unwrap();
+        assert_eq!(multi.fields, "result=[code 0] Name Mode");
         assert!(parse_event("pas du json").is_none());
         assert!(parse_event(r#"{"epoch_ms":1}"#).is_none());
     }
