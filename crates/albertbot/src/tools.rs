@@ -45,7 +45,7 @@ impl Registry {
                 "type": "function",
                 "function": {
                     "name": "computer_observe",
-                    "description": "Capture l'écran (JPEG ≤1280 px par défaut) et stocke la frame. Params : windowId (capture une fenêtre), output (index de sortie), region {x,y,width,height} (coords locales sortie), maxWidth 16-2000. Le résultat contient la frame + ses métadonnées (frameId, bounds physiques, échelle).",
+                    "description": "Capture l'écran (JPEG ≤1280 px par défaut) et stocke la frame. Sans paramètre : capture la sortie de la fenêtre au premier plan (sinon moniteur primaire). Params : windowId (capture une fenêtre), output (index de sortie), region {x,y,width,height} (coords locales sortie), maxWidth 16-2000. Le résultat contient la frame + ses métadonnées (frameId, bounds physiques, échelle).",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -64,7 +64,7 @@ impl Registry {
                 "type": "function",
                 "function": {
                     "name": "computer_act",
-                    "description": "Exécute 1-12 actions sur la frame donnée. Coordonnées normalisées 0-1000 (0,0 = coin haut-gauche de la frame ; 1000,1000 = bas-droite). Actions : click/double_click/move {x,y,button?}, drag {x,y,path[{x,y}≤20],button?}, scroll {deltaX?,deltaY? ±100, positif=bas/droite}, keypress {keys≤8 noms}, type {text≤2000}, wait {ms 1-5000}. Noms de touches : enter, escape, tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, ctrl, alt, shift, win, f1-f24, a-z, 0-9. Après act, toutes les frames sont invalidées (reobserve pour agir à nouveau).",
+                    "description": "Exécute 1-12 actions sur la frame donnée. Coordonnées normalisées 0-1000 (0,0 = coin haut-gauche de la frame ; 1000,1000 = bas-droite). Un intervalle minimal de 150 ms est inséré automatiquement entre chaque action ; pour tout ce qui charge (navigation, vidéo, application), ajoute une action wait explicite de 800-2000 ms avant de reobserver, sinon la capture ne reflétera pas le résultat du clic. Actions : click/double_click/move {x,y,button?}, drag {x,y,path[{x,y}≤20],button?}, scroll {deltaX?,deltaY? ±100, positif=bas/droite}, keypress {keys≤8 noms}, type {text≤2000}, wait {ms 1-5000}. Noms de touches : enter, escape, tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, ctrl, alt, shift, win, f1-f24, a-z, 0-9. Après act, toutes les frames sont invalidées (reobserve pour agir à nouveau).",
                     "parameters": {
                         "type": "object",
                         "properties": {

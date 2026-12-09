@@ -54,11 +54,42 @@ pub struct ActOutcome {
     pub stopped_early: bool,
 }
 
+/// Intervalle minimal entre deux actions d'un même act (demande utilisateur
+/// 09/12/2026) : les UI ont besoin de temps pour réagir à un clic/touche — sinon
+/// le re-observe suivant capture un écran pas encore à jour. Pour les délais plus
+/// longs (chargement de page), le modèle a l'action wait explicite (1-5000 ms).
+pub const ACTION_GAP_MS: u64 = 150;
+
 pub struct Desktop {
     lease: Lease,
     frames: Mutex<FrameStore>,
     input: Mutex<InputSession>,
     nudge: Option<nudge::Nudge>,
+}
+
+/// Sortie par défaut de computer_observe : celle qui contient la fenêtre au
+/// premier plan (c'est là que vit la cible), sinon le moniteur primaire (celui
+/// qui contient (0,0)), sinon la première sortie attachée. Multi-écran : sans
+/// ça le modèle regardait un mauvais moniteur — YouTube à gauche, capture au
+/// centre (vu 09/12/2026).
+fn default_output() -> u32 {
+    if let Some(hwnd) = windows::foreground_hwnd() {
+        if let Some(r) = windows::window_rect(hwnd) {
+            if let Ok(o) = capture::output_containing(r.x + r.w / 2, r.y + r.h / 2) {
+                return o;
+            }
+        }
+    }
+    let outs = capture::list_outputs().unwrap_or_default();
+    if let Some(o) = outs.iter().find(|o| {
+        o.attached && o.left <= 0 && o.right > 0 && o.top <= 0 && o.bottom > 0
+    }) {
+        return o.output_index;
+    }
+    outs.iter()
+        .find(|o| o.attached)
+        .map(|o| o.output_index)
+        .unwrap_or(0)
 }
 
 impl Desktop {
@@ -121,11 +152,7 @@ impl Desktop {
             ObserveScope::Fullscreen { output, region, max_width } => {
                 let out = match output {
                     Some(o) => o,
-                    None => capture::list_outputs()?
-                        .iter()
-                        .find(|o| o.attached)
-                        .map(|o| o.output_index)
-                        .unwrap_or(0),
+                    None => default_output(),
                 };
                 (out, region, max_width, None)
             }
@@ -160,6 +187,17 @@ impl Desktop {
         let frame = store.put(
             frame_gen, cap.width, cap.height, cap.bounds, window_id, foreground, cap.jpeg, cap.base64,
         );
+        // Debug : ALBERTBOT_DUMP_FRAMES=<dir> sauve chaque frame observée en JPEG
+        // (analyse de grounding des tests automatisés).
+        if let Ok(dir) = std::env::var("ALBERTBOT_DUMP_FRAMES") {
+            let name = match window_id {
+                Some(w) => format!("f{gen}_win{w}.jpg", gen = frame_gen, w = window_id.unwrap()),
+                None => format!("f{gen}_out{o}.jpg", gen = frame_gen, o = output),
+            };
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let _ = std::fs::write(std::path::Path::new(&dir).join(name), &frame.jpeg);
+            }
+        }
         Ok(frame)
     }
 
@@ -198,10 +236,13 @@ impl Desktop {
         let stop = || self.lease.is_latched();
         let mut executed = 0usize;
         let mut stopped_early = false;
-        for action in &actions {
+        for (idx, action) in actions.iter().enumerate() {
             if stop() {
                 stopped_early = true;
                 break;
+            }
+            if idx > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ACTION_GAP_MS));
             }
             match action {
                 Action::Click { x, y, button } => {

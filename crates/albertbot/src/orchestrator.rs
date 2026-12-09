@@ -83,35 +83,40 @@ fn stop_and_turn(
     }
     deps.lat.event("ptt_up", json!({ "dur_s": dur_s }));
     let samples16 = audio::resample(&samples, deps.native_rate, 16000);
+    launch_turn(deps, stt, generation, client, session_id, state, turn_t0, turn_task, samples16, None);
+}
+
+/// Lance un tour complet (STT -> LLM -> TTS) dans une tâche tokio séparée.
+/// `injected` = Some(texte) : test automatisé — saute micro et transcription.
+#[allow(clippy::too_many_arguments)]
+fn launch_turn(
+    deps: &Deps,
+    stt: &Arc<stt::Stt>,
+    generation: &Arc<AtomicU64>,
+    client: &reqwest::Client,
+    session_id: &str,
+    state: &mut State,
+    turn_t0: &mut Instant,
+    turn_task: &mut Option<tokio::task::JoinHandle<()>>,
+    samples16: Vec<f32>,
+    injected: Option<String>,
+) {
     let my_gen = generation.load(Ordering::Relaxed);
     *turn_t0 = Instant::now();
     *state = State::Thinking;
     status(&deps.app_tx, "réflexion", "transcription…", AMBER);
-
-    let t_ctx = Deps {
-        audio_state: deps.audio_state.clone(),
-        queue: deps.queue.clone(),
-        native_rate: deps.native_rate,
-        sidecar: deps.sidecar.clone(),
-        app_tx: deps.app_tx.clone(),
-        lat: deps.lat.clone(),
-        stt_model_dir: deps.stt_model_dir.clone(),
-        history: deps.history.clone(),
-        desktop: deps.desktop.clone(),
-    };
     let turn_stt = stt.clone();
     let turn_gen = generation.clone();
     let turn_client = client.clone();
     let turn_session = session_id.to_string();
-    let turn_sidecar = t_ctx.sidecar.clone();
-    let turn_app_tx = t_ctx.app_tx.clone();
-    let turn_lat = t_ctx.lat.clone();
-    let turn_history = t_ctx.history.clone();
-    let turn_desktop = t_ctx.desktop.clone();
+    let turn_sidecar = deps.sidecar.clone();
+    let turn_app_tx = deps.app_tx.clone();
+    let turn_lat = deps.lat.clone();
+    let turn_history = deps.history.clone();
+    let turn_desktop = deps.desktop.clone();
     *turn_task = Some(tokio::spawn(async move {
-        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session, turn_history, turn_desktop).await;
+        run_turn(turn_stt, samples16, turn_gen, my_gen, turn_sidecar, turn_app_tx, turn_lat, turn_client, turn_session, turn_history, turn_desktop, injected).await;
     }));
-    let _ = t_ctx; // t_ctx consommé par les clones ci-dessus
 }
 
 /// Démarrage d'un nouvel enregistrement (avec barge-in si un tour était en cours).
@@ -188,6 +193,30 @@ pub async fn run(deps: Deps) -> Result<()> {
     });
     println!("[orch] PTT armé : F13, bouton souris latéral (X1), Échap = stop");
 
+    // Hook de test : injection de prompts par UDP (127.0.0.1:39017, texte brut)
+    // -> tour complet sans micro ni STT (tests automatisés).
+    let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let _inject_keepalive = inject_tx.clone(); // rx jamais fermé : select! ne tourne pas à vide
+    std::thread::spawn(move || {
+        let sock = match std::net::UdpSocket::bind("127.0.0.1:39017") {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[test] UDP 39017 indisponible : {e}");
+                return;
+            }
+        };
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, _)) = sock.recv_from(&mut buf) else { break };
+            if inject_tx
+                .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
     let client = reqwest::Client::new();
     let session_id = format!(
         "albertbot-{}",
@@ -221,15 +250,34 @@ pub async fn run(deps: Deps) -> Result<()> {
             _ = tick.tick() => {
                 // monitor : première audio -> Parole ; file vidée -> Prêt
                 let q_empty = deps.queue.lock().expect("queue mutex").is_empty();
+                let sc_pending = deps.sidecar.as_ref().map(|sc| sc.pending()).unwrap_or(false);
                 match state {
                     State::Thinking if !q_empty => {
                         state = State::Speaking;
                         deps.lat.event("tts_first_audio", json!({ "ms": turn_t0.elapsed().as_millis() }));
                         status(&deps.app_tx, "parole", "synthèse piper en lecture", BLUE);
                     }
+                    // Tour terminé SANS aucune audio (chaîne d'outils épuisée,
+                    // contenu final vide...) : sans cette branche le HUD restait
+                    // figé sur « Thinking » indéfiniment (bug vu 09/12/2026 —
+                    // « bloqué en computer_observe »).
+                    State::Thinking if q_empty => {
+                        let finished = turn_task.as_ref().map(|t| t.is_finished()).unwrap_or(true);
+                        if finished && !sc_pending {
+                            deps.lat.event(
+                                "turn_done",
+                                json!({ "ms": turn_t0.elapsed().as_millis(), "silent": true }),
+                            );
+                            state = State::Ready;
+                            status(&deps.app_tx, "prêt", "F13 (ou X1) enfoncé = parler", GRAY);
+                        }
+                    }
                     State::Speaking if q_empty => {
-                        let sc_pending = deps.sidecar.as_ref().map(|sc| sc.pending()).unwrap_or(false);
-                        if !sc_pending {
+                        // Le tour tourne encore (boucle d'outils après une phrase
+                        // prononcée) : ne pas clôturer prématurément — turn_done
+                        // émis à mi-tour puis HUD figé sur « réflexion », vu 02:00.
+                        let finished = turn_task.as_ref().map(|t| t.is_finished()).unwrap_or(true);
+                        if finished && !sc_pending {
                             deps.lat.event("turn_done", json!({ "ms": turn_t0.elapsed().as_millis() }));
                             state = State::Ready;
                             status(&deps.app_tx, "prêt", "F13 (ou X1) enfoncé = parler", GRAY);
@@ -237,6 +285,33 @@ pub async fn run(deps: Deps) -> Result<()> {
                     }
                     _ => {}
                 }
+            }
+            txt = inject_rx.recv() => {
+                let Some(txt) = txt else { continue };
+                // Injection de test (UDP) : même flux qu'un tour PTT, sans micro.
+                if state != State::Ready {
+                    generation.fetch_add(1, Ordering::Relaxed);
+                    if let Some(sc) = &deps.sidecar {
+                        sc.cancel();
+                    }
+                    deps.queue.lock().expect("queue mutex").clear();
+                    if let Some(t) = turn_task.take() {
+                        t.abort();
+                    }
+                    deps.desktop.release();
+                }
+                launch_turn(
+                    &deps,
+                    &stt,
+                    &generation,
+                    &client,
+                    &session_id,
+                    &mut state,
+                    &mut turn_t0,
+                    &mut turn_task,
+                    Vec::new(),
+                    Some(txt),
+                );
             }
             ev = ptt_rx.recv() => {
                 let Some(ev) = ev else { break };
@@ -317,26 +392,35 @@ async fn run_turn(
     session_id: String,
     history: Arc<Mutex<Vec<Value>>>,
     desktop: Arc<desktop::Desktop>,
+    injected: Option<String>,
 ) {
     let cancelled = || generation.load(Ordering::Relaxed) != my_gen;
 
-    // ---- STT ----
+    // ---- STT (ou injection de test : texte direct, pas de micro) ----
     let t0 = Instant::now();
-    let text = tokio::task::spawn_blocking(move || stt.transcribe(&samples16)).await;
-    let text = match text {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => {
-            eprintln!("[stt] erreur : {e:#}");
-            lat.event("stt_error", json!({ "err": e.to_string() }));
-            status(&app_tx, "prêt", "erreur STT — voir console", GRAY);
-            return;
-        }
-        Err(e) => {
-            eprintln!("[stt] thread : {e}");
-            return;
+    let is_inject = injected.is_some();
+    let text = if let Some(t) = injected {
+        t
+    } else {
+        let text = tokio::task::spawn_blocking(move || stt.transcribe(&samples16)).await;
+        match text {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                eprintln!("[stt] erreur : {e:#}");
+                lat.event("stt_error", json!({ "err": e.to_string() }));
+                status(&app_tx, "prêt", "erreur STT — voir console", GRAY);
+                return;
+            }
+            Err(e) => {
+                eprintln!("[stt] thread : {e}");
+                return;
+            }
         }
     };
-    lat.event("stt_end", json!({ "ms": t0.elapsed().as_millis(), "text": text }));
+    lat.event(
+        if is_inject { "inject" } else { "stt_end" },
+        json!({ "ms": t0.elapsed().as_millis(), "text": text }),
+    );
     if cancelled() {
         return;
     }
@@ -455,13 +539,23 @@ async fn run_turn(
             status(&app_tx, "outil", &c.name, AMBER);
             tools_used.push(c.name.clone());
             let args: Value = serde_json::from_str(&c.arguments).unwrap_or(json!({}));
+            // Diagnostic précision des clics : journalise les paramètres bruts de act.
+            if c.name == "computer_act" {
+                let s = serde_json::to_string(&args).unwrap_or_default();
+                lat.event("act_params", json!({ "args": s.chars().take(260).collect::<String>() }));
+            }
             match reg.execute(&c.name, args) {
                 Ok(tools::ToolOutput::Text(t)) => {
                     lat.event("tool_exec", json!({ "name": c.name, "ok": true }));
                     tool_msgs.push(json!({ "role": "tool", "tool_call_id": c.id, "content": t }));
                 }
                 Ok(tools::ToolOutput::TextWithImage(t, b64)) => {
-                    lat.event("tool_exec", json!({ "name": c.name, "ok": true, "image": true }));
+                    lat.event("tool_exec", json!({
+                        "name": c.name,
+                        "ok": true,
+                        "image": true,
+                        "img_meta": t.chars().take(160).collect::<String>(),
+                    }));
                     tool_msgs.push(json!({ "role": "tool", "tool_call_id": c.id, "content": t }));
                     // Les messages role:"tool" ne portent pas d'images (OpenAI) :
                     // l'écran part en message user image_url (basalt OK, ~930 tokens).
@@ -493,6 +587,70 @@ async fn run_turn(
     if cancelled() {
         return;
     }
+    // Filet de sécurité : boucle épuisée sans rien prononcer — observé 09/12/2026,
+    // basalt a renvoyé un tool call à l'itération finale SANS outils offerts
+    // (cache de session serveur probable) : le tour se terminait dans le silence
+    // et la machine d'états restait figée. Une dernière passe sans outils force
+    // une réponse orale. Le message de nudge est retiré de l'historique ensuite.
+    if final_content.trim().is_empty() {
+        messages.push(json!({
+            "role": "user",
+            "content": "Réponds maintenant en une phrase orale courte, sans appeler d'outils.",
+        }));
+        let sc_for_clause = sidecar.clone();
+        let lat_clause = lat.clone();
+        let lat_tok = lat.clone();
+        let app_tx_for_clause = app_tx.clone();
+        let ft = first_tok.clone();
+        let fc = first_clause.clone();
+        let res = llm::chat_stream(
+            &client,
+            &session_id,
+            &messages,
+            None,
+            generation.clone(),
+            my_gen,
+            move || {
+                if ft.swap(false, Ordering::Relaxed) {
+                    lat_tok.event("llm_first_token", json!({ "ms": t0.elapsed().as_millis() }));
+                }
+            },
+            move |clause: String| {
+                if fc.swap(false, Ordering::Relaxed) {
+                    lat_clause.event("llm_first_clause", json!({ "ms": t0.elapsed().as_millis() }));
+                }
+                let clean = llm::clean_for_tts(&clause);
+                if clean.is_empty() {
+                    return;
+                }
+                if let Some(sc) = &sc_for_clause {
+                    sc.send(&clean);
+                }
+                let detail: String = clean.chars().take(90).collect();
+                status(&app_tx_for_clause, "réflexion", &detail, AMBER);
+            },
+        )
+        .await;
+        messages.pop(); // le nudge ne doit pas polluer l'historique
+        match res {
+            Ok((content, _calls, pt)) => {
+                final_content = content;
+                if pt.is_some() {
+                    pt_last = pt;
+                }
+                lat.event("forced_response", json!({ "content_len": final_content.chars().count() }));
+            }
+            Err(e) => {
+                eprintln!("[llm] réponse forcée impossible : {e:#}");
+                lat.event("llm_error", json!({ "err": format!("forced: {e}") }));
+            }
+        }
+    }
+    lat.event("turn_result", json!({
+        "content_len": final_content.chars().count(),
+        "tools_used": tools_used.len(),
+        "text": final_content.chars().take(300).collect::<String>(),
+    }));
     // Réécriture de l'historique : messages ajoutés pendant la boucle + réponse finale.
     {
         let mut h = history.lock().expect("history");
