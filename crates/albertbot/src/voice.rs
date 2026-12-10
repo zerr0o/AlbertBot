@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::audio::{resample, PlaybackQueue};
 use crate::config::VoiceCfg;
-use crate::tts::Piper;
+use crate::tts::Local;
 
 /// Numéro de file réservé aux sons d'appui.
 const CUE: u64 = u64::MAX;
@@ -35,7 +35,7 @@ fn cue_samples(press: bool, rate: u32) -> Vec<f32> {
 
 enum Engine {
     None,
-    Piper(Piper),
+    Local(Local),
     Api(Api),
 }
 
@@ -45,19 +45,6 @@ pub struct Voice {
     queue: PlaybackQueue,
     device_rate: u32,
     runtime: tokio::runtime::Handle,
-}
-
-/// Voix piper installées : modèles `.onnx` de `models/piper`.
-pub fn piper_voices() -> Vec<String> {
-    let dir = crate::config::root().join("models").join("piper");
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".onnx").map(str::to_string))
-        .collect();
-    names.sort();
-    names
 }
 
 impl Voice {
@@ -75,19 +62,29 @@ impl Voice {
         let (engine, error) = if cfg.provider == "api" {
             (Engine::Api(Api::start(cfg, self.queue.clone(), self.device_rate, &self.runtime)), None)
         } else {
-            match Piper::start(&cfg.piper_voice, self.queue.clone(), self.device_rate) {
-                Ok(piper) => (Engine::Piper(piper), None),
-                Err(e) => (Engine::None, Some(format!("pas de voix : {e:#}"))),
+            // Voix absente pour ce moteur : la première installée. Moteur sans
+            // aucune voix (première installation) : le premier moteur qui en a une.
+            let engines = std::iter::once(cfg.provider.as_str()).chain(crate::tts::ENGINES.iter().map(|e| e.0));
+            let choice = engines.map(|e| (e, crate::tts::voices(e))).find(|(_, voices)| !voices.is_empty()).map(|(engine, voices)| {
+                let voice = if engine == cfg.provider && voices.contains(&cfg.voice) { cfg.voice.clone() } else { voices[0].clone() };
+                (engine, voice)
+            });
+            match choice.map(|(engine, voice)| Local::start(engine, &voice, self.queue.clone(), self.device_rate)) {
+                Some(Ok(local)) => (Engine::Local(local), None),
+                Some(Err(e)) => (Engine::None, Some(format!("pas de voix : {e:#}"))),
+                None => (Engine::None, Some("aucune voix installée : réglages, page Installation".into())),
             }
         };
         *self.engine.write().expect("voix") = engine;
-        *self.current.write().expect("voix") = Some(cfg.clone());
+        // Un échec n'est pas retenu : le prochain « Appliquer » réessaie (modèle
+        // installé entre-temps).
+        *self.current.write().expect("voix") = error.is_none().then(|| cfg.clone());
         error
     }
 
     pub fn say(&self, text: &str) {
         match &*self.engine.read().expect("voix") {
-            Engine::Piper(piper) => piper.say(text),
+            Engine::Local(piper) => piper.say(text),
             Engine::Api(api) => api.say(text),
             Engine::None => {}
         }
@@ -96,7 +93,7 @@ impl Voice {
     /// Coupe la parole tout de suite : audio en file et synthèses en cours.
     pub fn silence(&self) {
         match &*self.engine.read().expect("voix") {
-            Engine::Piper(piper) => piper.cancel(),
+            Engine::Local(piper) => piper.cancel(),
             Engine::Api(api) => api.cancel(),
             Engine::None => {}
         }
@@ -118,7 +115,7 @@ impl Voice {
     /// Une synthèse demandée n'est pas encore arrivée en entier.
     pub fn synthesizing(&self) -> bool {
         match &*self.engine.read().expect("voix") {
-            Engine::Piper(piper) => piper.pending(),
+            Engine::Local(piper) => piper.pending(),
             Engine::Api(api) => api.pending.load(Ordering::Relaxed) > 0,
             Engine::None => false,
         }

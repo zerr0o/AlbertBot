@@ -72,11 +72,12 @@ impl Default for Subagents {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VoiceCfg {
-    /// `piper` : synthèse locale, très rapide. `api` : service compatible avec
-    /// l'API OpenAI `/audio/speech` (voix plus naturelles, délai réseau en plus).
+    /// Moteur local (`piper`, `kokoro`, `supertonic`), ou `api` : service
+    /// compatible avec l'API OpenAI `/audio/speech`.
     pub provider: String,
-    /// Voix piper : nom d'un modèle de `models/piper` (sans `.onnx`).
-    pub piper_voice: String,
+    /// Voix du moteur local, parmi celles installées dans `models/<moteur>`.
+    #[serde(alias = "piper_voice")]
+    pub voice: String,
     pub api_base_url: String,
     pub api_model: String,
     pub api_voice: String,
@@ -91,7 +92,7 @@ impl Default for VoiceCfg {
     fn default() -> Self {
         Self {
             provider: "piper".into(),
-            piper_voice: "fr_FR-siwis-medium".into(),
+            voice: "fr_FR-siwis-medium".into(),
             api_base_url: "https://api.openai.com/v1".into(),
             api_model: "gpt-4o-mini-tts".into(),
             api_voice: "alloy".into(),
@@ -276,18 +277,18 @@ impl Config {
     }
 }
 
-/// Dossier d'AlbertBot : celui qui contient `models`, `skills`, `logs` et
-/// `albertbot.toml`. C'est `ALBERTBOT_ROOT`, sinon le dossier de l'exécutable
-/// s'il contient `models` (dossier de release), sinon trois niveaux au-dessus
-/// (`<dépôt>/target/<profil>/albertbot.exe`, pendant le développement).
+/// Dossier d'AlbertBot : celui où il range `models`, `skills`, `logs` et
+/// `albertbot.toml`. C'est `ALBERTBOT_ROOT`, sinon le dossier de l'exécutable.
+/// Pendant le développement (exécutable sous `<dépôt>/target/`), c'est le dépôt.
 pub fn root() -> PathBuf {
     if let Ok(v) = std::env::var("ALBERTBOT_ROOT") {
         return PathBuf::from(v);
     }
     let exe = std::env::current_exe().unwrap_or_default();
-    match exe.parent() {
-        Some(dir) if dir.join("models").is_dir() => dir.to_path_buf(),
-        _ => exe.ancestors().nth(3).map(Path::to_path_buf).unwrap_or_default(),
+    let in_target = exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "target"));
+    match in_target.and_then(Path::parent) {
+        Some(repo) => repo.to_path_buf(),
+        None => exe.parent().map(Path::to_path_buf).unwrap_or_default(),
     }
 }
 

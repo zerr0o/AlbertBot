@@ -12,6 +12,7 @@ pub mod keyblock;
 pub mod keys;
 pub mod latency;
 pub mod llm;
+pub mod models;
 pub mod orchestrator;
 pub mod secrets;
 pub mod settings;

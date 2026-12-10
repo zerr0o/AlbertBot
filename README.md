@@ -4,27 +4,24 @@ Assistant vocal de bureau pour Windows, en Rust. Appui sur une touche, parole,
 réponse orale. L'agent peut piloter l'écran, gérer des fichiers, exécuter des
 commandes PowerShell et appeler des serveurs MCP.
 
-## Structure
+## Installation
+
+Un seul exécutable, `albertbot.exe`. Au premier lancement, AlbertBot crée à
+côté de lui `models`, `skills`, `logs` et `albertbot.toml`, puis ouvre ses
+réglages sur la page « Installation ». Elle télécharge depuis Hugging Face la
+transcription (Parakeet, indispensable) et les voix : Piper (très rapide),
+Kokoro (plus naturelle) ou Supertonic 3 (naturelle, dix voix).
+
+Pour compiler, à la racine du dépôt :
+
+```
+cargo build --release
+```
 
 | Dossier | Rôle |
 |---|---|
-| `crates/albertbot` | L'application `albertbot.exe` : assistant, HUD et fenêtre de réglages |
+| `crates/albertbot` | L'application : assistant, HUD et fenêtre de réglages |
 | `crates/albertbot-io` | Capture d'écran DXGI et push-to-talk Raw Input |
-| `crates/tts-sidecar` | Voix piper, dans un processus séparé |
-| `models/` | Modèles parakeet (transcription) et piper (voix), non versionnés |
-
-`albertbot` est hors du workspace Cargo : piper et parakeet demandent deux
-versions incompatibles d'ONNX Runtime. C'est aussi la raison du sidecar.
-
-## Compiler et lancer
-
-```
-cargo build --release
-cd crates/albertbot
-cargo build --release
-cargo test --lib
-../../target/release/albertbot.exe
-```
 
 ## Configuration
 
@@ -41,8 +38,8 @@ Les champs sont décrits dans `crates/albertbot/src/config.rs`.
 - `[files] allowed_dirs` : dossiers où l'agent agit sans demander. Ailleurs, il
   demande une confirmation vocale (oui ou non). La suppression envoie à la corbeille.
   `ask_outside = false` supprime cette confirmation : l'agent agit partout, avec vos droits.
-- `[voice]` : `provider = "piper"` (local, très rapide, voix de `models/piper`
-  choisie par `piper_voice`) ou `"api"` (service compatible OpenAI
+- `[voice]` : `provider = "piper"`, `"kokoro"` ou `"supertonic"` (moteurs
+  locaux, voix choisie par `voice`) ou `"api"` (service compatible OpenAI
   `/audio/speech` : `api_base_url`, `api_model`, `api_voice`, `api_sample_rate`).
   Sa clé va dans le gestionnaire d'identifiants, sinon dans `api_key_env`.
 - Skills : fiches de savoir-faire dans le dossier `skills` à côté d'AlbertBot

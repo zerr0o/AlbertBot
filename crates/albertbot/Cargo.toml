@@ -35,6 +35,7 @@ albertbot-io = { path = "../albertbot-io" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 espeak-rs = "0.2"
+sha2 = "0.10"
 gpui-component = "0.5.1"
 
 [[bin]]

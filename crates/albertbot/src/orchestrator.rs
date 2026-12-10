@@ -27,7 +27,6 @@ use crate::hud;
 use crate::keys::{self, Trigger};
 use crate::latency::LatencyLog;
 use crate::speech;
-use crate::stt::Stt;
 use crate::voice::Voice;
 
 const VK_ESCAPE: u16 = 0x1B;
@@ -36,7 +35,6 @@ const MIN_SPEECH_S: f64 = 0.25;
 pub struct Deps {
     pub audio_state: Arc<Mutex<AudioState>>,
     pub native_rate: u32,
-    pub stt: Arc<Stt>,
     pub agent: Arc<Agent>,
     pub voice: Arc<Voice>,
     pub confirm: Arc<Confirm>,
@@ -131,6 +129,9 @@ struct Orchestrator {
 
 fn ready_hint(cfg: &Config) -> String {
     let list = |names: &[String]| if names.is_empty() { "aucune touche".to_string() } else { names.join(" ou ") };
+    if !crate::models::installed("parakeet") {
+        return "transcription à installer · clic sur l'icône AlbertBot, page Installation".into();
+    }
     let subs = match crate::subagents::running() {
         0 => String::new(),
         n => format!(" · {n} sous-agent(s) en cours"),
@@ -225,9 +226,9 @@ impl Orchestrator {
 
     /// Transcrit la réponse à une question de confirmation et la transmet.
     fn answer_confirmation(&self, samples: Vec<f32>) {
-        let (stt, confirm, lat) = (self.deps.stt.clone(), self.deps.confirm.clone(), self.deps.lat.clone());
+        let (confirm, lat) = (self.deps.confirm.clone(), self.deps.lat.clone());
         tokio::spawn(async move {
-            let text = tokio::task::spawn_blocking(move || stt.transcribe(&samples)).await;
+            let text = tokio::task::spawn_blocking(move || crate::stt::transcribe(&samples)).await;
             let text = text.ok().and_then(Result::ok).unwrap_or_default();
             let answer = speech::yes_no(&text);
             lat.event("confirm_answer", json!({ "text": text, "answer": answer }));
@@ -281,8 +282,7 @@ impl Orchestrator {
         self.state = State::Working { speaking: false };
         self.deps.hud.status(hud::State::Thinking, "");
         let cancel = Arc::new(AtomicBool::new(false));
-        let (stt, agent, hud, lat) =
-            (self.deps.stt.clone(), self.deps.agent.clone(), self.deps.hud.clone(), self.deps.lat.clone());
+        let (agent, hud, lat) = (self.deps.agent.clone(), self.deps.hud.clone(), self.deps.lat.clone());
         let turn_cancel = cancel.clone();
         let t0 = self.t0;
         let task = tokio::spawn(async move {
@@ -292,7 +292,7 @@ impl Orchestrator {
                     text
                 }
                 Input::Speech(samples) => {
-                    match tokio::task::spawn_blocking(move || stt.transcribe(&samples)).await {
+                    match tokio::task::spawn_blocking(move || crate::stt::transcribe(&samples)).await {
                         Ok(Ok(text)) => {
                             lat.event("stt_end", json!({ "ms": t0.elapsed().as_millis(), "text": text }));
                             text
@@ -441,6 +441,8 @@ impl Orchestrator {
         }
         self.deps.hud.place();
         let voice_error = self.deps.voice.configure(&cfg.voice);
+        // Un modèle de transcription tout juste installé se charge maintenant.
+        tokio::task::spawn_blocking(|| drop(crate::stt::warm()));
         let d = &self.deps;
         let built = Agent::build(
             &cfg,
@@ -471,12 +473,12 @@ impl Orchestrator {
 }
 
 /// Transcrit et tape les phrases dictées, une à la fois, dans l'ordre.
-fn spawn_dictation_worker(stt: Arc<Stt>, desktop: Arc<Desktop>, lat: Arc<LatencyLog>) -> mpsc::UnboundedSender<Vec<f32>> {
+fn spawn_dictation_worker(desktop: Arc<Desktop>, lat: Arc<LatencyLog>) -> mpsc::UnboundedSender<Vec<f32>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<f32>>();
     std::thread::spawn(move || {
         while let Some(samples) = rx.blocking_recv() {
             let started = Instant::now();
-            let text = stt.transcribe(&samples).unwrap_or_default();
+            let text = crate::stt::transcribe(&samples).unwrap_or_default();
             if text.is_empty() {
                 continue;
             }
@@ -516,7 +518,7 @@ pub async fn run(deps: Deps) -> Result<()> {
     let _ = RELOAD.set(reload_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(50));
 
-    let dictation = spawn_dictation_worker(deps.stt.clone(), deps.desktop.clone(), deps.lat.clone());
+    let dictation = spawn_dictation_worker(deps.desktop.clone(), deps.lat.clone());
     let mut orch = Orchestrator {
         deps,
         state: State::Ready,

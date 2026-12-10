@@ -1,0 +1,243 @@
+//! Voix Supertonic 3 (Supertone, ONNX, 31 langues) : le texte est lu
+//! caractère par caractère (pas de phonétisation), puis quatre modèles
+//! s'enchaînent : durée, encodage du texte, débruitage itératif (flow
+//! matching) d'un bruit gaussien, vocodeur. Sortie à 44,1 kHz.
+//! Portage de `py/helper.py` de https://github.com/supertone-inc/supertonic.
+//! Fichiers dans `models/supertonic` : les quatre `.onnx`, `tts.json`,
+//! `unicode_indexer.json`, `voice_styles/<voix>.json`.
+use anyhow::{Context, Result};
+use parakeet_rs::ort::{self, session::Session, value::Tensor};
+use serde_json::Value;
+
+use super::Synth;
+
+/// Pas de débruitage : 8 par défaut chez Supertone ; plus = plus net mais plus lent.
+const STEPS: usize = 8;
+/// Vitesse de parole (1,05 par défaut chez Supertone).
+const SPEED: f32 = 1.05;
+const LANG: &str = "fr";
+
+pub struct Supertonic {
+    duration: Session,
+    encoder: Session,
+    estimator: Session,
+    vocoder: Session,
+    /// Point de code unicode → identifiant (-1 : caractère inconnu).
+    indexer: Vec<i64>,
+    /// Styles de la voix : (forme, valeurs) pour le texte et pour la durée.
+    style_ttl: (Vec<usize>, Vec<f32>),
+    style_dp: (Vec<usize>, Vec<f32>),
+    sample_rate: u32,
+    /// Échantillons par trame latente (base_chunk_size × chunk_compress_factor).
+    chunk: usize,
+    /// Canaux latents (latent_dim × chunk_compress_factor).
+    channels: usize,
+    rng: u64,
+}
+
+fn json(path: &std::path::Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{} illisible", path.display()))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Style d'une voix : `{"dims": [...], "data": [[[...]]]}` aplati.
+fn style(v: &Value) -> Result<(Vec<usize>, Vec<f32>)> {
+    fn flatten(v: &Value, out: &mut Vec<f32>) {
+        match v {
+            Value::Array(items) => items.iter().for_each(|i| flatten(i, out)),
+            other => out.extend(other.as_f64().map(|x| x as f32)),
+        }
+    }
+    let dims = v["dims"].as_array().context("style sans dimensions")?.iter().filter_map(|d| d.as_u64().map(|d| d as usize)).collect();
+    let mut data = Vec::new();
+    flatten(&v["data"], &mut data);
+    Ok((dims, data))
+}
+
+/// Décomposition NFKD (API Windows) : les accents deviennent des caractères
+/// combinants, seuls connus de l'index du modèle.
+fn nfkd(text: &str) -> String {
+    use windows::Win32::Globalization::{NormalizationKD, NormalizeString};
+    let src: Vec<u16> = text.encode_utf16().collect();
+    if src.is_empty() {
+        return String::new();
+    }
+    // La décomposition peut allonger le texte : on réessaie avec la taille demandée.
+    let mut size = src.len() * 3;
+    for _ in 0..3 {
+        let mut dst = vec![0u16; size];
+        let n = unsafe { NormalizeString(NormalizationKD, &src, Some(&mut dst)) };
+        if n > 0 {
+            return String::from_utf16_lossy(&dst[..n as usize]);
+        }
+        size = unsafe { NormalizeString(NormalizationKD, &src, None) }.max(0) as usize * 2 + 16;
+    }
+    text.to_string()
+}
+
+/// Nettoyage du texte, comme `_preprocess_text` de la référence, puis balise de langue.
+fn preprocess(text: &str) -> String {
+    let emoji = |c: char| {
+        matches!(c as u32, 0x1F600..=0x1F64F | 0x1F300..=0x1F5FF | 0x1F680..=0x1F6FF | 0x1F700..=0x1FAFF | 0x2600..=0x27BF | 0x1F1E6..=0x1F1FF)
+    };
+    let mut text: String = nfkd(text)
+        .chars()
+        .filter(|&c| !emoji(c) && !matches!(c, '♥' | '☆' | '♡' | '©' | '\\'))
+        .map(|c| match c {
+            '–' | '‑' | '—' => '-',
+            '_' | '[' | ']' | '|' | '/' | '#' | '→' | '←' => ' ',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2018}' | '\u{2019}' | '´' | '`' => '\'',
+            c => c,
+        })
+        .collect();
+    for (from, to) in [("@", " at "), ("e.g.,", "for example, "), ("i.e.,", "that is, ")] {
+        text = text.replace(from, to);
+    }
+    for p in [",", ".", "!", "?", ";", ":", "'"] {
+        text = text.replace(&format!(" {p}"), p);
+    }
+    for q in ["\"", "'"] {
+        while text.contains(&q.repeat(2)) {
+            text = text.replace(&q.repeat(2), q);
+        }
+    }
+    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !text.ends_with(|c| ".!?;:,'\")]}…。」』】〉》›»".contains(c)) {
+        text.push('.');
+    }
+    format!("<{LANG}>{text}</{LANG}>")
+}
+
+/// Identifiants des caractères ; les inconnus de l'index sont omis.
+fn text_ids(indexer: &[i64], text: &str) -> Vec<i64> {
+    text.chars().filter_map(|c| indexer.get(c as usize).copied()).filter(|&i| i >= 0).collect()
+}
+
+impl Supertonic {
+    pub fn load(voice: &str) -> Result<Self> {
+        let dir = super::dir("supertonic");
+        let cfg = json(&dir.join("tts.json"))?;
+        let get = |a: &str, b: &str| cfg[a][b].as_u64().map(|v| v as usize).with_context(|| format!("tts.json : {a}.{b} absent"));
+        let compress = get("ttl", "chunk_compress_factor")?;
+        let indexer = json(&dir.join("unicode_indexer.json"))?
+            .as_array()
+            .context("unicode_indexer.json invalide")?
+            .iter()
+            .map(|v| v.as_i64().unwrap_or(-1))
+            .collect();
+        let voice_style = json(&dir.join("voice_styles").join(format!("{voice}.json"))).with_context(|| format!("voix Supertonic {voice} introuvable"))?;
+        let session = |name: &str| -> Result<Session> {
+            Ok(Session::builder(&crate::stt::onnx()?)?.commit_from_file(dir.join(name)).with_context(|| format!("chargement de models/supertonic/{name}"))?)
+        };
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        Ok(Self {
+            duration: session("duration_predictor.onnx")?,
+            encoder: session("text_encoder.onnx")?,
+            estimator: session("vector_estimator.onnx")?,
+            vocoder: session("vocoder.onnx")?,
+            indexer,
+            style_ttl: style(&voice_style["style_ttl"])?,
+            style_dp: style(&voice_style["style_dp"])?,
+            sample_rate: get("ae", "sample_rate")? as u32,
+            chunk: get("ae", "base_chunk_size")? * compress,
+            channels: get("ttl", "latent_dim")? * compress,
+            rng: seed | 1,
+        })
+    }
+
+    /// Tirage gaussien (xorshift + Box-Muller) : le bruit de départ du débruitage.
+    fn gauss(&mut self) -> f32 {
+        let mut uniform = || {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            ((self.rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let (u, v) = (uniform(), uniform());
+        ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
+    }
+}
+
+fn tensor(t: &(Vec<usize>, Vec<f32>)) -> Result<Tensor<f32>> {
+    Ok(Tensor::<f32>::from_array((t.0.clone(), t.1.clone().into_boxed_slice()))?)
+}
+
+impl Synth for Supertonic {
+    fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
+        let ids = text_ids(&self.indexer, &preprocess(text));
+        let n = ids.len();
+        let ids = || Tensor::<i64>::from_array(([1, n], ids.clone().into_boxed_slice()));
+        let text_mask = || Tensor::<f32>::from_array(([1, 1, n], vec![1.0f32; n].into_boxed_slice()));
+
+        let outputs = self.duration.run(ort::inputs![
+            "text_ids" => ids()?,
+            "style_dp" => tensor(&self.style_dp)?,
+            "text_mask" => text_mask()?,
+        ])?;
+        let seconds = outputs[0].try_extract_tensor::<f32>()?.1[0] / SPEED;
+        drop(outputs);
+
+        let outputs = self.encoder.run(ort::inputs![
+            "text_ids" => ids()?,
+            "style_ttl" => tensor(&self.style_ttl)?,
+            "text_mask" => text_mask()?,
+        ])?;
+        let (shape, emb) = outputs[0].try_extract_tensor::<f32>()?;
+        let text_emb = Tensor::<f32>::from_array((shape.to_vec(), emb.to_vec().into_boxed_slice()))?;
+        drop(outputs);
+
+        // Une seule phrase : le masque latent est plein, le bruit couvre toute la durée.
+        let wav_len = (seconds * self.sample_rate as f32) as usize;
+        let frames = wav_len.div_ceil(self.chunk).max(1);
+        let mut latent: Vec<f32> = (0..self.channels * frames).map(|_| self.gauss()).collect();
+        let shape = [1, self.channels, frames];
+        for step in 0..STEPS {
+            let outputs = self.estimator.run(ort::inputs![
+                "noisy_latent" => Tensor::<f32>::from_array((shape, latent.into_boxed_slice()))?,
+                "text_emb" => &text_emb,
+                "style_ttl" => tensor(&self.style_ttl)?,
+                "text_mask" => text_mask()?,
+                "latent_mask" => Tensor::<f32>::from_array(([1, 1, frames], vec![1.0f32; frames].into_boxed_slice()))?,
+                "current_step" => Tensor::<f32>::from_array(([1], vec![step as f32].into_boxed_slice()))?,
+                "total_step" => Tensor::<f32>::from_array(([1], vec![STEPS as f32].into_boxed_slice()))?,
+            ])?;
+            latent = outputs[0].try_extract_tensor::<f32>()?.1.to_vec();
+        }
+
+        let outputs = self.vocoder.run(ort::inputs!["latent" => Tensor::<f32>::from_array((shape, latent.into_boxed_slice()))?])?;
+        let (_, wav) = outputs[0].try_extract_tensor::<f32>()?;
+        // Le vocodeur rend des trames entières : on coupe à la durée prédite.
+        Ok((wav[..wav_len.min(wav.len())].to_vec(), self.sample_rate))
+    }
+}
+
+/// Voix installées : fichiers `.json` de `models/supertonic/voice_styles`.
+pub fn voices() -> Vec<String> {
+    super::files("supertonic/voice_styles").into_iter().filter_map(|f| f.strip_suffix(".json").map(str::to_string)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_decomposed_cleaned_and_tagged() {
+        assert_eq!(preprocess("  Ça  va — bien ?"), "<fr>C\u{327}a va - bien?</fr>");
+        assert_eq!(preprocess("l’été"), "<fr>l'e\u{301}te\u{301}.</fr>");
+    }
+
+    #[test]
+    fn unknown_characters_are_skipped() {
+        let mut indexer = vec![-1i64; 128];
+        indexer['a' as usize] = 5;
+        indexer['b' as usize] = 6;
+        assert_eq!(text_ids(&indexer, "a?b\u{1F600}"), [5, 6]);
+    }
+
+    #[test]
+    #[ignore = "charge le modèle de voix de la machine"]
+    fn supertonic_live() {
+        super::super::round_trip(&mut Supertonic::load("F1").unwrap());
+    }
+}

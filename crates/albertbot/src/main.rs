@@ -7,6 +7,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
+    let first_run = !config::path().exists();
     let config_error = config::init();
     // Avant toute fenêtre : sans cela, les coordonnées physiques de la capture
     // divergent des coordonnées logiques dès que l'échelle d'affichage n'est pas 100 %.
@@ -21,7 +22,7 @@ fn main() -> anyhow::Result<()> {
     let lat = Arc::new(latency::LatencyLog::new(root.join("logs").join("albertbot-latency.jsonl"))?);
     latency::set_global(lat.clone());
     lat.event("app_start", json!({ "root": root.display().to_string() }));
-    if let Some(e) = &config_error {
+    if let (Some(e), false) = (&config_error, first_run) {
         lat.event("config_error", json!({ "err": e }));
     }
 
@@ -44,16 +45,19 @@ fn main() -> anyhow::Result<()> {
         let native_rate = audio.native_rate;
         async move {
             hud.status(hud::State::Boot, "chargement de la transcription et des outils");
-            let model_dir = root.join("models").join("parakeet");
             let cfg = config::get();
             // La transcription (quelques secondes) et les serveurs MCP se chargent en parallèle.
             let (stt, agent) = tokio::join!(
-                tokio::task::spawn_blocking(move || stt::Stt::load(&model_dir)),
+                tokio::task::spawn_blocking(stt::warm),
                 Agent::build(&cfg, desktop.clone(), voice.clone(), confirm.clone(), hud.clone(), lat.clone(), None),
             );
-            let stt = Arc::new(stt?.context("chargement de la transcription")?);
             let agent = Arc::new(agent.context("réglages du modèle")?);
-            orchestrator::run(orchestrator::Deps { audio_state, native_rate, stt, agent, voice, confirm, desktop, hud, lat }).await
+            // Premier lancement, ou transcription pas encore installée : la
+            // fenêtre de réglages s'ouvre sur l'installation.
+            if first_run || !matches!(stt, Ok(Ok(()))) {
+                hud.open_settings();
+            }
+            orchestrator::run(orchestrator::Deps { audio_state, native_rate, agent, voice, confirm, desktop, hud, lat }).await
         }
     };
     let hud_for_errors = hud_handle.clone();

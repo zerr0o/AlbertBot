@@ -1,7 +1,7 @@
-//! Page « Voix » : moteur piper local ou service en ligne compatible OpenAI.
+//! Page « Voix » : moteur local (Piper, Kokoro, Supertonic) ou service en ligne compatible OpenAI.
 use super::pages::{num, number};
 use super::ui::{self, Kind};
-use super::{field, field_on, input, line, set, Settings};
+use super::{field, field_on, go, input, line, set, Page, Settings};
 use crate::config::VoiceCfg;
 use crate::secrets;
 use crate::theme::*;
@@ -26,7 +26,7 @@ pub struct Voice {
     rate: Entity<InputState>,
     /// Mis en cache : lire le gestionnaire d'identifiants à chaque rendu serait inutile.
     key_stored: bool,
-    /// Voix piper installées, relues à l'ouverture de la page.
+    /// Voix installées du moteur local choisi, relues à l'ouverture de la page.
     voices: Vec<String>,
 }
 
@@ -63,8 +63,22 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
 
 /// Relit les voix installées et l'état de la clé.
 pub fn reload(s: &mut Settings) {
-    s.voice.voices = crate::voice::piper_voices();
+    s.voice.voices = crate::tts::voices(&s.cfg.voice.provider);
     s.voice.key_stored = secrets::stored(SECRET).is_some();
+}
+
+/// Une phrase par moteur local.
+fn about(engine: &str) -> &'static str {
+    match engine {
+        "piper" => "Très rapide et légère, timbre synthétique.",
+        "kokoro" => "Plus naturelle, une voix française.",
+        _ => "Naturelle, dix voix.",
+    }
+}
+
+/// Voix à garder après un changement de moteur : la courante si elle existe, sinon la première.
+fn keep(current: &str, voices: &[String]) -> Option<String> {
+    if voices.iter().any(|v| v == current) { None } else { voices.first().cloned() }
 }
 
 /// Remplit URL, modèle, voix et variable d'un préréglage.
@@ -87,38 +101,47 @@ fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Contex
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
-    let api = s.cfg.voice.provider == "api";
-    let engine = ui::segmented([("piper", "Piper · local"), ("api", "Service en ligne")].map(|(value, text)| {
-        ui::segment(SharedString::from(format!("engine-{value}")), text, api == (value == "api"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.cfg.voice.provider = value.to_string();
-                cx.notify();
-            }))
+    let current = s.cfg.voice.provider.as_str();
+    let options = crate::tts::ENGINES.iter().copied().chain([("api", "Service en ligne")]);
+    let engine = ui::segmented(options.map(|(value, text)| {
+        ui::segment(SharedString::from(format!("engine-{value}")), text, current == value).on_click(cx.listener(move |this, _, _, cx| {
+            this.cfg.voice.provider = value.to_string();
+            reload(this);
+            if let Some(v) = keep(&this.cfg.voice.voice, &this.voice.voices) {
+                this.cfg.voice.voice = v;
+            }
+            cx.notify();
+        }))
     }));
     div()
-        .child(ui::page_title("Voix", "Moteur · voix piper · service en ligne"))
+        .child(ui::page_title("Voix", "Moteur · voix · service en ligne"))
         .child(ui::setting_row("Moteur", "Synthèse vocale des réponses d'AlbertBot.", engine))
-        .child(if api { render_api(s, cx) } else { render_piper(s, cx) })
+        .child(if current == "api" { render_api(s, cx) } else { render_local(s, cx) })
 }
 
-fn render_piper(s: &Settings, cx: &mut Context<Settings>) -> Div {
+fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let voices = &s.voice.voices;
-    ui::section(
-        "Voix piper",
-        Some("Local et très rapide. Pour ajouter une voix, placez son modèle .onnx et son fichier .onnx.json dans models/piper."),
-    )
-    .child(
+    ui::section("Voix", Some(about(&s.cfg.voice.provider))).child(
         div()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .when(voices.is_empty(), |d| d.child(ui::status(AMBER, "Aucune voix installée dans models/piper.")))
+            .when(voices.is_empty(), |d| {
+                d.child(
+                    div().flex().items_center().gap(px(12.)).child(ui::status(AMBER, "Aucune voix installée")).child(
+                        ui::button("v-install", "Aller à l'installation", Kind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+                            go(this, Page::Install);
+                            cx.notify();
+                        })),
+                    ),
+                )
+            })
             .children(voices.iter().map(|name| {
                 let pick = name.clone();
-                ui::list_row(SharedString::from(format!("v-{name}")), *name == s.cfg.voice.piper_voice)
+                ui::list_row(SharedString::from(format!("v-{name}")), *name == s.cfg.voice.voice)
                     .child(ui::mono(name.clone()).truncate())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cfg.voice.piper_voice = pick.clone();
+                        this.cfg.voice.voice = pick.clone();
                         cx.notify();
                     }))
             })),
@@ -171,7 +194,7 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{preset, PRESETS};
+    use super::{keep, preset, PRESETS};
     use crate::config::VoiceCfg;
 
     #[test]
@@ -185,5 +208,13 @@ mod tests {
         assert_eq!(v.api_sample_rate, 22050);
         preset(&mut v, PRESETS[0]);
         assert_eq!(v.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn engine_change_keeps_an_installed_voice() {
+        let voices = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(keep("b", &voices), None);
+        assert_eq!(keep("x", &voices).as_deref(), Some("a"));
+        assert_eq!(keep("x", &[]), None);
     }
 }

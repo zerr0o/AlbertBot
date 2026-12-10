@@ -3,6 +3,7 @@
 //! d'identifiants Windows, teste les serveurs MCP et suit le journal.
 //! « Appliquer » écrit le fichier et applique les réglages tout de suite.
 
+mod install;
 mod journal;
 mod keys;
 mod model;
@@ -26,6 +27,7 @@ use ui::{c, Kind};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
+    Install,
     Model,
     Subagents,
     Voice,
@@ -37,7 +39,8 @@ enum Page {
     Journal,
 }
 
-const PAGES: [(Page, &str); 9] = [
+const PAGES: [(Page, &str); 10] = [
+    (Page::Install, "Installation"),
     (Page::Model, "Modèle"),
     (Page::Subagents, "Sous-agents"),
     (Page::Voice, "Voix"),
@@ -167,6 +170,18 @@ pub fn set(state: &Entity<InputState>, value: impl Into<SharedString>, window: &
     state.update(cx, |s, cx| s.set_value(value, window, cx));
 }
 
+/// Affiche une page après avoir relu ce qu'elle montre.
+fn go(s: &mut Settings, page: Page) {
+    s.page = page;
+    match page {
+        Page::Journal => s.journal.reload(),
+        Page::Subagents => s.subagents.reload(),
+        Page::Voice => voice::reload(s),
+        Page::Skills => skills::reload(s),
+        _ => {}
+    }
+}
+
 /// `base`, sinon `base-2`, `base-3`… : premier nom libre de la table.
 pub fn unique_name<V>(map: &BTreeMap<String, V>, base: &str) -> String {
     (1..)
@@ -184,7 +199,7 @@ impl Settings {
             saved: if load_error.is_some() { Config::default() } else { cfg.clone() },
             cfg,
             load_error,
-            page: Page::Model,
+            page: if crate::models::installed("parakeet") { Page::Model } else { Page::Install },
             note: String::new(),
             model: model::Model::new(window, cx),
             subagents: subagents::Subagents::new(window, cx),
@@ -213,6 +228,25 @@ impl Settings {
                         _ => return,
                     }
                     cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Pendant un téléchargement, la page Installation suit l'avancement toutes les 500 ms ;
+        // un dernier rendu montre la fin.
+        cx.spawn(async move |this, cx| {
+            let mut was = false;
+            loop {
+                Timer::after(Duration::from_millis(500)).await;
+                let alive = this.update(cx, |s, cx| {
+                    let busy = s.page == Page::Install && install::busy();
+                    if busy || was {
+                        cx.notify();
+                    }
+                    was = busy;
                 });
                 if alive.is_err() {
                     break;
@@ -263,14 +297,7 @@ impl Settings {
             .child(
                 div().flex_1().px(px(10.)).flex().flex_col().gap(px(2.)).children(PAGES.iter().map(|&(page, name)| {
                     ui::list_row(name, self.page == page).child(name).on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = page;
-                        match page {
-                            Page::Journal => this.journal.reload(),
-                            Page::Subagents => this.subagents.reload(),
-                            Page::Voice => voice::reload(this),
-                            Page::Skills => skills::reload(this),
-                            _ => {}
-                        }
+                        go(this, page);
                         cx.notify();
                     }))
                 })),
@@ -331,6 +358,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
+            Page::Install => install::render(self, cx),
             Page::Model => model::render(self, window, cx),
             Page::Subagents => subagents::render(self, cx),
             Page::Voice => voice::render(self, cx),
