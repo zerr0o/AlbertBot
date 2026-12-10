@@ -98,8 +98,8 @@ struct Orchestrator {
     turn: Option<Turn>,
     /// Début de l'appui ou du tour en cours, pour les mesures de latence.
     t0: Instant,
-    /// Déclencheurs tenus (plusieurs à la fois possibles).
-    held: HashSet<Trigger>,
+    /// Touches et boutons actuellement enfoncés.
+    down: HashSet<Trigger>,
     /// Phrases dictées à transcrire et taper, dans l'ordre.
     dictation: mpsc::UnboundedSender<Vec<f32>>,
     /// La touche de dictée est tenue. Indépendant de `state` : dicter ne coupe
@@ -298,51 +298,54 @@ impl Orchestrator {
 
     fn on_ptt(&mut self, ev: PtEvent) {
         let (trigger, down) = match ev {
-            PtEvent::KeyDown { vkey: VK_ESCAPE, .. } => {
-                if self.state != State::Ready || self.dictating {
-                    self.dictating = false;
-                    self.cancel_turn("escape_stop");
-                    self.held.clear();
-                    let mut audio = self.deps.audio_state.lock().expect("audio");
-                    audio.recording = false;
-                    audio.capture.clear();
-                    drop(audio);
-                    self.set_ready("arrêté");
-                }
-                return;
-            }
-            PtEvent::KeyUp { vkey: VK_ESCAPE, .. } => return,
             PtEvent::KeyDown { vkey, .. } => (Trigger::Key(vkey), true),
             PtEvent::KeyUp { vkey, .. } => (Trigger::Key(vkey), false),
-            PtEvent::MouseDown { button, .. } => (Trigger::Button(button), true),
-            PtEvent::MouseUp { button, .. } => (Trigger::Button(button), false),
+            PtEvent::MouseDown { button, .. } => (button.into(), true),
+            PtEvent::MouseUp { button, .. } => (button.into(), false),
         };
-        let cfg = config::get();
-        let (agent, dictation) = (keys::matches(trigger, &cfg.keys.agent), keys::matches(trigger, &cfg.keys.dictation));
-        if !agent && !dictation {
-            return;
-        }
-        if !down {
-            self.held.remove(&trigger);
-            if self.held.is_empty() {
-                if self.dictating {
-                    self.stop_dictation();
-                } else if self.state == State::Listening {
-                    self.stop_listening();
-                }
+        // Une touche tenue se répète : seul le premier appui change l'état.
+        let changed = if down { self.down.insert(trigger) } else { self.down.remove(&trigger) };
+        if trigger == Trigger::Key(VK_ESCAPE) {
+            if down {
+                self.escape();
             }
             return;
         }
-        // Une touche tenue se répète : seul le premier appui compte.
-        // Un seul enregistrement à la fois : écoute ou dictée.
-        if !self.held.insert(trigger) || self.state == State::Listening || self.dictating {
+        // La fenêtre de réglages enregistre une combinaison : rien ne se déclenche.
+        if !changed || keys::capture_feed(&self.down) {
             return;
         }
-        if agent {
-            self.start_listening();
-        } else {
+        // Écarte une touche dont le relâchement n'a pas été vu.
+        self.down.retain(|t| keys::is_pressed(*t));
+        let cfg = config::get();
+        let agent = keys::active(&cfg.keys.agent, &self.down);
+        let dictation = keys::active(&cfg.keys.dictation, &self.down);
+        // Un seul enregistrement à la fois : écoute ou dictée.
+        let recording = self.state == State::Listening || self.dictating;
+        if self.dictating && !dictation {
+            self.stop_dictation();
+        } else if self.state == State::Listening && !agent {
+            self.stop_listening();
+        } else if !recording && dictation {
             self.start_dictation();
+        } else if !recording && agent {
+            self.start_listening();
         }
+    }
+
+    /// Échap : arrête tout (tour, écoute, dictée, enregistrement de combinaison).
+    fn escape(&mut self) {
+        keys::capture_cancel();
+        if self.state == State::Ready && !self.dictating {
+            return;
+        }
+        self.dictating = false;
+        self.cancel_turn("escape_stop");
+        let mut audio = self.deps.audio_state.lock().expect("audio");
+        audio.recording = false;
+        audio.capture.clear();
+        drop(audio);
+        self.set_ready("arrêté");
     }
 
     /// Applique de nouveaux réglages : reconstruit l'agent (modèle, outils,
@@ -432,19 +435,12 @@ fn spawn_dictation_worker(stt: Arc<Stt>, desktop: Arc<Desktop>, lat: Arc<Latency
 }
 
 pub async fn run(deps: Deps) -> Result<()> {
-    // Toutes les touches proposées sont surveillées : le rôle de chacune vient
-    // des réglages, qui peuvent changer sans redémarrer.
-    let mut keyboard_vkeys = vec![VK_ESCAPE];
-    let mut mouse_buttons: Vec<MouseButton> = Vec::new();
-    for (_, trigger) in keys::NAMES {
-        match trigger {
-            Trigger::Key(vk) => keyboard_vkeys.push(*vk),
-            Trigger::Button(b) => mouse_buttons.push(*b),
-        }
-    }
+    // Toutes les touches sont surveillées : une combinaison peut contenir
+    // n'importe laquelle, et les réglages changent sans redémarrer. Les clics
+    // gauche et droit ne le sont pas.
     let (ptt_std_rx, mut ptt_handle) = ptt::start(PttConfig {
-        keyboard_vkeys,
-        mouse_buttons,
+        keyboard_vkeys: Vec::new(),
+        mouse_buttons: vec![MouseButton::Middle, MouseButton::X1, MouseButton::X2],
         // Les entrées injectées par l'agent ne déclenchent rien.
         injection_tag: crate::desktop::input::INPUT_TAG,
     })?;
@@ -467,7 +463,7 @@ pub async fn run(deps: Deps) -> Result<()> {
         state: State::Ready,
         turn: None,
         t0: Instant::now(),
-        held: HashSet::new(),
+        down: HashSet::new(),
         dictation,
         dictating: false,
         pending_reload: None,

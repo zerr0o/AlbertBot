@@ -3,6 +3,7 @@
 pub mod access;
 pub mod agent;
 pub mod audio;
+pub mod codex;
 pub mod config;
 pub mod confirm;
 pub mod desktop;

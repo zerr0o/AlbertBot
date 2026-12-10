@@ -51,8 +51,10 @@ Les champs sont décrits dans `crates/albertbot/src/config.rs`.
   s'y rapporte. Ce dossier est toujours autorisé.
 - `[mcp.<nom>]` : serveur MCP stdio (`command`, `args`, `env`) ou HTTP (`url`,
   `headers`). `tools` limite les outils exposés.
-- `[keys]` : touches du mode agent (`agent`) et du mode dictée (`dictation`).
-  Une touche appartient à un seul mode.
+- `[keys]` : touches ou combinaisons du mode agent (`agent`) et du mode
+  dictée (`dictation`), écrites « Ctrl gauche+Maj gauche ». Une combinaison
+  appartient à un seul mode ; la page « Touches » des réglages l'enregistre
+  quand on l'appuie puis la relâche.
 - `[dictation]` : silence de fin de phrase (`silence_ms`) et pause par
   caractère tapé (`type_delay_ms`).
 - `[hud]` : coin (`corner`) et écran (`monitor`, 0 = écran principal).

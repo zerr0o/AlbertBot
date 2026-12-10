@@ -16,7 +16,11 @@ use crate::tools::{Ctx, Output, Registry};
 use crate::voice::Voice;
 
 const REPEAT_WARNING: &str = "RÉPÉTITION : même appel que le précédent, sans effet visible. Change de cible ou de méthode, ou termine en disant ce qui bloque.";
-const FORCE_REPLY: &str = "Réponds maintenant en une phrase orale courte, sans appeler d'outil : dis ce qui a été fait ou ce qui bloque.";
+const SAME_RESULT_WARNING: &str = "\n[RÉPÉTITION : cet outil vient de donner le même résultat plusieurs fois de suite. Le rappeler ne changera rien : passe à la suite de la demande ou réponds.]";
+/// Après ce nombre d'avertissements de répétition dans un tour, la boucle
+/// d'outils est arrêtée et le modèle doit répondre.
+const MAX_REPEATS: u32 = 3;
+const FORCE_REPLY: &str = "Arrête les outils. Réponds maintenant en une phrase orale courte : dis ce qui a été fait ou ce qui bloque.";
 
 pub struct Agent {
     llm: llm::Client,
@@ -163,6 +167,7 @@ impl Agent {
             while h.len() > 1 && h.last().is_some_and(|m| m["role"] == "user") {
                 h.pop();
             }
+            llm::compact_past_turns(&mut h);
             h.push(json!({ "role": "user", "content": text }));
             llm::trim_history(&mut h);
             llm::prune_images(&mut h, 1);
@@ -170,6 +175,11 @@ impl Agent {
         };
         let first_clause = AtomicBool::new(true);
         let mut last_call: Option<(String, String)> = None;
+        // (outil, résultat) du dernier appel et longueur de la série identique :
+        // un modèle qui tourne en rond change souvent un argument sans importance.
+        let mut last_result: Option<(String, String)> = None;
+        let mut same_results = 0u32;
+        let mut repeats = 0u32;
         let mut tools_used: Vec<String> = Vec::new();
         let mut prompt_tokens = None;
         let mut answer: Option<String> = None;
@@ -206,18 +216,32 @@ impl Agent {
             for call in &reply.calls {
                 let signature = (call.name.clone(), call.arguments.clone());
                 if last_call.as_ref() == Some(&signature) {
-                    self.lat.event("repeat_guard", json!({ "name": call.name }));
+                    repeats += 1;
+                    self.lat.event("repeat_guard", json!({ "name": call.name, "kind": "same_call" }));
                     messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": REPEAT_WARNING }));
                     continue;
                 }
                 last_call = Some(signature);
                 tools_used.push(call.name.clone());
-                let (result, image) = self.run_tool(call, &ctx).await;
+                let (mut result, image) = self.run_tool(call, &ctx).await;
+                let outcome = (call.name.clone(), result["content"].as_str().unwrap_or_default().to_string());
+                // Une capture d'écran change à chaque fois : seul le texte compte, hors captures.
+                same_results = if image.is_none() && last_result.as_ref() == Some(&outcome) { same_results + 1 } else { 0 };
+                if same_results >= 2 {
+                    repeats += 1;
+                    self.lat.event("repeat_guard", json!({ "name": call.name, "kind": "same_result" }));
+                    result["content"] = json!(format!("{}{SAME_RESULT_WARNING}", outcome.1));
+                }
+                last_result = Some(outcome);
                 messages.push(result);
                 images.extend(image);
             }
             messages.extend(images);
             self.hud.status(hud::State::Thinking, "");
+            if repeats >= MAX_REPEATS {
+                self.lat.event("loop_stopped", json!({ "iter": iter }));
+                break;
+            }
         }
 
         // Boucle épuisée sans réponse : une dernière passe sans outils, pour ne

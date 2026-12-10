@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use futures::StreamExt;
 use serde_json::{json, Value};
 
+use crate::codex;
 use crate::config::Config;
 
 /// Appel d'outil demandé par le modèle.
@@ -30,6 +31,8 @@ pub struct Client {
     effort: String,
     api_key: Option<String>,
     session_id: String,
+    /// Abonnement ChatGPT par la connexion de Codex, et non une API à clé.
+    codex: bool,
 }
 
 impl Client {
@@ -46,7 +49,12 @@ impl Client {
             // Un flux muet pendant deux minutes est abandonné : sans cela un
             // fournisseur qui ne répond plus bloquerait le tour sans fin.
             http: reqwest::Client::builder().read_timeout(std::time::Duration::from_secs(120)).build()?,
-            url: format!("{}/chat/completions", p.base_url.trim_end_matches('/')),
+            url: format!(
+                "{}/{}",
+                p.base_url.trim_end_matches('/'),
+                if codex::is_codex(&p.base_url) { "responses" } else { "chat/completions" }
+            ),
+            codex: codex::is_codex(&p.base_url),
             model: p.model.clone(),
             effort: cfg.brain.effort.clone(),
             api_key: crate::secrets::api_key(name, &p.api_key_env),
@@ -56,12 +64,19 @@ impl Client {
 
     /// Envoie `messages` et lit la réponse en flux. `on_text` reçoit chaque
     /// fragment de texte dès son arrivée.
-    pub async fn stream(
-        &self,
-        messages: &[Value],
-        tools: &[Value],
-        mut on_text: impl FnMut(&str),
-    ) -> Result<Reply> {
+    pub async fn stream(&self, messages: &[Value], tools: &[Value], mut on_text: impl FnMut(&str)) -> Result<Reply> {
+        if self.codex {
+            let body = codex::request_body(&self.model, &self.effort, &self.session_id, messages, tools);
+            let send = |auth: codex::Auth| codex::headers(self.http.post(&self.url), &auth).json(&body).send();
+            let mut resp = send(codex::auth()?).await.context("requête à ChatGPT")?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                // Jeton expiré : on le renouvelle une fois, comme le fait Codex.
+                resp = send(codex::refresh(&self.http).await?).await.context("requête à ChatGPT")?;
+            }
+            let mut parser = codex::Parser::default();
+            read_sse(resp, |line| parser.line(line, &mut on_text)).await?;
+            return parser.finish();
+        }
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -88,28 +103,31 @@ impl Client {
             req = req.bearer_auth(key);
         }
         let resp = req.send().await.context("requête au fournisseur")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
-            bail!("fournisseur : HTTP {status} {text}");
-        }
-
-        let mut stream = resp.bytes_stream();
         let mut sse = SseParser::default();
-        // Octets en attente : un caractère UTF-8 peut être coupé entre deux paquets.
-        let mut pending: Vec<u8> = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            pending.extend_from_slice(&chunk.context("flux du fournisseur")?);
-            let Some(nl) = pending.iter().rposition(|&b| b == b'\n') else { continue };
-            let lines: Vec<u8> = pending.drain(..=nl).collect();
-            for line in String::from_utf8_lossy(&lines).lines() {
-                if sse.line(line, &mut on_text) {
-                    return Ok(sse.finish());
-                }
-            }
-        }
+        read_sse(resp, |line| sse.line(line, &mut on_text)).await?;
         Ok(sse.finish())
     }
+}
+
+/// Lit un flux SSE ligne par ligne jusqu'à ce que `on_line` renvoie `true`.
+async fn read_sse(resp: reqwest::Response, mut on_line: impl FnMut(&str) -> bool) -> Result<()> {
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
+        bail!("fournisseur : HTTP {status} {text}");
+    }
+    let mut stream = resp.bytes_stream();
+    // Octets en attente : un caractère UTF-8 peut être coupé entre deux paquets.
+    let mut pending: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        pending.extend_from_slice(&chunk.context("flux du fournisseur")?);
+        let Some(nl) = pending.iter().rposition(|&b| b == b'\n') else { continue };
+        let lines: Vec<u8> = pending.drain(..=nl).collect();
+        if String::from_utf8_lossy(&lines).lines().any(&mut on_line) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Assemble les événements SSE d'une réponse : texte, appels d'outils (les
@@ -212,6 +230,22 @@ fn trim_to(h: &mut Vec<Value>, budget: u64) {
     }
 }
 
+/// Allège les tours terminés : seuls la demande et la réponse finale restent ;
+/// les appels d'outils, leurs résultats et les captures sont retirés. Le
+/// dernier tour reste entier, pour les demandes de suite (« et maintenant… »).
+/// Sans cela l'historique grossit vite (50 000 tokens observés), chaque appel
+/// ralentit, et le modèle se met à imiter ses propres séries d'appels d'outils.
+pub fn compact_past_turns(h: &mut Vec<Value>) {
+    let Some(last_turn) = (1..h.len()).rev().find(|&i| is_user(&h[i]) && !has_image(&h[i])) else { return };
+    let mut i = 0;
+    h.retain(|m| {
+        let past = i < last_turn;
+        i += 1;
+        let working = m["role"] == "tool" || !m["tool_calls"].is_null() || has_image(m);
+        !(past && working)
+    });
+}
+
 /// Ne garde que les `keep` dernières captures d'écran. Une capture périmée ne
 /// sert à rien (toute action invalide les frames) et coûte ~930 tokens.
 pub fn prune_images(messages: &mut Vec<Value>, keep: usize) {
@@ -292,6 +326,21 @@ mod tests {
         // Un seul tour, même trop gros : rien n'est retiré.
         trim_to(&mut h, 1);
         assert_eq!(h.len(), 3);
+    }
+
+    #[test]
+    fn past_turns_keep_only_question_and_answer() {
+        let call = json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "1" }] });
+        let result = json!({ "role": "tool", "tool_call_id": "1", "content": "r" });
+        let mut h = vec![
+            json!({ "role": "system", "content": "s" }),
+            user("q1"), call.clone(), result.clone(), image_message("1"), assistant("a1"),
+            user("q2"), call.clone(), result.clone(), assistant("a2"),
+        ];
+        compact_past_turns(&mut h);
+        let roles: Vec<&str> = h.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "tool", "assistant"]);
+        assert_eq!(h[2]["content"], "a1");
     }
 
     #[test]

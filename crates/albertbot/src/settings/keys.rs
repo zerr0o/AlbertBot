@@ -1,15 +1,19 @@
-//! Page « Touches » : touches du mode agent et du mode dictée, réglages de la dictée.
+//! Page « Touches » : combinaisons du mode agent et du mode dictée, réglages de la dictée.
 use super::pages::{num, number};
-use super::ui::{self, c};
-use super::{field, line, Settings};
-use crate::keys::NAMES;
+use super::ui::{self, c, Kind};
+use super::{field, line, Page, Settings};
+use crate::keys;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
 
 pub struct Keys {
     silence: Entity<InputState>,
     type_delay: Entity<InputState>,
+    /// Enregistrement en cours : `Some(true)` pour la dictée, `Some(false)` pour l'agent.
+    recording: Option<bool>,
 }
 
 impl Keys {
@@ -17,6 +21,7 @@ impl Keys {
         Self {
             silence: field(window, cx, "450", line, |s, v| num(v, &mut s.cfg.dictation.silence_ms)),
             type_delay: field(window, cx, "2", line, |s, v| num(v, &mut s.cfg.dictation.type_delay_ms)),
+            recording: None,
         }
     }
 }
@@ -28,62 +33,102 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
     super::set(&s.keys.type_delay, d.type_delay_ms.to_string(), window, cx);
 }
 
-/// Ajoute ou retire `name` de `list` ; une touche ajoutée quitte `other`.
-pub fn toggle(list: &mut Vec<String>, other: &mut Vec<String>, name: &str) {
-    if let Some(i) = list.iter().position(|n| n.eq_ignore_ascii_case(name)) {
-        list.remove(i);
-    } else {
-        other.retain(|n| !n.eq_ignore_ascii_case(name));
-        list.push(name.to_string());
+/// Ajoute `chord` à `list` sans doublon ; elle quitte `other`.
+pub fn add(list: &mut Vec<String>, other: &mut Vec<String>, chord: &str) {
+    other.retain(|n| !n.eq_ignore_ascii_case(chord));
+    if !list.iter().any(|n| n.eq_ignore_ascii_case(chord)) {
+        list.push(chord.to_string());
     }
 }
 
-fn chip(id: (&'static str, usize), name: &'static str, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(11.))
-        .flex()
-        .items_center()
-        .rounded(px(RADIUS))
-        .border_1()
-        .text_size(px(TEXT_META))
-        .cursor_pointer()
-        .map(|d| {
-            if on {
-                d.bg(c(ACCENT_BG)).border_color(c(ACCENT_BG)).text_color(c(ACCENT_TEXT))
-            } else {
-                d.border_color(c(LINE)).text_color(c(MUTED)).hover(|s| s.bg(c(SURFACE_HOVER)).text_color(c(TEXT)))
+/// Lance l'enregistrement et interroge le récepteur toutes les 50 ms.
+/// Quitter la page ou fermer la fenêtre annule l'enregistrement.
+fn record(s: &mut Settings, dictation: bool, cx: &mut Context<Settings>) {
+    let rx = keys::capture();
+    s.keys.recording = Some(dictation);
+    cx.spawn(async move |this, cx| loop {
+        Timer::after(Duration::from_millis(50)).await;
+        let done = this.update(cx, |s, cx| {
+            let got = match rx.try_recv() {
+                Err(TryRecvError::Empty) if s.page == Page::Keys => return false,
+                Err(TryRecvError::Empty) => {
+                    keys::capture_cancel();
+                    None
+                }
+                Err(TryRecvError::Disconnected) => None,
+                Ok(chord) => Some(chord),
+            };
+            if let Some(chord) = got {
+                let k = &mut s.cfg.keys;
+                if dictation {
+                    add(&mut k.dictation, &mut k.agent, &chord);
+                } else {
+                    add(&mut k.agent, &mut k.dictation, &chord);
+                }
             }
-        })
-        .child(name)
+            s.keys.recording = None;
+            cx.notify();
+            true
+        });
+        match done {
+            Ok(false) => {}
+            Ok(true) => break,
+            Err(_) => {
+                keys::capture_cancel();
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
-/// Groupe de pastilles ; `dictation` choisit la liste éditée.
+/// Combinaisons d'un mode ; `dictation` choisit la liste éditée.
 fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictation: bool) -> Div {
     let list = if dictation { &s.cfg.keys.dictation } else { &s.cfg.keys.agent };
     let id = if dictation { "k-dictation" } else { "k-agent" };
-    ui::section(title, None).child(div().flex().flex_wrap().gap(px(6.)).children(NAMES.iter().enumerate().map(
-        |(i, &(name, _))| {
-            let on = list.iter().any(|n| n.eq_ignore_ascii_case(name));
-            chip((id, i), name, on).on_click(cx.listener(move |this, _, _, cx| {
+    let rows = list.iter().enumerate().map(|(i, chord)| {
+        let known = keys::parse_chord(chord).is_some();
+        div()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(c(LINE_SOFT))
+            .child(ui::mono(chord.clone()).flex_1().min_w(px(0.)).truncate())
+            .when(!known, |d| d.child(ui::status(RED, "inconnue")))
+            .child(ui::button((id, i), "Retirer", Kind::Danger).on_click(cx.listener(move |this, _, _, cx| {
                 let k = &mut this.cfg.keys;
-                if dictation {
-                    toggle(&mut k.dictation, &mut k.agent, name);
-                } else {
-                    toggle(&mut k.agent, &mut k.dictation, name);
+                let list = if dictation { &mut k.dictation } else { &mut k.agent };
+                if i < list.len() {
+                    list.remove(i);
                 }
                 cx.notify();
-            }))
-        },
-    )))
+            })))
+    });
+    let action = match s.keys.recording {
+        Some(d) if d == dictation => ui::status(ACCENT, "Appuyez sur la touche ou la combinaison, puis relâchez · Échap pour annuler")
+            .h(px(CONTROL_H))
+            .into_any_element(),
+        _ => ui::button(id, "Enregistrer une combinaison", Kind::Secondary)
+            .when(s.keys.recording.is_none(), |b| {
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    if this.keys.recording.is_none() {
+                        record(this, dictation, cx);
+                        cx.notify();
+                    }
+                }))
+            })
+            .into_any_element(),
+    };
+    ui::section(title, None).child(div().flex().flex_col().children(rows)).child(div().pt(px(8.)).flex().child(action))
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     div()
         .child(ui::page_title("Touches", "Mode agent · mode dictée"))
         .child(div().pb(px(14.)).child(ui::help(
-            "Maintenir la touche pour parler. La touche n'est pas bloquée : elle arrive aussi à l'application active. Échap arrête tout.",
+            "Maintenir la touche ou la combinaison pour parler. Les touches ne sont pas bloquées : elles arrivent aussi à l'application active. Échap arrête tout. Une combinaison est active quand toutes ses touches sont tenues.",
         )))
         .child(group(s, cx, "Mode agent · la demande va au modèle", false))
         .child(group(s, cx, "Mode dictée · la parole est tapée au clavier, sans passer par le modèle", true))
@@ -101,16 +146,16 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::toggle;
+    use super::add;
 
     #[test]
-    fn a_key_belongs_to_one_mode_only() {
+    fn a_chord_belongs_to_one_mode_only() {
         let mut agent = vec!["F13".to_string()];
-        let mut dictation = vec!["F14".to_string()];
-        toggle(&mut agent, &mut dictation, "F14");
-        assert_eq!(agent, ["F13", "F14"]);
+        let mut dictation = vec!["Ctrl gauche+Maj gauche".to_string()];
+        add(&mut agent, &mut dictation, "ctrl gauche+maj gauche");
+        assert_eq!(agent, ["F13", "ctrl gauche+maj gauche"]);
         assert!(dictation.is_empty());
-        toggle(&mut agent, &mut dictation, "F13");
-        assert_eq!(agent, ["F14"]);
+        add(&mut agent, &mut dictation, "f13");
+        assert_eq!(agent, ["F13", "ctrl gauche+maj gauche"]);
     }
 }

@@ -9,7 +9,9 @@ use gpui_component::input::{InputEvent, InputState};
 use serde_json::Value;
 
 /// Ajout rapide : nom, libellé, URL de base, variable d'environnement usuelle.
-const PRESETS: [(&str, &str, &str, &str); 5] = [
+const PRESETS: [(&str, &str, &str, &str); 6] = [
+    // Abonnement ChatGPT : pas de clé, la connexion est celle de `codex login`.
+    ("chatgpt", "ChatGPT · abonnement", crate::codex::BASE_URL, ""),
     ("basalt", "basalt", "http://127.0.0.1:8080/v1", ""),
     ("ollama", "Ollama", "http://127.0.0.1:11434/v1", ""),
     ("openai", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
@@ -166,6 +168,9 @@ fn list_models(s: &mut Settings, cx: &mut Context<Settings>) {
     let key = secrets::api_key(&name, &p.api_key_env);
     s.model.models = Lookup::Running;
     let job = tokio().spawn(async move {
+        if crate::codex::is_codex(&url) {
+            return crate::codex::models().await.map_err(|e| format!("{e:#}"));
+        }
         let mut req = reqwest::Client::new().get(url).timeout(std::time::Duration::from_secs(20));
         if let Some(key) = key {
             req = req.bearer_auth(key);

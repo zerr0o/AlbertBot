@@ -283,14 +283,18 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
                 DBG_FILTERED_TAG.fetch_add(1, Ordering::Relaxed);
                 return; // injection de l'agent : ignoree
             }
-            // Raw Input donne Ctrl et Alt sans leur côté : la touche de droite
-            // se reconnaît au préfixe E0 (Alt droit = AltGr sur un clavier AZERTY).
-            let vkey = match (kb.VKey, kb.Flags & RI_KEY_E0 != 0) {
-                (0x11, true) => VK_RCONTROL,
-                (0x12, true) => 0xA5, // VK_RMENU
-                (v, _) => v,
+            // Raw Input donne Ctrl, Alt et Maj sans leur côté. La droite se
+            // reconnaît au préfixe E0 (Ctrl, Alt) ou au code matériel 0x36 (Maj).
+            // Alt droit = AltGr sur un clavier AZERTY.
+            let extended = kb.Flags & RI_KEY_E0 != 0;
+            let vkey = match kb.VKey {
+                0x11 => if extended { VK_RCONTROL } else { 0xA2 },
+                0x12 => if extended { 0xA5 } else { 0xA4 },
+                0x10 => if kb.MakeCode == 0x36 { 0xA1 } else { 0xA0 },
+                v => v,
             };
-            if !state.config.keyboard_vkeys.contains(&vkey) {
+            // Liste vide : toutes les touches sont transmises.
+            if !state.config.keyboard_vkeys.is_empty() && !state.config.keyboard_vkeys.contains(&vkey) {
                 DBG_VKEY_REJ.fetch_add(1, Ordering::Relaxed);
                 return;
             }
