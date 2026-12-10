@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 pub struct File {
     pub url: &'static str,
@@ -76,11 +76,6 @@ pub fn state(id: &str) -> State {
     }
 }
 
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime"))
-}
-
 /// Lance le téléchargement d'un lot en arrière-plan ; `state` donne l'avancement.
 /// À la fin, AlbertBot recharge ses réglages pour utiliser le nouveau modèle.
 pub fn download(id: &str) {
@@ -89,7 +84,7 @@ pub fn download(id: &str) {
         return;
     }
     set(pack.id, State::Downloading(0, pack.size()));
-    runtime().spawn(async move {
+    crate::runtime().spawn(async move {
         match fetch(pack).await {
             Ok(()) => {
                 set(pack.id, State::Installed);

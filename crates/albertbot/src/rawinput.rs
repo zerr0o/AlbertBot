@@ -1,28 +1,7 @@
-//! Moniteur PTT (push-to-talk) via Raw Input Windows — squelette reutilisable.
-//!
-//! Principe : une fenetre "message-only" (jamais visible, jamais de focus)
-//! enregistre les devices HID generiques (clavier + souris) avec
-//! RIDEV_INPUTSINK : les evenements down/up arrivent en WM_INPUT globalement,
-//! Meme quand une autre application a le focus. Pas de hook : aucun delay
-//! d'inject/retirer, pas de retrait silencieux par le systeme.
-//!
-//! Decision produit : touches TOUTES configurables.
-//! - Clavier : F13-F24 (0x7C..0x87) et Ctrl droit (0xA3) par defaut — touches
-//!   sans effet systeme, donc sans risque de side-effect (la touche PTT n'est
-//!   PAS bloquee par Raw Input).
-//! - Souris : boutons left/right/middle/X1/X2 par defaut.
-//! - StreamDeck : ses profils envoient des evenements clavier/souris
-//!   configurables cote Elgato — couverts par la meme liste de vkeys/boutons.
-//!
-//! Filtrage : les injections de l'agent lui-meme (SendInput) portent un
-//! dwExtraInfo de tag ; les evenements Raw Input correspondants sont ignores.
-//!
-//! Limites documentees (voir REPORT.md) :
-//! - Bureau securise (invite UAC) : aucun evenement Raw Input n'est livre.
-//! - La touche n'est pas bloquee : choisir une touche inoffensive (F13-F24).
-//! - Un processus NON eleve recoit les evenements meme quand une fenetre
-//!   elevee a le focus (Raw Input n'est pas filtre par integrite a la
-//!   reception) ; a revalider empiriquement sur la machine cible.
+//! Surveillance globale du clavier et de la souris par Raw Input. Une fenêtre
+//! invisible reçoit les appuis et relâchements même quand une autre
+//! application a le focus, sans crochet et sans bloquer les touches.
+//! Limite : rien n'arrive pendant une invite d'élévation (bureau sécurisé).
 
 use std::sync::mpsc;
 use std::sync::OnceLock;
@@ -43,31 +22,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 
-// Constantes Win32 classiques absentes des bindings 0.101 (valeurs winuser.h).
-/// Code wParam de WM_INPUT : entree recue alors que l'app n'est pas au
-/// premier plan (notre cas : RIDEV_INPUTSINK).
-pub const RIM_INPUTSINK: usize = 1;
+// Constantes de winuser.h absentes de la crate `windows`.
 /// Code wParam de WM_INPUT : entree recue au premier plan (DefWindowProc requis).
-pub const RIM_INPUT: usize = 0;
+const RIM_INPUT: usize = 0;
 
-pub const RI_KEY_BREAK: u16 = 0x0001; // bit "up" du FLAGS RAWKEYBOARD
-pub const RI_KEY_E0: u16 = 0x0002; // touche etendue (prefixe scancode E0)
-pub const RIM_TYPEMOUSE: u32 = 0;
-pub const RIM_TYPEKEYBOARD: u32 = 1;
-pub const RI_MOUSE_LEFT_BUTTON_DOWN: u32 = 0x0001;
-pub const RI_MOUSE_LEFT_BUTTON_UP: u32 = 0x0002;
-pub const RI_MOUSE_RIGHT_BUTTON_DOWN: u32 = 0x0004;
-pub const RI_MOUSE_RIGHT_BUTTON_UP: u32 = 0x0008;
-pub const RI_MOUSE_MIDDLE_BUTTON_DOWN: u32 = 0x0010;
-pub const RI_MOUSE_MIDDLE_BUTTON_UP: u32 = 0x0020;
-pub const RI_MOUSE_BUTTON_4_DOWN: u32 = 0x0040;
-pub const RI_MOUSE_BUTTON_4_UP: u32 = 0x0080;
-pub const RI_MOUSE_BUTTON_5_DOWN: u32 = 0x0100;
-pub const RI_MOUSE_BUTTON_5_UP: u32 = 0x0200;
+const RI_KEY_BREAK: u16 = 0x0001; // bit "up" du FLAGS RAWKEYBOARD
+const RI_KEY_E0: u16 = 0x0002; // touche etendue (prefixe scancode E0)
+const RIM_TYPEMOUSE: u32 = 0;
+const RIM_TYPEKEYBOARD: u32 = 1;
+const RI_MOUSE_LEFT_BUTTON_DOWN: u32 = 0x0001;
+const RI_MOUSE_LEFT_BUTTON_UP: u32 = 0x0002;
+const RI_MOUSE_RIGHT_BUTTON_DOWN: u32 = 0x0004;
+const RI_MOUSE_RIGHT_BUTTON_UP: u32 = 0x0008;
+const RI_MOUSE_MIDDLE_BUTTON_DOWN: u32 = 0x0010;
+const RI_MOUSE_MIDDLE_BUTTON_UP: u32 = 0x0020;
+const RI_MOUSE_BUTTON_4_DOWN: u32 = 0x0040;
+const RI_MOUSE_BUTTON_4_UP: u32 = 0x0080;
+const RI_MOUSE_BUTTON_5_DOWN: u32 = 0x0100;
+const RI_MOUSE_BUTTON_5_UP: u32 = 0x0200;
 
-pub const VK_F13: u16 = 0x7C;
-pub const VK_F24: u16 = 0x83;
-pub const VK_RCONTROL: u16 = 0xA3;
+const VK_RCONTROL: u16 = 0xA3;
 
 /// Boutons souris suivis par le moniteur PTT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,32 +62,15 @@ pub enum PtEvent {
     MouseUp { button: MouseButton },
 }
 
-/// Configuration : touches suivies + tag d'injection a ignorer.
+/// Boutons de souris surveillés et tag des entrées à ignorer. Toutes les
+/// touches du clavier sont transmises.
 #[derive(Clone)]
 pub struct PttConfig {
-    pub keyboard_vkeys: Vec<u16>,
     pub mouse_buttons: Vec<MouseButton>,
-    /// dwExtraInfo pose par SendInput de l'agent ; les events correspondants
-    /// sont filtres (l'agent ne doit pas declencher son propre PTT).
+    /// dwExtraInfo posé par les entrées qu'AlbertBot injecte lui-même : elles
+    /// ne doivent rien déclencher.
     pub injection_tag: usize,
 }
-
-impl Default for PttConfig {
-    fn default() -> Self {
-        Self {
-            keyboard_vkeys: (VK_F13..=VK_F24).chain([VK_RCONTROL]).collect(),
-            mouse_buttons: vec![
-                MouseButton::Left,
-                MouseButton::Right,
-                MouseButton::Middle,
-                MouseButton::X1,
-                MouseButton::X2,
-            ],
-            injection_tag: 0x41424552, // "ABER"
-        }
-    }
-}
-
 
 struct ListenerState {
     tx: mpsc::Sender<PtEvent>,
@@ -271,10 +228,6 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
                 0x10 => if kb.MakeCode == 0x36 { 0xA1 } else { 0xA0 },
                 v => v,
             };
-            // Liste vide : toutes les touches sont transmises.
-            if !state.config.keyboard_vkeys.is_empty() && !state.config.keyboard_vkeys.contains(&vkey) {
-                return;
-            }
             let ev = if kb.Flags & RI_KEY_BREAK != 0 {
                 PtEvent::KeyUp { vkey }
             } else {

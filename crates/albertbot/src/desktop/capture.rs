@@ -3,7 +3,7 @@
 //! coordonnées), JPEG q75. Pixels RAM uniquement — jamais loggés.
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use albertbot_io::capture_dxgi::{self, DesktopDup, OutputInfo};
+use super::dxgi::{self as capture_dxgi, DesktopDup, OutputInfo};
 use std::time::Duration;
 
 use super::frames::Rect;

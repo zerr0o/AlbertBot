@@ -14,6 +14,7 @@ pub mod latency;
 pub mod llm;
 pub mod models;
 pub mod orchestrator;
+pub mod rawinput;
 pub mod secrets;
 pub mod settings;
 pub mod skills;
@@ -29,3 +30,9 @@ pub mod voice;
 /// Drapeau de création `CREATE_NO_WINDOW` : AlbertBot n'a pas de console, donc
 /// sans lui chaque processus enfant en console ouvrirait sa propre fenêtre.
 pub const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Runtime tokio du processus : agent, sous-agents, réglages, téléchargements.
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Runtime::new().expect("runtime tokio"))
+}

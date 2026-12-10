@@ -21,7 +21,6 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Root, Theme, ThemeMode};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::Duration;
 use ui::{c, Kind};
 
@@ -76,11 +75,10 @@ pub struct Settings {
     journal: journal::Journal,
 }
 
-/// Runtime tokio partagé pour les appels réseau et MCP ; le résultat revient à
-/// l'interface par un `JoinHandle`, que gpui sait attendre.
+/// Runtime du processus, pour les appels réseau et MCP ; le résultat revient
+/// à l'interface par un `JoinHandle`, que gpui sait attendre.
 pub fn tokio() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Runtime::new().expect("runtime tokio"))
+    crate::runtime()
 }
 
 /// Champ texte gpui-component ; `on` reçoit chaque événement avec la valeur courante.
@@ -218,12 +216,12 @@ impl Settings {
             journal: journal::Journal::new(window, cx),
         };
         this.fill(window, cx);
-        // Chaque seconde : suit les réglages changés ailleurs (l'agent peut
-        // modifier le fichier et le recharger), relit le journal et les
-        // sous-agents, et redessine la page.
+        // Deux fois par seconde : suit les réglages changés ailleurs (l'agent
+        // peut modifier le fichier et le recharger), relit le journal et les
+        // sous-agents, et redessine la page (avancement d'un téléchargement).
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                Timer::after(Duration::from_secs(1)).await;
+                Timer::after(Duration::from_millis(500)).await;
                 let alive = this.update_in(cx, |s, window, cx| {
                     s.follow_external(window, cx);
                     match s.page {
@@ -232,25 +230,6 @@ impl Settings {
                         _ => {}
                     }
                     cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        // Pendant un téléchargement, la page Installation suit l'avancement toutes les 500 ms ;
-        // un dernier rendu montre la fin.
-        cx.spawn(async move |this, cx| {
-            let mut was = false;
-            loop {
-                Timer::after(Duration::from_millis(500)).await;
-                let alive = this.update(cx, |s, cx| {
-                    let busy = s.page == Page::Install && install::busy();
-                    if busy || was {
-                        cx.notify();
-                    }
-                    was = busy;
                 });
                 if alive.is_err() {
                     break;

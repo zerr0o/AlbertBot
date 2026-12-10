@@ -1,6 +1,6 @@
 //! Déclencheurs : une touche, un bouton de souris ou une combinaison tenue
 //! (« Ctrl gauche+Maj gauche »). Noms lisibles ↔ touches surveillées.
-use albertbot_io::ptt::MouseButton;
+use crate::rawinput::MouseButton;
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Mutex;

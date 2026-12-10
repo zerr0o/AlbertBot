@@ -311,10 +311,6 @@ impl InputSession {
             let _ = self.send_mouse(up, data);
         }
     }
-
-    pub fn held_count(&self) -> usize {
-        self.held_keys.len() + self.held_buttons.len()
-    }
 }
 
 /// Map nom de touche → vkey (noms ≤ 32 caractères, validation côté outils).

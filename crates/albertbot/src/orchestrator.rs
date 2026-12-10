@@ -8,7 +8,7 @@
 //! Mode dictée : tant que la touche est tenue, chaque phrase terminée est
 //! transcrite et tapée au clavier, sans passer par le modèle.
 //! Échap arrête tout.
-use albertbot_io::ptt::{self, MouseButton, PtEvent, PttConfig};
+use crate::rawinput::{self, MouseButton, PtEvent, PttConfig};
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashSet;
@@ -496,8 +496,7 @@ pub async fn run(deps: Deps) -> Result<()> {
     // Toutes les touches sont surveillées : une combinaison peut contenir
     // n'importe laquelle, et les réglages changent sans redémarrer. Les clics
     // gauche et droit ne le sont pas.
-    let (ptt_std_rx, mut ptt_handle) = ptt::start(PttConfig {
-        keyboard_vkeys: Vec::new(),
+    let (ptt_std_rx, mut ptt_handle) = rawinput::start(PttConfig {
         mouse_buttons: vec![MouseButton::Middle, MouseButton::X1, MouseButton::X2],
         // Les entrées injectées par l'agent ne déclenchent rien.
         injection_tag: crate::desktop::input::INPUT_TAG,

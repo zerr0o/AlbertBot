@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
     let (app_tx, app_rx) = std::sync::mpsc::channel::<hud::AppMsg>();
     let hud_handle = hud::Handle::new(app_tx.clone());
     let audio = audio::start()?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = albertbot::runtime();
     let voice = Arc::new(Voice::new(audio.queue.clone(), audio.device_rate, rt.handle().clone()));
     if let Some(e) = voice.configure(&config::get().voice) {
         lat.event("voice_error", json!({ "err": e }));
@@ -74,6 +74,5 @@ fn main() -> anyhow::Result<()> {
     hud::run(app_rx);
 
     lat.event("app_exit", json!({}));
-    drop(rt);
     Ok(())
 }

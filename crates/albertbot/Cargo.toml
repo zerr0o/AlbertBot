@@ -19,6 +19,11 @@ windows = { version = "0.61", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_Input",
 ] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 base64 = "0.22"
@@ -31,7 +36,6 @@ parakeet-rs = { version = "0.4", features = ["ort"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-albertbot-io = { path = "../albertbot-io" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 espeak-rs = "0.2"

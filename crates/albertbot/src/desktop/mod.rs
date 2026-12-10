@@ -4,6 +4,7 @@
 //! ponytail: la duplication DXGI est recréée à chaque capture (50 à 100 ms) ;
 //! la garder ouverte sur un thread dédié si les captures deviennent le goulot.
 pub mod capture;
+pub mod dxgi;
 pub mod frames;
 pub mod input;
 pub mod nudge;
