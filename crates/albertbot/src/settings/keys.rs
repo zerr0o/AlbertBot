@@ -6,6 +6,7 @@ use crate::keys;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
+use gpui_component::{switch::Switch, Sizable as _};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -141,6 +142,23 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             "Pause par caractère (dictée)",
             "Après chaque caractère tapé. Augmentez-la pour les applications lentes.",
             number(&s.keys.type_delay, "ms"),
+        ))        .child(ui::setting_row(
+            "Couper le son du PC pendant la dictée",
+            "Sourdine tant que la touche est tenue. Au relâchement, le son revient à l'état qu'il avait à l'appui.",
+            Switch::new("mute-output").small().checked(s.cfg.dictation.mute_output).on_click(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.cfg.dictation.mute_output = *checked;
+                    cx.notify();
+                },
+            )),
+        ))
+        .child(ui::setting_row(
+            "Sons d'appui et de relâchement",
+            "Deux notes courtes au début et à la fin de l'écoute, en mode agent et en mode dictée.",
+            Switch::new("cues").small().checked(s.cfg.audio.cues).on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.cfg.audio.cues = *checked;
+                cx.notify();
+            })),
         ))
 }
 

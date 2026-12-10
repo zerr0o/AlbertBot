@@ -40,6 +40,9 @@ pub struct Dictation {
     pub silence_ms: u64,
     /// Pause après chaque caractère tapé.
     pub type_delay_ms: u64,
+    /// Coupe le son du PC tant que la touche de dictée est tenue, puis remet
+    /// l'état qu'il avait à l'appui.
+    pub mute_output: bool,
 }
 
 /// Voix de l'assistant.
@@ -82,7 +85,7 @@ impl Default for Keys {
 }
 impl Default for Dictation {
     fn default() -> Self {
-        Self { silence_ms: 450, type_delay_ms: 2 }
+        Self { silence_ms: 450, type_delay_ms: 2, mute_output: false }
     }
 }
 
@@ -132,6 +135,8 @@ pub struct Agent {
 #[serde(default)]
 pub struct Audio {
     pub preroll_s: f64,
+    /// Petit son à l'appui et au relâchement d'une touche de déclenchement.
+    pub cues: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -190,7 +195,7 @@ impl Default for Agent {
 }
 impl Default for Audio {
     fn default() -> Self {
-        Self { preroll_s: 0.48 }
+        Self { preroll_s: 0.48, cues: true }
     }
 }
 impl Default for McpServer {

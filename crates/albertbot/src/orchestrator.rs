@@ -107,6 +107,10 @@ struct Orchestrator {
     dictating: bool,
     /// Réglages à appliquer quand le tour en cours sera fini.
     pending_reload: Option<Config>,
+    /// Sourdine du PC avant la dictée, à remettre au relâchement.
+    muted_before: Option<bool>,
+    /// La dictée en cours veut la sourdine (elle est posée avec un léger retard).
+    mute_wanted: Arc<AtomicBool>,
 }
 
 fn ready_hint(cfg: &Config) -> String {
@@ -152,6 +156,20 @@ impl Orchestrator {
         (long_enough && speech::has_speech(&samples, rate)).then(|| audio::resample(&samples, rate, 16000))
     }
 
+    fn cue(&self, press: bool) {
+        if config::get().audio.cues {
+            self.deps.voice.cue(press);
+        }
+    }
+
+    /// Remet la sourdine du PC dans l'état qu'elle avait à l'appui de la dictée.
+    fn restore_output(&mut self) {
+        self.mute_wanted.store(false, Ordering::Relaxed);
+        if let Some(before) = self.muted_before.take() {
+            crate::sysaudio::set_muted(before);
+        }
+    }
+
     fn start_listening(&mut self) {
         let answering = self.deps.confirm.is_pending();
         self.start_recording();
@@ -162,12 +180,14 @@ impl Orchestrator {
             self.cancel_turn("barge_in");
         }
         self.state = State::Listening;
+        self.cue(true);
         self.deps.lat.event("ptt_down", json!({}));
         self.deps.hud.status(hud::State::Listening, "enregistrement");
     }
 
     fn stop_listening(&mut self) {
         self.deps.audio_state.lock().expect("audio").recording = false;
+        self.cue(false);
         let samples = self.take_recording();
         self.deps.lat.event("ptt_up", json!({ "ms": self.t0.elapsed().as_millis(), "speech": samples.is_some() }));
         if self.deps.confirm.is_pending() {
@@ -197,6 +217,19 @@ impl Orchestrator {
     fn start_dictation(&mut self) {
         self.start_recording();
         self.dictating = true;
+        self.cue(true);
+        if config::get().dictation.mute_output {
+            self.muted_before = crate::sysaudio::muted();
+            // Après le son d'appui, sinon il serait coupé lui aussi.
+            let still = self.mute_wanted.clone();
+            still.store(true, Ordering::Relaxed);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(130)).await;
+                if still.load(Ordering::Relaxed) {
+                    crate::sysaudio::set_muted(true);
+                }
+            });
+        }
         self.deps.lat.event("dictation_down", json!({}));
         self.deps.hud.status(hud::State::Dictation, "parlez, le texte est tapé à chaque pause");
     }
@@ -212,6 +245,8 @@ impl Orchestrator {
         self.deps.audio_state.lock().expect("audio").recording = false;
         self.flush_dictation();
         self.dictating = false;
+        self.restore_output();
+        self.cue(false);
         match self.state {
             State::Ready => self.deps.hud.status(hud::State::Ready, &ready_hint(&config::get())),
             _ => self.deps.hud.status(hud::State::Thinking, ""),
@@ -315,8 +350,12 @@ impl Orchestrator {
         if !changed || keys::capture_feed(&self.down) {
             return;
         }
-        // Écarte une touche dont le relâchement n'a pas été vu.
-        self.down.retain(|t| keys::is_pressed(*t));
+        // Écarte une touche dont le relâchement n'a pas été vu. Pas pendant une
+        // frappe : AlbertBot a alors levé lui-même des modificateurs.
+        if !keys::TYPING.load(Ordering::Relaxed) {
+            self.down.retain(|t| keys::is_pressed(*t));
+        }
+        keys::set_physical(&self.down);
         let cfg = config::get();
         let agent = keys::active(&cfg.keys.agent, &self.down);
         let dictation = keys::active(&cfg.keys.dictation, &self.down);
@@ -340,6 +379,7 @@ impl Orchestrator {
             return;
         }
         self.dictating = false;
+        self.restore_output();
         self.cancel_turn("escape_stop");
         let mut audio = self.deps.audio_state.lock().expect("audio");
         audio.recording = false;
@@ -467,6 +507,8 @@ pub async fn run(deps: Deps) -> Result<()> {
         dictation,
         dictating: false,
         pending_reload: None,
+        muted_before: None,
+        mute_wanted: Arc::new(AtomicBool::new(false)),
     };
     orch.set_ready(&ready_hint(&config::get()));
     orch.deps.lat.event("app_ready", json!({}));

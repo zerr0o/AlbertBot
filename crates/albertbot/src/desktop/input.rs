@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use std::collections::HashSet;
 use std::time::Duration;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, MAPVK_VK_TO_VSC, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    MapVirtualKeyW, SendInput, KEYEVENTF_EXTENDEDKEY, MAPVK_VK_TO_VSC, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
@@ -91,7 +91,8 @@ impl InputSession {
                     wVk: VIRTUAL_KEY(vk),
                     // Certaines applications lisent le code matériel, pas la touche virtuelle.
                     wScan: unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16,
-                    dwFlags: flags,
+                    // Ctrl droit, Alt droit et les touches Win sont des touches « étendues ».
+                    dwFlags: if matches!(vk, 0xA3 | 0xA5 | 0x5B | 0x5C) { flags | KEYEVENTF_EXTENDEDKEY } else { flags },
                     time: 0,
                     dwExtraInfo: INPUT_TAG,
                 },
@@ -214,6 +215,41 @@ impl InputSession {
             self.held_keys.remove(&vk);
         }
         Ok(())
+    }
+
+    /// Lève les modificateurs que l'utilisateur tient, le temps de taper du
+    /// texte : sinon chaque lettre deviendrait un raccourci (Ctrl+A, Ctrl+T…).
+    /// La touche neutre 0xE8, envoyée avant, empêche Windows de prendre le
+    /// relâchement de Win ou d'Alt pour un appui bref (menu Démarrer, barre de menus).
+    pub fn lift_modifiers(&mut self, modifiers: &[u16]) {
+        self.mask();
+        for &vk in modifiers {
+            let _ = self.send_kb(vk, KEYEVENTF_KEYUP);
+        }
+    }
+
+    /// Ré-enfonce les modificateurs encore tenus par l'utilisateur, pour que
+    /// l'état de Windows redevienne celui de ses doigts.
+    pub fn restore_modifiers(&mut self, modifiers: &[u16]) {
+        for &vk in modifiers {
+            if crate::keys::is_physical(vk) {
+                let _ = self.send_kb(vk, KEYBD_EVENT_FLAGS(0));
+            }
+        }
+        self.mask();
+        // L'utilisateur a pu relâcher pendant le ré-appui : on relâche alors
+        // aussi, sinon le modificateur resterait collé.
+        std::thread::sleep(Duration::from_millis(25));
+        for &vk in modifiers {
+            if !crate::keys::is_physical(vk) {
+                let _ = self.send_kb(vk, KEYEVENTF_KEYUP);
+            }
+        }
+    }
+
+    fn mask(&self) {
+        let _ = self.send_kb(0xE8, KEYBD_EVENT_FLAGS(0));
+        let _ = self.send_kb(0xE8, KEYEVENTF_KEYUP);
     }
 
     /// Frappe de texte : un appui ET un relâchement KEYEVENTF_UNICODE par caractère,

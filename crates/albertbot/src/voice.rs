@@ -14,6 +14,25 @@ use crate::audio::{resample, PlaybackQueue};
 use crate::config::VoiceCfg;
 use crate::sidecar::{self, SidecarClient};
 
+/// Numéro de file réservé aux sons d'appui.
+const CUE: u64 = u64::MAX;
+
+/// Deux notes de 45 ms, douces, avec attaque et extinction pour éviter le clic.
+fn cue_samples(press: bool, rate: u32) -> Vec<f32> {
+    let notes = if press { [660.0, 880.0] } else { [880.0, 660.0] };
+    let per_note = (rate as usize * 45) / 1000;
+    notes
+        .iter()
+        .flat_map(|&hz| {
+            (0..per_note).map(move |i| {
+                let t = i as f32 / rate as f32;
+                let fade = (i.min(per_note - i) as f32 / (per_note as f32 * 0.2)).min(1.0);
+                0.12 * fade * (std::f32::consts::TAU * hz * t).sin()
+            })
+        })
+        .collect()
+}
+
 enum Engine {
     None,
     Piper(Arc<SidecarClient>),
@@ -88,9 +107,16 @@ impl Voice {
         self.queue.lock().expect("file de lecture").clear();
     }
 
-    /// De l'audio est en file de lecture.
+    /// De la parole est en file de lecture (les sons d'appui ne comptent pas).
     pub fn playing(&self) -> bool {
-        !self.queue.lock().expect("file de lecture").is_empty()
+        self.queue.lock().expect("file de lecture").iter().any(|(id, _)| *id != CUE)
+    }
+
+    /// Petit son d'appui (`press`, deux notes montantes) ou de relâchement
+    /// (descendantes) : le retour est immédiat, sans regarder l'écran.
+    pub fn cue(&self, press: bool) {
+        let samples = cue_samples(press, self.device_rate);
+        self.queue.lock().expect("file de lecture").push_back((CUE, VecDeque::from(samples)));
     }
 
     /// Une synthèse demandée n'est pas encore arrivée en entier.
@@ -169,5 +195,16 @@ impl Api {
 
     fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cue_is_short_quiet_and_starts_and_ends_at_zero() {
+        let s = super::cue_samples(true, 48000);
+        assert_eq!(s.len(), 4320);
+        assert!(s.iter().all(|v| v.abs() <= 0.12));
+        assert!(s[0].abs() < 0.001 && s[s.len() - 1].abs() < 0.01);
     }
 }
