@@ -363,7 +363,7 @@ Avancement : appelle report à chaque étape importante, avec une phrase courte 
 Fin : ta dernière réponse, sans appel d'outil, est ton compte rendu pour l'agent principal. Dis ce qui est fait, les fichiers créés ou modifiés, ce qui a été vérifié et comment, et ce qui reste ou n'a pas pu être vérifié. Sois court et exact : ne déclare jamais un succès non vérifié.{skills}",
         id = sub.id,
         work = crate::access::work_dir(&cfg.files.allowed_dirs).display(),
-        dirs = cfg.files.allowed_dirs.join(", "),
+        dirs = crate::access::allowed(&cfg.files.allowed_dirs).join(", "),
         skills = crate::skills::prompt(&crate::skills::list(&crate::config::skills_dir()), &crate::config::skills_dir()),
     )
 }
@@ -555,7 +555,7 @@ mod tests {
         unsafe { std::env::set_var("ALBERTBOT_ROOT", &dir) };
         // Seuil de compactage très bas : il doit se déclencher pendant la tâche.
         let cfg = crate::config::Config::parse(&format!(
-            "[brain]\nprovider = \"chatgpt\"\n[providers.chatgpt]\nbase_url = \"{}\"\nmodel = \"gpt-6-luna\"\n[subagents]\neffort = \"low\"\ncompact_tokens = 1200\n[files]\nallowed_dirs = ['{}']\n",
+            "[brain]\nprovider = \"chatgpt\"\n[providers.chatgpt]\nbase_url = \"{}\"\nmodel = \"gpt-6-luna\"\n[subagents]\nprovider = \"chatgpt\"\neffort = \"low\"\ncompact_tokens = 1200\n[files]\nallowed_dirs = ['{}']\n",
             crate::codex::BASE_URL,
             dir.display()
         ))

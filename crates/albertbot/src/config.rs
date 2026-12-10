@@ -64,7 +64,7 @@ pub struct Subagents {
 
 impl Default for Subagents {
     fn default() -> Self {
-        Self { provider: String::new(), effort: "high".into(), max_parallel: 3, max_tool_iters: 200, compact_tokens: 80_000 }
+        Self { provider: "chatgpt-2".into(), effort: "medium".into(), max_parallel: 3, max_tool_iters: 200, compact_tokens: 200_000 }
     }
 }
 
@@ -104,12 +104,12 @@ impl Default for VoiceCfg {
 
 impl Default for Keys {
     fn default() -> Self {
-        Self { agent: vec!["F13".into(), "Souris précédent".into()], dictation: vec!["Souris suivant".into()] }
+        Self { agent: vec!["Souris suivant".into()], dictation: vec!["Ctrl gauche+Win gauche".into()] }
     }
 }
 impl Default for Dictation {
     fn default() -> Self {
-        Self { silence_ms: 450, type_delay_ms: 2, mute_output: false }
+        Self { silence_ms: 450, type_delay_ms: 2, mute_output: true }
     }
 }
 
@@ -196,17 +196,17 @@ pub struct McpServer {
 
 impl Default for Files {
     fn default() -> Self {
-        Self { allowed_dirs: Vec::new(), ask_outside: true, shell_timeout_s: None }
+        Self { allowed_dirs: Vec::new(), ask_outside: false, shell_timeout_s: None }
     }
 }
 impl Default for Brain {
     fn default() -> Self {
-        Self { provider: "basalt".into(), effort: "medium".into() }
+        Self { provider: "chatgpt".into(), effort: "low".into() }
     }
 }
 impl Default for Hud {
     fn default() -> Self {
-        Self { corner: "tr".into(), monitor: 0 }
+        Self { corner: "tr".into(), monitor: 2 }
     }
 }
 impl Default for Agent {
@@ -243,15 +243,17 @@ impl Default for McpServer {
 impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut cfg: Config = toml::from_str(text)?;
+        // Sans fournisseur dans le fichier : un modèle local, et ChatGPT par
+        // abonnement (connexion de Codex), rapide pour la voix, plus fort pour les sous-agents.
         if cfg.providers.is_empty() {
-            cfg.providers.insert(
-                "basalt".into(),
-                Provider {
-                    base_url: "http://127.0.0.1:8080/v1".into(),
-                    model: "qwen4-35b-a3b".into(),
-                    api_key_env: String::new(),
-                },
-            );
+            for (name, base_url, model) in [
+                ("basalt", "http://127.0.0.1:8080/v1", "qwen4-35b-a3b"),
+                ("chatgpt", crate::codex::BASE_URL, "gpt-6-luna"),
+                ("chatgpt-2", crate::codex::BASE_URL, "gpt-6.2-astra"),
+            ] {
+                let provider = Provider { base_url: base_url.into(), model: model.into(), api_key_env: String::new() };
+                cfg.providers.insert(name.into(), provider);
+            }
         }
         Ok(cfg)
     }
@@ -296,6 +298,12 @@ pub fn root() -> PathBuf {
     }
 }
 
+/// Dossier de travail fourni avec AlbertBot, à côté de lui. Toujours autorisé ;
+/// c'est le dossier de travail tant que l'utilisateur n'en a pas choisi d'autre.
+pub fn work_dir() -> PathBuf {
+    root().join("travail")
+}
+
 /// Dossier des skills : fiches de savoir-faire que le modèle lit à la demande.
 /// Toujours autorisé en lecture et en écriture.
 pub fn skills_dir() -> PathBuf {
@@ -336,10 +344,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_file_gives_defaults_with_basalt() {
+    fn empty_file_gives_usable_defaults() {
         let c = Config::parse("").unwrap();
-        assert_eq!(c.provider().unwrap().base_url, "http://127.0.0.1:8080/v1");
+        assert!(crate::codex::is_codex(&c.provider().unwrap().base_url));
+        // Le fournisseur des sous-agents existe lui aussi.
+        assert!(c.providers.contains_key(&c.subagents.provider));
         assert_eq!(c.agent.max_tool_iters, 24);
+        assert!(c.files.allowed_dirs.is_empty() && !c.files.ask_outside);
     }
 
     #[test]

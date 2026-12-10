@@ -45,13 +45,17 @@ pub fn is_allowed(path: &Path, allowed_dirs: &[String]) -> bool {
         .any(|d| path.starts_with(d))
 }
 
-/// Dossier de travail : le premier dossier autorisé, sinon le dossier personnel.
-pub fn work_dir(allowed_dirs: &[String]) -> PathBuf {
-    allowed_dirs
-        .first()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .unwrap_or_default()
+/// Dossiers autorisés : ceux des réglages, plus le dossier de travail et le
+/// dossier des skills fournis avec AlbertBot, toujours autorisés.
+pub fn allowed(cfg_dirs: &[String]) -> Vec<String> {
+    let builtin = [crate::config::work_dir(), crate::config::skills_dir()];
+    cfg_dirs.iter().cloned().chain(builtin.iter().map(|d| d.display().to_string())).collect()
+}
+
+/// Dossier de travail : le premier dossier choisi par l'utilisateur, sinon
+/// celui fourni avec AlbertBot.
+pub fn work_dir(cfg_dirs: &[String]) -> PathBuf {
+    cfg_dirs.first().map(PathBuf::from).unwrap_or_else(crate::config::work_dir)
 }
 
 /// Vrai si une commande PowerShell peut toucher autre chose que son dossier

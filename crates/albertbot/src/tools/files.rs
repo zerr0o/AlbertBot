@@ -71,11 +71,10 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 impl Files {
     pub fn new(cfg: &crate::config::Files) -> Self {
-        // Le dossier des skills est toujours autorisé, quels que soient les réglages.
-        let skills = crate::config::skills_dir();
-        let _ = std::fs::create_dir_all(&skills);
-        let mut allowed_dirs = cfg.allowed_dirs.clone();
-        allowed_dirs.push(skills.display().to_string());
+        // Les dossiers fournis avec AlbertBot existent dès le premier lancement.
+        let _ = std::fs::create_dir_all(crate::config::work_dir());
+        let _ = std::fs::create_dir_all(crate::config::skills_dir());
+        let allowed_dirs = access::allowed(&cfg.allowed_dirs);
         Self {
             allowed_dirs,
             ask_outside: cfg.ask_outside,

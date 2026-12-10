@@ -111,7 +111,7 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .when(dirs.is_empty(), |d| d.child(ui::status(FAINT, "Aucun dossier : chaque action demande une confirmation.")))
+                    .child(ui::help("Toujours autorisés : le dossier « travail » et le dossier « skills », à côté d'AlbertBot. Sans autre dossier, « travail » est le dossier de travail."))
                     .children(dirs.iter().enumerate().map(|(i, dir)| {
                         div()
                             .h(px(ROW_H))

@@ -77,11 +77,7 @@ pub struct Agent {
 }
 
 fn system_prompt(cfg: &Config) -> String {
-    let dirs = if cfg.files.allowed_dirs.is_empty() {
-        "aucun".to_string()
-    } else {
-        cfg.files.allowed_dirs.join(", ")
-    };
+    let dirs = crate::access::allowed(&cfg.files.allowed_dirs).join(", ");
     let work_dir = crate::access::work_dir(&cfg.files.allowed_dirs);
     format!(
         "Tu es AlbertBot, assistant vocal personnel francophone sur un PC Windows. Tes réponses sont lues à voix haute.\n\
