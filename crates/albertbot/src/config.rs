@@ -196,7 +196,7 @@ pub struct McpServer {
 
 impl Default for Files {
     fn default() -> Self {
-        Self { allowed_dirs: Vec::new(), ask_outside: false, shell_timeout_s: None }
+        Self { allowed_dirs: Vec::new(), ask_outside: true, shell_timeout_s: None }
     }
 }
 impl Default for Brain {
@@ -206,7 +206,7 @@ impl Default for Brain {
 }
 impl Default for Hud {
     fn default() -> Self {
-        Self { corner: "tr".into(), monitor: 2 }
+        Self { corner: "tr".into(), monitor: 0 }
     }
 }
 impl Default for Agent {
@@ -350,7 +350,7 @@ mod tests {
         // Le fournisseur des sous-agents existe lui aussi.
         assert!(c.providers.contains_key(&c.subagents.provider));
         assert_eq!(c.agent.max_tool_iters, 24);
-        assert!(c.files.allowed_dirs.is_empty() && !c.files.ask_outside);
+        assert!(c.files.allowed_dirs.is_empty() && c.files.ask_outside);
     }
 
     #[test]

@@ -27,7 +27,8 @@ impl Confirm {
         let _one_at_a_time = self.gate.lock().await;
         let (tx, rx) = oneshot::channel();
         *self.pending.lock().expect("confirm") = Some(tx);
-        self.voice.say(&format!("{spoken} Dites oui ou non."));
+        // Un oui vaut pour le reste de la tâche en cours : on le dit.
+        self.voice.say(&format!("{spoken} Oui vaut pour la suite de cette tâche. Dites oui ou non."));
         self.hud.status(hud::State::Confirm, shown);
         let answer = matches!(tokio::time::timeout(TIMEOUT, rx).await, Ok(Ok(true)));
         self.clear();

@@ -25,6 +25,25 @@ pub struct Ctx {
     /// Levé quand le tour est annulé (Échap, nouvelle demande).
     pub cancel: Arc<AtomicBool>,
     pub confirm: Arc<Confirm>,
+    /// L'utilisateur a déjà dit oui pendant cette tâche : les actions
+    /// suivantes hors des dossiers autorisés ne redemandent pas.
+    pub granted: AtomicBool,
+}
+
+impl Ctx {
+    pub fn new(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
+        Self { cancel, confirm, granted: AtomicBool::new(false) }
+    }
+
+    /// Demande une confirmation, sauf si elle a déjà été donnée pour cette tâche.
+    pub async fn confirm(&self, spoken: &str, shown: &str) -> bool {
+        if self.granted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let yes = self.confirm.ask(spoken, shown).await;
+        self.granted.store(yes, Ordering::Relaxed);
+        yes
+    }
 }
 
 pub struct Registry {
@@ -140,6 +159,25 @@ fn log_tail(journal: &str, last: usize, contains: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_yes_holds_for_the_rest_of_the_task() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let queue: crate::audio::PlaybackQueue = Default::default();
+        let voice = Arc::new(crate::voice::Voice::new(queue, 48000, tokio::runtime::Handle::current()));
+        let confirm = Arc::new(Confirm::new(voice, crate::hud::Handle::new(tx)));
+        let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());
+        let asking = { let c = confirm.clone(); tokio::spawn(async move { while !c.is_pending() { tokio::task::yield_now().await; } c.answer(Some(true)); }) };
+        assert!(ctx.confirm("Supprimer a ?", "a").await);
+        asking.await.unwrap();
+        // Plus de question : sans réponse, ce second appel attendrait 45 s.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), ctx.confirm("Supprimer b ?", "b")).await.unwrap());
+        // Une nouvelle tâche redemande.
+        let next = Ctx::new(Arc::new(AtomicBool::new(false)), confirm);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), next.confirm("Supprimer c ?", "c")).await.is_err());
+    }
+
     #[test]
     fn log_tail_filters_then_keeps_the_most_recent() {
         let journal = "a outil\nb\nc outil\nd outil\n";

@@ -34,7 +34,7 @@ pub async fn execute(files: &Files, args: &Value, ctx: &Ctx) -> Result<String> {
         || (access::is_allowed(&cwd, &files.allowed_dirs) && !access::shell_leaves_allowed(command, &files.allowed_dirs));
     if !free {
         let shown: String = command.chars().take(160).collect();
-        if !ctx.confirm.ask("Exécuter une commande hors des dossiers autorisés ?", &format!("Exécuter : {shown}")).await {
+        if !ctx.confirm("Exécuter une commande hors des dossiers autorisés ?", &format!("Exécuter : {shown}")).await {
             bail!("REFUSÉ : l'utilisateur n'a pas confirmé. N'essaie pas un autre moyen ; dis-le simplement.");
         }
     }

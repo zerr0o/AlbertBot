@@ -90,7 +90,7 @@ impl Files {
         if self.ask_outside && !access::is_allowed(&path, &self.allowed_dirs) {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| show(&path));
             let spoken = format!("{verb} {name}, hors des dossiers autorisés ?");
-            if !ctx.confirm.ask(&spoken, &format!("{verb} {} ?", show(&path))).await {
+            if !ctx.confirm(&spoken, &format!("{verb} {} ?", show(&path))).await {
                 bail!("REFUSÉ : l'utilisateur n'a pas confirmé. N'essaie pas un autre moyen ; dis-le simplement.");
             }
         }

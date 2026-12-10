@@ -211,7 +211,7 @@ impl Agent {
     /// qui lève aussi `cancel` pour arrêter les outils bloquants.
     pub async fn turn(&self, text: String, cancel: Arc<AtomicBool>) {
         let t0 = Instant::now();
-        let ctx = Ctx { cancel, confirm: self.confirm.clone() };
+        let ctx = Ctx::new(cancel, self.confirm.clone());
         let mut messages = {
             let mut h = self.history.lock().expect("historique");
             // Un tour annulé n'a pas écrit sa réponse : retirer sa demande restée seule.

@@ -433,7 +433,7 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
     let m = manager()?;
     let cfg = crate::config::get();
     let tools = tools_for_sub(&registry);
-    let ctx = Ctx { cancel: sub.cancel.clone(), confirm: m.confirm.clone() };
+    let ctx = Ctx::new(sub.cancel.clone(), m.confirm.clone());
     let mut messages = vec![json!({ "role": "system", "content": system_prompt(sub) })];
     messages.extend(history);
     // Chaque message est écrit dans le fichier dès qu'il existe.
