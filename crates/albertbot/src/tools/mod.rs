@@ -62,7 +62,9 @@ impl Registry {
             "Recharge les réglages d'AlbertBot depuis son fichier, à la fin de la réponse en cours : fournisseur, touches, voix, serveurs MCP (reconnexion et nouvelle liste d'outils). À appeler après avoir modifié le fichier de réglages.",
             json!({ "type": "object", "properties": {} }),
         ));
-        schemas.extend(computer::schemas());
+        if cfg.agent.computer_use {
+            schemas.extend(computer::schemas());
+        }
         schemas.extend(files::schemas());
         schemas.push(shell::spec());
         schemas.extend(mcp.schemas());
@@ -72,6 +74,12 @@ impl Registry {
 
     pub fn schemas(&self) -> &[Value] {
         &self.schemas
+    }
+
+    /// Le modèle a fini de piloter l'écran : retire la bordure orange et
+    /// relâche les touches tenues.
+    pub fn release_desktop(&self) {
+        self.desktop.release();
     }
 
     pub fn names(&self) -> Vec<String> {

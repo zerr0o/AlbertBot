@@ -61,6 +61,10 @@ pub struct Settings {
     page: Page,
     /// Résultat de la dernière action.
     note: String,
+    /// Les réglages d'AlbertBot diffèrent de ceux que cette fenêtre a chargés.
+    external: bool,
+    /// Moment du dernier « Appliquer ».
+    applied_at: Option<std::time::Instant>,
     model: model::Model,
     subagents: subagents::Subagents,
     voice: voice::Voice,
@@ -201,6 +205,8 @@ impl Settings {
             load_error,
             page: if crate::models::installed("parakeet") { Page::Model } else { Page::Install },
             note: String::new(),
+            external: false,
+            applied_at: None,
             model: model::Model::new(window, cx),
             subagents: subagents::Subagents::new(window, cx),
             voice: voice::Voice::new(window, cx),
@@ -211,21 +217,19 @@ impl Settings {
             keys: keys::Keys::new(window, cx),
             journal: journal::Journal::new(window, cx),
         };
-        model::select(&mut this, None, window, cx);
-        servers::select(&mut this, None, window, cx);
-        pages::load(&mut this, window, cx);
-        keys::load(&mut this, window, cx);
-        voice::load(&mut this, window, cx);
-        subagents::load(&mut this, window, cx);
-        // Le journal et les sous-agents se relisent chaque seconde, seulement quand leur page est affichée.
-        cx.spawn(async move |this, cx| {
+        this.fill(window, cx);
+        // Chaque seconde : suit les réglages changés ailleurs (l'agent peut
+        // modifier le fichier et le recharger), relit le journal et les
+        // sous-agents, et redessine la page.
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 Timer::after(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |s, cx| {
+                let alive = this.update_in(cx, |s, window, cx| {
+                    s.follow_external(window, cx);
                     match s.page {
                         Page::Journal => s.journal.reload(),
                         Page::Subagents => s.subagents.reload(),
-                        _ => return,
+                        _ => {}
                     }
                     cx.notify();
                 });
@@ -261,6 +265,40 @@ impl Settings {
         self.cfg != self.saved
     }
 
+    /// Remplit les champs de toutes les pages depuis `self.cfg`.
+    fn fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        model::select(self, None, window, cx);
+        servers::select(self, None, window, cx);
+        pages::load(self, window, cx);
+        keys::load(self, window, cx);
+        voice::load(self, window, cx);
+        subagents::load(self, window, cx);
+    }
+
+    /// Les réglages d'AlbertBot ont changé hors de cette fenêtre (l'agent a
+    /// ajouté un serveur MCP, par exemple). Sans modification en cours, la
+    /// fenêtre les reprend. Sinon elle prévient : « Appliquer » les écraserait.
+    fn follow_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Juste après « Appliquer », AlbertBot n'a pas encore pris les nouveaux réglages.
+        if self.applied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        let live = config::get();
+        self.external = *live != self.saved;
+        if self.external && !self.dirty() {
+            self.reload_live(window, cx);
+        }
+    }
+
+    /// Abandonne les modifications en cours et reprend les réglages d'AlbertBot.
+    fn reload_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg = (*config::get()).clone();
+        self.saved = self.cfg.clone();
+        self.external = false;
+        self.fill(window, cx);
+        self.note = "Réglages rechargés : ils avaient changé hors de cette fenêtre.".into();
+    }
+
     /// Écrit le fichier puis applique les réglages à AlbertBot, sans redémarrage.
     fn apply(&mut self) {
         if let Err(e) = self.cfg.save(&self.path) {
@@ -269,6 +307,8 @@ impl Settings {
         }
         self.saved = self.cfg.clone();
         self.load_error = None;
+        self.external = false;
+        self.applied_at = Some(std::time::Instant::now());
         crate::orchestrator::apply_config(self.cfg.clone());
         self.note = "Réglages enregistrés et appliqués.".into();
     }
@@ -317,7 +357,9 @@ impl Settings {
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
-        let (color, word) = if self.dirty() {
+        let (color, word) = if self.external {
+            (RED, "Réglages changés ailleurs · Appliquer écraserait ces changements")
+        } else if self.dirty() {
             (AMBER, "Modifications non appliquées")
         } else {
             (GREEN, "Appliqué")
@@ -348,6 +390,12 @@ impl Settings {
                             .child(self.note.clone()),
                     ),
             )
+            .when(self.external, |d| {
+                d.child(ui::button("reload", "Recharger", Kind::Secondary).on_click(cx.listener(|this, _, window, cx| {
+                    this.reload_live(window, cx);
+                    cx.notify();
+                })))
+            })
             .child(ui::button("apply", "Appliquer", Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
                 this.apply();
                 cx.notify();

@@ -88,10 +88,15 @@ fn system_prompt(cfg: &Config) -> String {
 Réponse : orale, 1 à 3 phrases, naturelle, sans markdown, sans liste, sans emoji. Ne lis jamais à voix haute un chemin complet, du code ou une sortie brute : résume.\n\
 Outils : pendant une séquence d'outils tu n'écris AUCUN texte. Ton texte n'existe que dans la réponse finale, sans appel d'outil. Pas de phrase d'intention (« je vais… »). Tu as au plus {iters} appels au modèle par demande : groupe les actions. Si une demande est impossible, dis-le brièvement. Ne prétends jamais un succès que tu n'as pas vérifié.\n\
 Journal : log_read lit le journal d'AlbertBot (demandes, appels d'outils, erreurs, latences) quand on te demande ce qui s'est passé.\n\
-Fichiers et commandes : file_read, file_list, file_write, file_edit, file_move, file_delete (corbeille) et shell (PowerShell, non interactif : ne lance jamais un programme qui ne se termine pas seul, comme un serveur ou une interface). Dossier de travail : {work}. Dossiers autorisés : {dirs}. {outside} Préfère ces outils au pilotage de l'écran quand ils suffisent.\n\
-Écran : computer_observe capture l'écran (coordonnées 0-1000 sur la capture), computer_act agit (clic, frappe, scroll, attente), computer_windows liste, met au premier plan ou attend une fenêtre. Travaille toujours sur la capture la plus récente. Pour agir dans une fenêtre qui n'est pas au premier plan : computer_windows focus, puis computer_observe, puis computer_act. Ouvrir une URL dans un navigateur au premier plan : keypress ctrl+l, type de l'URL complète (https://…), keypress enter, dans un seul computer_act. Après tout ce qui charge (page, vidéo, application), ajoute une action wait de 800 à 2000 ms avant de reobserver. Avant de déclarer la tâche finie, reobserve et vérifie que le résultat est visible. Si un appel identique n'a rien changé, ne le répète pas.\n\
+Fichiers et commandes : file_read, file_list, file_write, file_edit, file_move, file_delete (corbeille) et shell (PowerShell, non interactif : ne lance jamais un programme qui ne se termine pas seul, comme un serveur ou une interface). Dossier de travail : {work}. Dossiers autorisés : {dirs}. {outside} Préfère ces outils au pilotage de l'écran : ne capture l'écran et n'agis à la souris que si la demande porte sur ce qui est affiché ou ne peut pas se faire autrement.\n\
+{screen}\n\
 Sous-agents : pour du développement ou toute tâche longue, délègue avec agent_spawn et réponds tout de suite que c'est lancé, sans attendre le résultat. La consigne doit se suffire à elle-même : objectif, dossier, contraintes, ce qui marque la fin. Tu recevras à la fin un message marqué « sous-agent » : ce n'est pas l'utilisateur qui parle, résume-le-lui. agent_list et agent_read pour suivre, agent_send pour corriger une consigne, agent_stop pour arrêter. Fais toi-même ce qui prend quelques secondes.\n\
 Réglages : fichier {settings} (TOML). Pour ajouter un serveur MCP, ajoute une section [mcp.nom] avec command et args (ou url), puis appelle settings_reload : les réglages sont rechargés à la fin de ta réponse et les nouveaux outils sont disponibles à la demande suivante. Ne dis jamais de redémarrer AlbertBot.{skills}",
+        screen = if cfg.agent.computer_use {
+            "Écran : computer_observe capture l'écran (coordonnées 0-1000 sur la capture), computer_act agit (clic, frappe, scroll, attente), computer_windows liste, met au premier plan ou attend une fenêtre. Travaille toujours sur la capture la plus récente. Pour agir dans une fenêtre qui n'est pas au premier plan : computer_windows focus, puis computer_observe, puis computer_act. Ouvrir une URL dans un navigateur au premier plan : keypress ctrl+l, type de l'URL complète (https://…), keypress enter, dans un seul computer_act. Après tout ce qui charge (page, vidéo, application), ajoute une action wait de 800 à 2000 ms avant de reobserver. Avant de déclarer la tâche finie, reobserve et vérifie que le résultat est visible. Si un appel identique n'a rien changé, ne le répète pas."
+        } else {
+            "Écran : le pilotage de l'écran est désactivé dans les réglages. Tu ne peux ni voir l'écran ni agir à la souris ou au clavier ; dis-le si une demande l'exige."
+        },
         iters = cfg.agent.max_tool_iters,
         settings = crate::config::path().display(),
         skills = crate::skills::prompt(&crate::skills::list(&crate::config::skills_dir()), &crate::config::skills_dir()),
@@ -238,6 +243,7 @@ impl Agent {
             };
             prompt_tokens = reply.prompt_tokens.or(prompt_tokens);
             if reply.calls.is_empty() {
+                self.tools.release_desktop();
                 answer = Some(reply.content);
                 break;
             }
@@ -266,6 +272,11 @@ impl Agent {
                 images.extend(image);
             }
             messages.extend(images);
+            // La bordure orange suit le pilotage réel : elle part dès qu'une
+            // étape n'a plus touché à l'écran, sans attendre la fin de la réponse.
+            if !reply.calls.iter().any(|c| c.name.starts_with("computer_")) {
+                self.tools.release_desktop();
+            }
             self.hud.status(hud::State::Thinking, "");
             if guard.stuck() {
                 self.lat.event("loop_stopped", json!({ "iter": iter }));

@@ -184,6 +184,16 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::setting_row("Écran du HUD", "Écran où s'affiche la petite fenêtre d'état.", monitor))
         .child(ui::setting_row("Coin du HUD", "Position de la petite fenêtre d'état.", corner))
         .child(ui::setting_row(
+            "Pilotage de l'écran",
+            "Désactivé : l'agent ne capture plus l'écran et n'utilise plus la souris ni le clavier. Il garde les fichiers, le shell et les serveurs MCP.",
+            Switch::new("computer-use").small().checked(s.cfg.agent.computer_use).on_click(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.cfg.agent.computer_use = *checked;
+                    cx.notify();
+                },
+            )),
+        ))
+        .child(ui::setting_row(
             "Itérations d'outils max",
             "Nombre maximal d'appels d'outils pour une demande.",
             number(&b.max_iters, ""),

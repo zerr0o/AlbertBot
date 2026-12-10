@@ -143,6 +143,9 @@ pub struct Hud {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Agent {
+    /// Faux : l'agent n'a pas les outils de pilotage de l'écran (capture,
+    /// souris, clavier). Il garde les fichiers, le shell et les serveurs MCP.
+    pub computer_use: bool,
     pub max_tool_iters: u32,
     /// Pause entre deux actions d'un même computer_act.
     pub action_gap_ms: u64,
@@ -209,6 +212,7 @@ impl Default for Hud {
 impl Default for Agent {
     fn default() -> Self {
         Self {
+            computer_use: true,
             max_tool_iters: 24,
             action_gap_ms: 150,
             focus_settle_ms: 350,
