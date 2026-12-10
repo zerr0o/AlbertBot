@@ -11,17 +11,20 @@ const TIMEOUT: Duration = Duration::from_secs(45);
 
 pub struct Confirm {
     pending: Mutex<Option<oneshot::Sender<bool>>>,
+    /// Une question à la fois : l'agent principal et les sous-agents partagent la voix.
+    gate: tokio::sync::Mutex<()>,
     voice: Arc<Voice>,
     hud: hud::Handle,
 }
 
 impl Confirm {
     pub fn new(voice: Arc<Voice>, hud: hud::Handle) -> Self {
-        Self { pending: Mutex::new(None), voice, hud }
+        Self { pending: Mutex::new(None), gate: tokio::sync::Mutex::new(()), voice, hud }
     }
 
     /// Dit `spoken`, affiche `shown` et attend la réponse.
     pub async fn ask(&self, spoken: &str, shown: &str) -> bool {
+        let _one_at_a_time = self.gate.lock().await;
         let (tx, rx) = oneshot::channel();
         *self.pending.lock().expect("confirm") = Some(tx);
         self.voice.say(&format!("{spoken} Dites oui ou non."));

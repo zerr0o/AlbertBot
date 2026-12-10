@@ -19,7 +19,7 @@ const PRESETS: [(&str, &str, &str, &str); 6] = [
     ("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
 ];
 
-const EFFORTS: [(&str, &str); 4] = [("", "Non envoyé"), ("low", "low"), ("medium", "medium"), ("high", "high")];
+pub const EFFORTS: [(&str, &str); 4] = [("", "Non envoyé"), ("low", "low"), ("medium", "medium"), ("high", "high")];
 
 pub enum Lookup {
     Idle,

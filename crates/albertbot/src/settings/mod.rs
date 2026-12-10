@@ -9,6 +9,7 @@ mod model;
 mod pages;
 mod servers;
 mod skills;
+mod subagents;
 mod ui;
 mod voice;
 
@@ -26,6 +27,7 @@ use ui::{c, Kind};
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Model,
+    Subagents,
     Voice,
     Keys,
     Tools,
@@ -35,8 +37,9 @@ enum Page {
     Journal,
 }
 
-const PAGES: [(Page, &str); 8] = [
+const PAGES: [(Page, &str); 9] = [
     (Page::Model, "Modèle"),
+    (Page::Subagents, "Sous-agents"),
     (Page::Voice, "Voix"),
     (Page::Keys, "Touches"),
     (Page::Tools, "Outils"),
@@ -56,6 +59,7 @@ pub struct Settings {
     /// Résultat de la dernière action.
     note: String,
     model: model::Model,
+    subagents: subagents::Subagents,
     voice: voice::Voice,
     tools: pages::Tools,
     servers: servers::Servers,
@@ -183,6 +187,7 @@ impl Settings {
             page: Page::Model,
             note: String::new(),
             model: model::Model::new(window, cx),
+            subagents: subagents::Subagents::new(window, cx),
             voice: voice::Voice::new(window, cx),
             tools: pages::Tools::new(window, cx),
             servers: servers::Servers::new(window, cx),
@@ -196,15 +201,18 @@ impl Settings {
         pages::load(&mut this, window, cx);
         keys::load(&mut this, window, cx);
         voice::load(&mut this, window, cx);
-        // Le journal se relit chaque seconde, seulement quand il est affiché.
+        subagents::load(&mut this, window, cx);
+        // Le journal et les sous-agents se relisent chaque seconde, seulement quand leur page est affichée.
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |s, cx| {
-                    if s.page == Page::Journal {
-                        s.journal.reload();
-                        cx.notify();
+                    match s.page {
+                        Page::Journal => s.journal.reload(),
+                        Page::Subagents => s.subagents.reload(),
+                        _ => return,
                     }
+                    cx.notify();
                 });
                 if alive.is_err() {
                     break;
@@ -258,6 +266,7 @@ impl Settings {
                         this.page = page;
                         match page {
                             Page::Journal => this.journal.reload(),
+                            Page::Subagents => this.subagents.reload(),
                             Page::Voice => voice::reload(this),
                             Page::Skills => skills::reload(this),
                             _ => {}
@@ -323,6 +332,7 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
             Page::Model => model::render(self, window, cx),
+            Page::Subagents => subagents::render(self, cx),
             Page::Voice => voice::render(self, cx),
             Page::Keys => keys::render(self, cx),
             Page::Tools => pages::render_tools(self, cx),

@@ -35,7 +35,7 @@ pub struct Registry {
     log_path: std::path::PathBuf,
 }
 
-fn schema(name: &str, description: &str, parameters: Value) -> Value {
+pub fn schema(name: &str, description: &str, parameters: Value) -> Value {
     json!({ "type": "function", "function": { "name": name, "description": description, "parameters": parameters } })
 }
 
@@ -114,7 +114,7 @@ impl Registry {
 
 /// Borne un résultat d'outil : un résultat énorme remplit le contexte et
 /// ralentit tous les appels suivants.
-fn clip(mut text: String, max_chars: usize) -> String {
+pub fn clip(mut text: String, max_chars: usize) -> String {
     if let Some((idx, _)) = text.char_indices().nth(max_chars) {
         let total = text.chars().count();
         text.truncate(idx);

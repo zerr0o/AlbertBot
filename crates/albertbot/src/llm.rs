@@ -36,9 +36,14 @@ pub struct Client {
 }
 
 impl Client {
+    /// Client de l'agent principal.
     pub fn new(cfg: &Config) -> Result<Self> {
-        let name = &cfg.brain.provider;
-        let Some(p) = cfg.provider() else {
+        Self::for_provider(cfg, &cfg.brain.provider, &cfg.brain.effort)
+    }
+
+    /// Client pour un fournisseur et un effort de raisonnement donnés.
+    pub fn for_provider(cfg: &Config, name: &str, effort: &str) -> Result<Self> {
+        let Some(p) = cfg.providers.get(name) else {
             bail!("fournisseur « {name} » absent de la section [providers]");
         };
         let nanos = std::time::SystemTime::now()
@@ -56,7 +61,7 @@ impl Client {
             ),
             codex: codex::is_codex(&p.base_url),
             model: p.model.clone(),
-            effort: cfg.brain.effort.clone(),
+            effort: effort.to_string(),
             api_key: crate::secrets::api_key(name, &p.api_key_env),
             session_id: format!("albertbot-{nanos}"),
         })
@@ -258,6 +263,22 @@ pub fn prune_images(messages: &mut Vec<Value>, keep: usize) {
         }
         !drop
     });
+}
+
+/// Message `assistant` qui porte les appels d'outils d'une réponse.
+pub fn assistant_calls(reply: &Reply) -> Value {
+    json!({
+        "role": "assistant",
+        "content": if reply.content.is_empty() { Value::Null } else { json!(reply.content) },
+        "tool_calls": reply.calls.iter().map(|c| json!({
+            "id": c.id, "type": "function",
+            "function": { "name": c.name, "arguments": c.arguments }
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn tool_result(call: &ToolCall, text: &str) -> Value {
+    json!({ "role": "tool", "tool_call_id": call.id, "content": text })
 }
 
 /// Message utilisateur qui porte une capture d'écran. Les messages `tool` ne

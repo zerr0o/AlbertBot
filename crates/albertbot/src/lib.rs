@@ -19,6 +19,7 @@ pub mod sidecar;
 pub mod skills;
 pub mod speech;
 pub mod stt;
+pub mod subagents;
 pub mod sysaudio;
 pub mod theme;
 pub mod tools;

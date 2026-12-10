@@ -34,6 +34,7 @@ fn main() -> anyhow::Result<()> {
         lat.event("voice_error", json!({ "err": e }));
     }
     let confirm = Arc::new(Confirm::new(voice.clone(), hud_handle.clone()));
+    albertbot::subagents::init(lat.clone(), confirm.clone());
     let desktop = desktop::Desktop::new();
     albertbot::keyblock::spawn();
 

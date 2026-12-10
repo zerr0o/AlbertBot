@@ -19,6 +19,7 @@ pub struct Config {
     pub keys: Keys,
     pub dictation: Dictation,
     pub voice: VoiceCfg,
+    pub subagents: Subagents,
     pub mcp: BTreeMap<String, McpServer>,
 }
 
@@ -43,6 +44,25 @@ pub struct Dictation {
     /// Coupe le son du PC tant que la touche de dictée est tenue, puis remet
     /// l'état qu'il avait à l'appui.
     pub mute_output: bool,
+}
+
+/// Sous-agents : tâches de fond lancées par l'agent principal.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Subagents {
+    /// Fournisseur (nom d'une section `[providers]`) ; vide = celui de l'agent principal.
+    pub provider: String,
+    /// Effort de raisonnement par défaut ; l'agent principal peut en choisir un autre par tâche.
+    pub effort: String,
+    pub max_parallel: u32,
+    /// Nombre maximal d'appels au modèle pour une tâche.
+    pub max_tool_iters: u32,
+}
+
+impl Default for Subagents {
+    fn default() -> Self {
+        Self { provider: String::new(), effort: "high".into(), max_parallel: 3, max_tool_iters: 80 }
+    }
 }
 
 /// Voix de l'assistant.

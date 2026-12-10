@@ -59,6 +59,13 @@ Les champs sont décrits dans `crates/albertbot/src/config.rs`.
 - `[hud]` : coin (`corner`) et écran (`monitor`, 0 = écran principal).
 - `[agent]` : pauses du pilotage de l'écran (`action_gap_ms`, `focus_settle_ms`,
   `type_delay_ms`) et nombre maximal d'appels au modèle par demande.
+- `[subagents]` : tâches de fond que l'agent principal délègue (développement,
+  tâches longues). `provider` (nom d'un `[providers.<nom>]` ; vide = celui de
+  l'agent principal), `effort` par défaut, `max_parallel`, `max_tool_iters`.
+  Un sous-agent a les fichiers, le shell et les serveurs MCP, pas l'écran.
+  L'agent principal utilise `agent_spawn`, `agent_list`, `agent_read`,
+  `agent_send` et `agent_stop` ; à la fin d'une tâche, il en annonce le
+  résultat à voix haute. La page « Sous-agents » des réglages les suit et les arrête.
 
 ## Utilisation
 

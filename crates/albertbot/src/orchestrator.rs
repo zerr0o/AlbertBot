@@ -53,6 +53,16 @@ pub fn inject(text: String) -> bool {
     INJECT.get().is_some_and(|tx| tx.send(text).is_ok())
 }
 
+static NOTIFY: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
+
+/// Remet à l'agent principal un message qui ne vient pas de l'utilisateur (fin
+/// d'un sous-agent). Il est traité dès qu'AlbertBot est au repos.
+pub fn notify(text: String) {
+    if let Some(tx) = NOTIFY.get() {
+        let _ = tx.send(text);
+    }
+}
+
 /// (réglages, attendre la fin du tour en cours)
 static RELOAD: OnceLock<mpsc::UnboundedSender<(Config, bool)>> = OnceLock::new();
 
@@ -111,6 +121,8 @@ struct Orchestrator {
     dictating: bool,
     /// Réglages à appliquer quand le tour en cours sera fini.
     pending_reload: Option<Config>,
+    /// Messages des sous-agents en attente d'un moment de repos.
+    notices: Vec<String>,
     /// Sourdine du PC avant la dictée, à remettre au relâchement.
     muted_before: Option<bool>,
     /// La dictée en cours veut la sourdine (elle est posée avec un léger retard).
@@ -119,7 +131,11 @@ struct Orchestrator {
 
 fn ready_hint(cfg: &Config) -> String {
     let list = |names: &[String]| if names.is_empty() { "aucune touche".to_string() } else { names.join(" ou ") };
-    format!("{} : parler · {} : dicter · Échap : arrêter", list(&cfg.keys.agent), list(&cfg.keys.dictation))
+    let subs = match crate::subagents::running() {
+        0 => String::new(),
+        n => format!(" · {n} sous-agent(s) en cours"),
+    };
+    format!("{} : parler · {} : dicter · Échap : arrêter{subs}", list(&cfg.keys.agent), list(&cfg.keys.dictation))
 }
 
 impl Orchestrator {
@@ -494,6 +510,8 @@ pub async fn run(deps: Deps) -> Result<()> {
     });
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
     let _ = INJECT.set(inject_tx);
+    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+    let _ = NOTIFY.set(notify_tx);
     let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
     let _ = RELOAD.set(reload_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -508,6 +526,7 @@ pub async fn run(deps: Deps) -> Result<()> {
         dictation,
         dictating: false,
         pending_reload: None,
+        notices: Vec::new(),
         muted_before: None,
         mute_wanted: Arc::new(AtomicBool::new(false)),
     };
@@ -518,6 +537,7 @@ pub async fn run(deps: Deps) -> Result<()> {
         tokio::select! {
             _ = tick.tick() => orch.tick(),
             Some(text) = inject_rx.recv() => orch.start_turn(Input::Text(text)),
+            Some(notice) = notify_rx.recv() => orch.notices.push(notice),
             Some((cfg, after_turn)) = reload_rx.recv() => {
                 if after_turn && orch.state != State::Ready {
                     orch.pending_reload = Some(cfg);
@@ -530,9 +550,13 @@ pub async fn run(deps: Deps) -> Result<()> {
                 None => break,
             },
         }
-        if orch.state == State::Ready {
+        if orch.state == State::Ready && !orch.dictating {
             if let Some(cfg) = orch.pending_reload.take() {
                 orch.reload(cfg).await;
+            } else if !orch.notices.is_empty() {
+                // Plusieurs fins de sous-agents arrivées ensemble : un seul tour.
+                let notices = std::mem::take(&mut orch.notices).join("\n\n");
+                orch.start_turn(Input::Text(notices));
             }
         }
     }
