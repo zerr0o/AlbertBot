@@ -217,33 +217,18 @@ impl InputSession {
         Ok(())
     }
 
-    /// Lève les modificateurs que l'utilisateur tient, le temps de taper du
-    /// texte : sinon chaque lettre deviendrait un raccourci (Ctrl+A, Ctrl+T…).
-    /// La touche neutre 0xE8, envoyée avant, empêche Windows de prendre le
-    /// relâchement de Win ou d'Alt pour un appui bref (menu Démarrer, barre de menus).
-    pub fn lift_modifiers(&mut self, modifiers: &[u16]) {
+    /// Relâche pour Windows des touches que l'utilisateur tient (combinaison
+    /// de dictée) : sinon chaque lettre tapée deviendrait un raccourci (Ctrl+A,
+    /// Ctrl+T…). La touche neutre 0xE8, envoyée avant, empêche Windows de
+    /// prendre le relâchement de Win ou d'Alt pour un appui bref (menu
+    /// Démarrer, barre de menus).
+    pub fn lift(&mut self, vks: &[u16]) {
+        if vks.is_empty() {
+            return;
+        }
         self.mask();
-        for &vk in modifiers {
+        for &vk in vks {
             let _ = self.send_kb(vk, KEYEVENTF_KEYUP);
-        }
-    }
-
-    /// Ré-enfonce les modificateurs encore tenus par l'utilisateur, pour que
-    /// l'état de Windows redevienne celui de ses doigts.
-    pub fn restore_modifiers(&mut self, modifiers: &[u16]) {
-        for &vk in modifiers {
-            if crate::keys::is_physical(vk) {
-                let _ = self.send_kb(vk, KEYBD_EVENT_FLAGS(0));
-            }
-        }
-        self.mask();
-        // L'utilisateur a pu relâcher pendant le ré-appui : on relâche alors
-        // aussi, sinon le modificateur resterait collé.
-        std::thread::sleep(Duration::from_millis(25));
-        for &vk in modifiers {
-            if !crate::keys::is_physical(vk) {
-                let _ = self.send_kb(vk, KEYEVENTF_KEYUP);
-            }
         }
     }
 

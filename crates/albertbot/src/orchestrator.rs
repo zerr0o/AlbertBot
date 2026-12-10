@@ -187,6 +187,7 @@ impl Orchestrator {
 
     fn stop_listening(&mut self) {
         self.deps.audio_state.lock().expect("audio").recording = false;
+        crate::keyblock::clear();
         self.cue(false);
         let samples = self.take_recording();
         self.deps.lat.event("ptt_up", json!({ "ms": self.t0.elapsed().as_millis(), "speech": samples.is_some() }));
@@ -245,6 +246,7 @@ impl Orchestrator {
         self.deps.audio_state.lock().expect("audio").recording = false;
         self.flush_dictation();
         self.dictating = false;
+        crate::keyblock::clear();
         self.restore_output();
         self.cue(false);
         match self.state {
@@ -350,31 +352,47 @@ impl Orchestrator {
         if !changed || keys::capture_feed(&self.down) {
             return;
         }
-        // Écarte une touche dont le relâchement n'a pas été vu. Pas pendant une
-        // frappe : AlbertBot a alors levé lui-même des modificateurs.
-        if !keys::TYPING.load(Ordering::Relaxed) {
+        // Au repos, écarte une touche dont le relâchement n'a pas été vu. Pas
+        // pendant un enregistrement : les touches de la combinaison sont alors
+        // retenues ou relâchées pour Windows, alors que les doigts y sont encore.
+        let recording = self.state == State::Listening || self.dictating;
+        if !recording {
             self.down.retain(|t| keys::is_pressed(*t));
         }
-        keys::set_physical(&self.down);
         let cfg = config::get();
-        let agent = keys::active(&cfg.keys.agent, &self.down);
-        let dictation = keys::active(&cfg.keys.dictation, &self.down);
+        let agent = keys::active_chord(&cfg.keys.agent, &self.down);
+        let dictation = keys::active_chord(&cfg.keys.dictation, &self.down);
         // Un seul enregistrement à la fois : écoute ou dictée.
-        let recording = self.state == State::Listening || self.dictating;
-        if self.dictating && !dictation {
+        if self.dictating && dictation.is_none() {
             self.stop_dictation();
-        } else if self.state == State::Listening && !agent {
+        } else if self.state == State::Listening && agent.is_none() {
             self.stop_listening();
-        } else if !recording && dictation {
+        } else if let (false, Some(chord)) = (recording, dictation) {
+            self.hold_chord(&chord, true);
             self.start_dictation();
-        } else if !recording && agent {
+        } else if let (false, Some(chord)) = (recording, agent) {
+            self.hold_chord(&chord, false);
             self.start_listening();
+        }
+    }
+
+    /// La combinaison vient d'être reconnue. Ses touches sont retenues tant
+    /// qu'elle dure : un clavier répète la dernière touche tenue, ce qui
+    /// taperait des lettres ou ré-enfoncerait un modificateur. Pour la dictée
+    /// (`lift`), elles sont aussi relâchées pour Windows, sinon chaque lettre
+    /// tapée deviendrait un raccourci (Ctrl+A, Ctrl+T…).
+    fn hold_chord(&self, chord: &[Trigger], lift: bool) {
+        let vks: Vec<u16> = chord.iter().filter_map(|t| if let Trigger::Key(vk) = t { Some(*vk) } else { None }).collect();
+        crate::keyblock::block(&vks);
+        if lift {
+            self.deps.desktop.lift_keys(&vks);
         }
     }
 
     /// Échap : arrête tout (tour, écoute, dictée, enregistrement de combinaison).
     fn escape(&mut self) {
         keys::capture_cancel();
+        crate::keyblock::clear();
         if self.state == State::Ready && !self.dictating {
             return;
         }

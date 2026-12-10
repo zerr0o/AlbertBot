@@ -34,6 +34,7 @@ fn main() -> anyhow::Result<()> {
     }
     let confirm = Arc::new(Confirm::new(voice.clone(), hud_handle.clone()));
     let desktop = desktop::Desktop::new();
+    albertbot::keyblock::spawn();
 
     let boot = {
         let (hud, lat, voice) = (hud_handle.clone(), lat.clone(), voice.clone());

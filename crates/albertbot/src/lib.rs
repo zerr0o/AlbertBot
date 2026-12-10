@@ -8,6 +8,7 @@ pub mod config;
 pub mod confirm;
 pub mod desktop;
 pub mod hud;
+pub mod keyblock;
 pub mod keys;
 pub mod latency;
 pub mod llm;

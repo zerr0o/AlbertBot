@@ -338,18 +338,13 @@ impl Desktop {
     }
 
     /// Frappe directe (dictée) : tape `text` dans la fenêtre au premier plan.
-    /// Les modificateurs tenus par l'utilisateur (combinaison de dictée) sont
-    /// levés pendant la frappe, puis remis.
     pub fn type_text(&self, text: &str, char_delay_ms: u64) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        let mut input = self.input.lock().expect("input mutex");
-        let held = crate::keys::physical_modifiers();
-        crate::keys::TYPING.store(true, Ordering::Relaxed);
-        input.lift_modifiers(&held);
-        let typed = input.type_text(text, char_delay_ms, &|| false);
-        input.restore_modifiers(&held);
-        crate::keys::TYPING.store(false, Ordering::Relaxed);
-        typed
+        self.input.lock().expect("input mutex").type_text(text, char_delay_ms, &|| false)
+    }
+
+    /// Relâche pour Windows des touches que l'utilisateur tient encore.
+    pub fn lift_keys(&self, vks: &[u16]) {
+        self.input.lock().expect("input mutex").lift(vks);
     }
 
     /// Fin de tour ou annulation : relâche les touches tenues, vide les frames,

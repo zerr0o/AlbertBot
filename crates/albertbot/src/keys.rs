@@ -92,9 +92,13 @@ pub fn chord_name(keys: &HashSet<Trigger>) -> String {
     sorted.into_iter().map(name).collect::<Vec<_>>().join("+")
 }
 
-/// Vrai si une des combinaisons de `chords` est entièrement tenue.
+/// Première combinaison de `chords` entièrement tenue.
+pub fn active_chord(chords: &[String], down: &HashSet<Trigger>) -> Option<Vec<Trigger>> {
+    chords.iter().filter_map(|c| parse_chord(c)).find(|keys| keys.iter().all(|k| down.contains(k)))
+}
+
 pub fn active(chords: &[String], down: &HashSet<Trigger>) -> bool {
-    chords.iter().filter_map(|c| parse_chord(c)).any(|keys| keys.iter().all(|k| down.contains(k)))
+    active_chord(chords, down).is_some()
 }
 
 /// Vrai si la touche est physiquement enfoncée. Sert à écarter une touche dont
@@ -105,30 +109,6 @@ pub fn is_pressed(t: Trigger) -> bool {
         Trigger::Button(b) => b as i32,
     };
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) < 0 }
-}
-
-// ------------------------------------------------------------ état physique
-
-const MODIFIERS: [u16; 8] = [0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C];
-
-/// Touches réellement tenues par l'utilisateur, d'après Raw Input. Les
-/// touches injectées par AlbertBot n'y figurent pas.
-static PHYSICAL: Mutex<Vec<Trigger>> = Mutex::new(Vec::new());
-/// AlbertBot tape du texte et a levé des modificateurs : l'état que Windows
-/// rapporte ne reflète plus les doigts de l'utilisateur.
-pub static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_physical(down: &HashSet<Trigger>) {
-    *PHYSICAL.lock().expect("touches") = down.iter().copied().collect();
-}
-
-pub fn is_physical(vk: u16) -> bool {
-    PHYSICAL.lock().expect("touches").contains(&Trigger::Key(vk))
-}
-
-/// Ctrl, Maj, Alt et Win tenus par l'utilisateur.
-pub fn physical_modifiers() -> Vec<u16> {
-    MODIFIERS.into_iter().filter(|vk| is_physical(*vk)).collect()
 }
 
 // ------------------------------------------------- enregistrement d'une combinaison
