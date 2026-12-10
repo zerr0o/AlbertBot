@@ -13,6 +13,7 @@ use gpui_component::input::InputState;
 pub struct Subagents {
     max_parallel: Entity<InputState>,
     max_iters: Entity<InputState>,
+    compact: Entity<InputState>,
     /// Le plus récent d'abord.
     list: Vec<Info>,
     /// Identifiant de la rangée dépliée.
@@ -23,7 +24,8 @@ impl Subagents {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
         Self {
             max_parallel: field(window, cx, "3", line, |s, v| num(v, &mut s.cfg.subagents.max_parallel)),
-            max_iters: field(window, cx, "80", line, |s, v| num(v, &mut s.cfg.subagents.max_tool_iters)),
+            max_iters: field(window, cx, "200", line, |s, v| num(v, &mut s.cfg.subagents.max_tool_iters)),
+            compact: field(window, cx, "80000", line, |s, v| num(v, &mut s.cfg.subagents.compact_tokens)),
             list: Vec::new(),
             open: None,
         }
@@ -39,6 +41,7 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
     let a = s.cfg.subagents.clone();
     set(&s.subagents.max_parallel, a.max_parallel.to_string(), window, cx);
     set(&s.subagents.max_iters, a.max_tool_iters.to_string(), window, cx);
+    set(&s.subagents.compact, a.compact_tokens.to_string(), window, cx);
 }
 
 /// Les sous-agents sont listés dans l'ordre de lancement : le dernier passe en haut.
@@ -116,6 +119,11 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             "Étapes maximales par tâche",
             "Nombre maximal d'appels au modèle pour une tâche.",
             number(&a.max_iters, ""),
+        ))
+        .child(ui::setting_row(
+            "Seuil de compactage",
+            "Au-delà de cette taille d'historique, le sous-agent résume son travail et repart du résumé. Restez sous la fenêtre de contexte du modèle.",
+            number(&a.compact, "tokens"),
         ))
         .child(ui::section("En cours et récents", Some("Relu chaque seconde · le plus récent en haut · cliquer une ligne pour la déplier.")).child(render_list(a, cx)))
 }

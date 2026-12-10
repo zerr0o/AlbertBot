@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "albertbot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "albertbot-io",
  "anyhow",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "albertbot-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "windows 0.101.0",

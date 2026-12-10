@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "albertbot-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "windows",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "tts-sidecar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "piper-rs",
