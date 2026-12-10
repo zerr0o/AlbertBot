@@ -57,11 +57,14 @@ pub struct Subagents {
     pub max_parallel: u32,
     /// Nombre maximal d'appels au modèle pour une tâche.
     pub max_tool_iters: u32,
+    /// Au-delà de cette taille d'historique (en tokens), le sous-agent résume
+    /// son travail et repart de ce résumé.
+    pub compact_tokens: u64,
 }
 
 impl Default for Subagents {
     fn default() -> Self {
-        Self { provider: String::new(), effort: "high".into(), max_parallel: 3, max_tool_iters: 80 }
+        Self { provider: String::new(), effort: "high".into(), max_parallel: 3, max_tool_iters: 200, compact_tokens: 80_000 }
     }
 }
 

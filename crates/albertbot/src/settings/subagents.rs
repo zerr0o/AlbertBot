@@ -60,6 +60,7 @@ fn color(state: &State) -> u32 {
         State::Done => GREEN,
         State::Failed => RED,
         State::Stopped => FAINT,
+        State::Interrupted => AMBER,
     }
 }
 

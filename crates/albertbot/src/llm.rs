@@ -218,6 +218,11 @@ fn estimate_tokens(m: &Value) -> u64 {
     content + calls + 4
 }
 
+/// Taille estimée d'une conversation, en tokens.
+pub fn estimate(messages: &[Value]) -> u64 {
+    messages.iter().map(estimate_tokens).sum()
+}
+
 /// Fenêtre glissante : garde le message système, retire les échanges les plus
 /// anciens (un message utilisateur et tout ce qui le suit jusqu'au suivant)
 /// tant que l'estimation dépasse le budget. Le dernier échange reste toujours.
