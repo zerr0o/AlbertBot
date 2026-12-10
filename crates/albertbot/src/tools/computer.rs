@@ -4,33 +4,18 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use super::Output;
-use crate::desktop::{windows, Action, Button, Desktop, ObserveScope};
+use crate::desktop::{windows, Action, Button, Desktop};
 
 pub fn schemas() -> Vec<Value> {
     vec![
         json!({
             "type": "function",
             "function": {
-                "name": "computer_status",
-                "description": "État du pilotage ordinateur : bail, latch stop, générations, fenêtre au premier plan, top 30 fenêtres (hwnd, titre, rect, minimized), frames stockées, limites. Lecture seule.",
-                "parameters": { "type": "object", "properties": {}, "required": [] }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
                 "name": "computer_observe",
-                "description": "Capture l'écran (JPEG ≤1280 px par défaut) et stocke la frame. Sans paramètre : capture la sortie de la fenêtre au premier plan (sinon moniteur primaire). Params : windowId (capture une fenêtre), output (index de sortie), region {x,y,width,height} (coords locales sortie), maxWidth 16-2000. Le résultat contient la frame + ses métadonnées (frameId, bounds physiques, échelle).",
+                "description": "Capture l'écran et renvoie l'image avec son frameId. Sans paramètre : l'écran de la fenêtre au premier plan. windowId : seulement cette fenêtre.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "windowId": { "type": "integer" },
-                        "output": { "type": "integer" },
-                        "region": { "type": "object", "properties": {
-                            "x": {"type":"integer"}, "y": {"type":"integer"},
-                            "width": {"type":"integer","maximum":8192}, "height": {"type":"integer","maximum":8192} } },
-                        "maxWidth": { "type": "integer", "minimum": 16, "maximum": 2000 }
-                    },
+                    "properties": { "windowId": { "type": "integer" } },
                     "required": []
                 }
             }
@@ -39,7 +24,7 @@ pub fn schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "computer_act",
-                "description": "Exécute 1-12 actions sur la frame donnée. Coordonnées normalisées 0-1000 (0,0 = coin haut-gauche de la frame ; 1000,1000 = bas-droite). Une pause est insérée automatiquement entre deux actions, et une plus longue entre un clic et une frappe ; pour tout ce qui charge (navigation, vidéo, application), ajoute une action wait explicite de 800-2000 ms avant de reobserver, sinon la capture ne reflétera pas le résultat du clic. Actions : click/double_click/move {x,y,button?}, drag {x,y,path[{x,y}≤20],button?}, scroll {deltaX?,deltaY? ±100, positif=bas/droite}, keypress {keys≤8 noms}, type {text≤2000}, wait {ms 1-5000}. Noms de touches : enter, escape, tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, ctrl, alt, shift, win, f1-f24, a-z, 0-9. Après act, toutes les frames sont invalidées (reobserve pour agir à nouveau).",
+                "description": "Exécute 1-12 actions sur la frame donnée. Coordonnées normalisées 0-1000 (0,0 = coin haut-gauche de la frame ; 1000,1000 = bas-droite). Une pause est insérée automatiquement entre deux actions, et une plus longue entre un clic et une frappe ; pour tout ce qui charge (navigation, vidéo, application), ajoute une action wait explicite de 800-2000 ms avant de reobserver, sinon la capture ne reflétera pas le résultat du clic. Actions : click/double_click/move {x,y,button?}, drag {x,y,path[{x,y}≤20],button?}, scroll {deltaX?,deltaY? ±100, positif=bas/droite}, keypress {keys≤8 noms}, type {text≤2000}, wait {ms 1-5000}. Noms de touches : enter, escape, tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, ctrl, alt, shift, win, f1-f24, a-z, 0-9. Après act, la capture est périmée : reobserve pour agir à nouveau.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -77,61 +62,25 @@ pub fn schemas() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "computer_release",
-                "description": "Relâche tout input tenu et vide les frames. Idempotent. À appeler en fin de séquence de pilotage.",
-                "parameters": { "type": "object", "properties": {}, "required": [] }
-            }
-        }),
     ]
 }
 
 /// Exécution bloquante (captures, pauses entre actions) : à lancer hors du
 /// runtime async. `stop` interrompt une séquence d'actions en cours.
 pub fn execute(desktop: &Desktop, name: &str, args: &Value, stop: &dyn Fn() -> bool) -> Result<Output> {
-    if name != "computer_release" {
-        desktop.engage();
-    }
+    desktop.engage();
     match name {
-        "computer_status" => Ok(Output::Text(
-            serde_json::to_string(&desktop.status()).unwrap_or_else(|_| "{}".into()),
-        )),
         "computer_observe" => {
-            let max_width = args["maxWidth"].as_u64().unwrap_or(1280) as u32;
-            if !(16..=2000).contains(&max_width) {
-                bail!("INVALID : maxWidth hors 16-2000");
-            }
-            let scope = if let Some(hwnd) = args["windowId"].as_i64() {
-                ObserveScope::Window { hwnd, max_width }
-            } else {
-                let region = if args["region"].is_object() {
-                    let r = &args["region"];
-                    let (x, y) = (r["x"].as_i64().unwrap_or(0) as u32, r["y"].as_i64().unwrap_or(0) as u32);
-                    let (w, h) = (r["width"].as_u64().unwrap_or(0) as u32, r["height"].as_u64().unwrap_or(0) as u32);
-                    if w == 0 || h == 0 || w > 8192 || h > 8192 {
-                        bail!("INVALID : region hors bornes (≤8192)");
-                    }
-                    Some((x, y, w, h))
-                } else {
-                    None
-                };
-                ObserveScope::Fullscreen { output: args["output"].as_u64().map(|o| o as u32), region, max_width }
-            };
-            let frame = desktop.observe(scope)?;
+            let frame = desktop.observe(args["windowId"].as_i64())?;
             let meta = json!({
                 "frameId": frame.meta.frame_id,
-                "generation": frame.meta.generation,
                 "imageWidth": frame.meta.width,
                 "imageHeight": frame.meta.height,
-                "bounds": [frame.meta.bounds.x, frame.meta.bounds.y, frame.meta.bounds.w, frame.meta.bounds.h],
-                "scale": [frame.meta.scale_x, frame.meta.scale_y],
                 "windowId": frame.meta.window_id,
                 "foregroundWindowId": frame.meta.foreground_window_id,
-                "note": "coordonnées act en 0-1000 sur cette frame",
+                "note": "coordonnées act en 0-1000 sur cette capture",
             });
-            Ok(Output::Image(meta.to_string(), frame.base64.clone()))
+            Ok(Output::Image(meta.to_string(), frame.base64))
         }
         "computer_act" => {
             let frame_id = args["frameId"].as_str().ok_or_else(|| anyhow::anyhow!("INVALID : frameId requis"))?;
@@ -221,10 +170,6 @@ pub fn execute(desktop: &Desktop, name: &str, args: &Value, stop: &dyn Fn() -> b
                 }
                 other => bail!("INVALID : action inconnue {other:?} (list|focus|wait)"),
             }
-        }
-        "computer_release" => {
-            desktop.release();
-            Ok(Output::Text("inputs relâchés, frames vidées".to_string()))
         }
         other => bail!("outil inconnu : {other}"),
     }

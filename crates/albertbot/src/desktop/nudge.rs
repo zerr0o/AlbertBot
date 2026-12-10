@@ -1,7 +1,7 @@
 //! Fenêtre « nudge » : force DWM à présenter une frame sur la sortie capturée.
 //! DXGI AcquireNextFrame ne rend une frame QUE si quelque chose a été présenté
 //! depuis le dernier appel : écran statique → WAIT_TIMEOUT (vérifié 09/12/2026,
-//! premier test computer_observe). Protocole spike-io (REPORT.md) : bascule noir/blanc
+//! premier test computer_observe). Parade : bascule noir/blanc
 //! d'une petite fenêtre topmost avant chaque capture. Ici en plus
 //! WDA_EXCLUDEFROMCAPTURE (comme le HUD) : le carré reste visible pour l'utilisateur
 //! mais n'entre JAMAIS dans la capture.
@@ -24,29 +24,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_KICK => {
             DARK.store(!DARK.load(Ordering::Relaxed), Ordering::Relaxed);
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, true);
-                let _ = UpdateWindow(hwnd); // WM_PAINT synchrone → present DWM
-            }
+            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = UpdateWindow(hwnd); // WM_PAINT synchrone → present DWM
             LRESULT(0)
         }
         0x000F => {
             // WM_PAINT : noir/blanc selon la bascule courante.
             let dark = DARK.load(Ordering::Relaxed);
-            unsafe {
-                let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut r = std::mem::zeroed::<RECT>();
-                let _ = GetClientRect(hwnd, &mut r);
-                let brush = CreateSolidBrush(COLORREF(if dark { 0x000000 } else { 0xFFFFFF }));
-                FillRect(hdc, &r, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-                let _ = EndPaint(hwnd, &ps);
-            }
+            let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut r = std::mem::zeroed::<RECT>();
+            let _ = GetClientRect(hwnd, &mut r);
+            let brush = CreateSolidBrush(COLORREF(if dark { 0x000000 } else { 0xFFFFFF }));
+            FillRect(hdc, &r, brush);
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

@@ -1,5 +1,5 @@
 //! Fenêtres Win32 : énumération, foreground, géométrie, validation attendue,
-//! focus (danse AttachThreadInput de la référence — port-spec §2).
+//! focus (séquence AttachThreadInput reprise de Prime Agent Studio).
 use anyhow::{Context, Result};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -157,7 +157,7 @@ pub fn validate_expected(
     Ok(())
 }
 
-/// Focus d'une fenêtre — danse de la référence (port-spec §2 Focus) :
+/// Focus d'une fenêtre, séquence reprise de Prime Agent Studio :
 /// AttachThreadInput (current↔foreground + current↔cible), détaché sur tous les
 /// chemins ; minimized restauré (ShowWindowAsync(9) + polling 10×50 ms) ;
 /// 4 tentatives × 150 ms de settle ; échec -> FOCUS_REFUSED + diagnostic

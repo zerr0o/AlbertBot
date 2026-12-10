@@ -189,7 +189,7 @@ impl SseParser {
 /// Budget de l'historique. ponytail: estimation à 3 caractères par token ;
 /// passer à `usage.prompt_tokens` si la coupe devient trop imprécise.
 const CONTEXT_BUDGET_TOKENS: u64 = 64_000;
-/// Coût d'une capture 1280 px (mesure du spike basalt).
+/// Coût d'une capture 1280 px (mesuré sur basalt).
 const IMAGE_TOKENS: u64 = 930;
 
 fn is_user(m: &Value) -> bool {

@@ -1,7 +1,7 @@
 //! HUD : petite fenêtre d'état toujours au-dessus, qui laisse passer les clics,
 //! ne prend jamais le focus et n'apparaît pas dans les captures d'écran. Elle
 //! s'efface quand la souris approche. Icône de zone de notification : réglages, quitter.
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -122,7 +122,7 @@ fn hwnd_from_window(window: &Window) -> Option<HWND> {
     match handle.as_raw() {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut std::ffi::c_void)),
         other => {
-            eprintln!("[hud] window_handle inattendu : {other:?}");
+            crate::note!("[hud] window_handle inattendu : {other:?}");
             None
         }
     }
@@ -206,14 +206,12 @@ fn cursor_distance() -> Option<f64> {
 /// repositionne dans la zone de travail du moniteur (px physiques, DPI du HWND).
 fn apply_styles(window: &Window) {
     let Some(hwnd) = hwnd_from_window(window) else {
-        eprintln!("[hud] HWND introuvable — styles non appliqués");
+        crate::note!("[hud] HWND introuvable — styles non appliqués");
         return;
     };
     HUD_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     unsafe {
-        let ex_before = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let mut ex = ex_before as u32;
-        ex |= WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
         let _ = SetWindowPos(
             hwnd,
@@ -226,84 +224,27 @@ fn apply_styles(window: &Window) {
         );
 
         place(hwnd);
-        // Workaround gpui 0.2.2 : la fenêtre PopUp est créée sans WS_VISIBLE.
-        // SW_SHOWNOACTIVATE (pas SW_SHOW) : montre la HUD SANS qu'elle devienne
-        // la fenêtre au premier plan — sinon « focus non volé = false » au boot
-        // (mesuré 08/12/2026, run albertbot).
+        // gpui 0.2.2 crée cette fenêtre sans la montrer. SW_SHOWNOACTIVATE et
+        // non SW_SHOW : le HUD ne doit jamais prendre le premier plan.
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let affinity = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        let ex_after = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        println!(
-            "[hud] HWND ex-style {:08X} -> {:08X} | TOPMOST={} CLICK_THROUGH={} | EXCLUDEFROMCAPTURE={}",
-            ex_before as u32,
-            ex_after,
-            ex_after & WS_EX_TOPMOST.0 != 0,
-            ex_after & WS_EX_TRANSPARENT.0 != 0,
-            affinity.is_ok(),
-        );
+        // Le HUD n'apparaît pas dans les captures que le modèle regarde.
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
 }
 
-/// Ré-applique WS_EX_TOPMOST si le bit a été perdu (non déterministe sur cette machine
-/// — garde du spike Phase 0). Renvoie true si ré-appliqué.
-static TOPMOST_REAPPLIES: AtomicU64 = AtomicU64::new(0);
-
-fn ensure_topmost() -> bool {
+/// Remet le HUD au-dessus des autres fenêtres si Windows lui a retiré ce
+/// rang (cela arrive sans raison apparente sur cette machine).
+fn ensure_topmost() {
     let raw = HUD_HWND.load(Ordering::Relaxed);
     if raw == 0 {
-        return false;
+        return;
     }
     let hwnd = HWND(raw as *mut std::ffi::c_void);
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_TOPMOST.0 == 0 {
-            let r = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let n = TOPMOST_REAPPLIES.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 5 || n % 100 == 0 {
-                println!("[hud] TOPMOST perdu -> reappliqué (ok={}, #{n})", r.is_ok());
-            }
-            true
-        } else {
-            false
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
-}
-
-fn spawn_verify(window: &mut Window, cx: &mut App) {
-    window
-        .spawn(cx, async move |cx| {
-            Timer::after(Duration::from_millis(1500)).await;
-            let _ = cx.update(|_window, _app| {
-                let raw = HUD_HWND.load(Ordering::Relaxed);
-                if raw == 0 {
-                    return;
-                }
-                let hwnd = HWND(raw as *mut std::ffi::c_void);
-                unsafe {
-                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                    if ex & WS_EX_TOPMOST.0 == 0 {
-                        ensure_topmost();
-                        println!("[hud] TOPMOST perdu après 1.5 s -> reappliqué");
-                    } else {
-                        println!("[hud] vérif +1.5 s : TOPMOST conservé (ex={ex:08X})");
-                    }
-                    let fg = GetForegroundWindow();
-                    println!(
-                        "[hud] focus non volé = {}",
-                        fg != hwnd
-                    );
-                }
-            });
-        })
-        .detach();
 }
 
 /// Boucle du HUD (33 ms) : applique les messages, suit le curseur pour le
@@ -417,13 +358,13 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 unsafe fn show_tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
-            eprintln!("[hud] CreatePopupMenu a échoué");
+            crate::note!("[hud] CreatePopupMenu a échoué");
             return;
         };
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Réglages"));
         let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH, w!("Reconnecter les serveurs MCP"));
         if let Err(e) = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quitter")) {
-            eprintln!("[hud] AppendMenuW a échoué : {e}");
+            crate::note!("[hud] AppendMenuW a échoué : {e}");
         }
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
@@ -449,7 +390,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 &mut hmodule,
             );
             if let Err(e) = hm_ok {
-                eprintln!("[hud] GetModuleHandleExW a échoué : {e}");
+                crate::note!("[hud] GetModuleHandleExW a échoué : {e}");
             }
             let hinstance = windows::Win32::Foundation::HINSTANCE(hmodule.0);
 
@@ -461,7 +402,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 ..Default::default()
             };
             if RegisterClassW(&wc) == 0 {
-                eprintln!("[hud] RegisterClassW a échoué");
+                crate::note!("[hud] RegisterClassW a échoué");
             }
 
             let hwnd = match CreateWindowExW(
@@ -480,7 +421,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    eprintln!("[hud] CreateWindowExW (tray) a échoué : {e}");
+                    crate::note!("[hud] CreateWindowExW (tray) a échoué : {e}");
                     return;
                 }
             };
@@ -505,16 +446,14 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 sz_tip[i] = ch;
             }
             nid.szTip = sz_tip;
-            let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
-            println!("[hud] tray : icône ajoutée = {added}");
-
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            println!("[hud] tray : boucle de messages terminée");
-        })
+                    })
         .expect("thread tray");
 }
 
@@ -605,13 +544,11 @@ pub fn run(app_rx: Receiver<AppMsg>) {
                     .take()
                     .expect("app_rx déjà pris");
                 spawn_bridge(window, cx, hud.clone(), rx);
-                spawn_verify(window, cx);
                 hud
             },
         )
         .expect("ouverture de la fenêtre HUD");
-        println!("[hud] fenêtre ouverte");
-    });
+            });
 
     // gpui terminé : éteindre le tray proprement.
     let tray = TRAY_HWND.load(Ordering::Relaxed);
@@ -625,5 +562,4 @@ pub fn run(app_rx: Receiver<AppMsg>) {
             );
         }
     }
-    println!("[hud] app gpui terminée");
-}
+    }

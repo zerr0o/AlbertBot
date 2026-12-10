@@ -24,7 +24,6 @@
 //!   elevee a le focus (Raw Input n'est pas filtre par integrite a la
 //!   reception) ; a revalider empiriquement sur la machine cible.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::OnceLock;
 
@@ -43,7 +42,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, RegisterClassExW, TranslateMessage, WNDCLASSEXW, WM_INPUT,
 };
 
-use crate::timing::Timer;
 
 // Constantes Win32 classiques absentes des bindings 0.101 (valeurs winuser.h).
 /// Code wParam de WM_INPUT : entree recue alors que l'app n'est pas au
@@ -81,13 +79,13 @@ pub enum MouseButton {
     X2,
 }
 
-/// Evenement PTT horodate (QPC en ns, au moment du traitement WM_INPUT).
+/// Appui ou relâchement d'une touche ou d'un bouton surveillé.
 #[derive(Debug, Clone, Copy)]
 pub enum PtEvent {
-    KeyDown { vkey: u16, ts_ns: u64 },
-    KeyUp { vkey: u16, ts_ns: u64 },
-    MouseDown { button: MouseButton, ts_ns: u64 },
-    MouseUp { button: MouseButton, ts_ns: u64 },
+    KeyDown { vkey: u16 },
+    KeyUp { vkey: u16 },
+    MouseDown { button: MouseButton },
+    MouseUp { button: MouseButton },
 }
 
 /// Configuration : touches suivies + tag d'injection a ignorer.
@@ -116,18 +114,9 @@ impl Default for PttConfig {
     }
 }
 
-/// Compteurs de diagnostic (toujours actifs, surcout nul).
-pub static DBG_WM_INPUT: AtomicUsize = AtomicUsize::new(0);
-pub static DBG_FILTERED_TAG: AtomicUsize = AtomicUsize::new(0);
-pub static DBG_VKEY_OK: AtomicUsize = AtomicUsize::new(0);
-pub static DBG_VKEY_REJ: AtomicUsize = AtomicUsize::new(0);
-pub static DBG_MOUSE_OK: AtomicUsize = AtomicUsize::new(0);
-pub static DBG_REG_FAILED: AtomicUsize = AtomicUsize::new(0);
-pub static DBG_THREAD_STARTED: AtomicUsize = AtomicUsize::new(0);
 
 struct ListenerState {
     tx: mpsc::Sender<PtEvent>,
-    freq: u64,
     config: PttConfig,
 }
 
@@ -138,7 +127,7 @@ static LISTENER_THREAD_ID: OnceLock<u32> = OnceLock::new();
 /// de messages). Renvoie le receiver d'evenements et un handle d'arret.
 pub fn start(config: PttConfig) -> Result<(mpsc::Receiver<PtEvent>, PttHandle)> {
     let (tx, rx) = mpsc::channel();
-    let state = ListenerState { tx, freq: Timer::new().freq(), config };
+    let state = ListenerState { tx, config };
     STATE.set(state).map_err(|_| anyhow::anyhow!("PttListener deja demarre"))?;
 
     let handle = std::thread::Builder::new()
@@ -215,10 +204,8 @@ fn run_listener() {
             RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
             RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd },
         ];
-        DBG_THREAD_STARTED.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = RegisterRawInputDevices(&devices, core::mem::size_of::<RAWINPUTDEVICE>() as u32) {
             eprintln!("ptt: RegisterRawInputDevices a echoue: {e}");
-            DBG_REG_FAILED.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
@@ -249,7 +236,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }}
 
 unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
-    DBG_WM_INPUT.fetch_add(1, Ordering::Relaxed);
     let Some(state) = STATE.get() else { return };
     // lParam de WM_INPUT = handle HRAWINPUT (PAS wParam, qui est le code
     // RIM_INPUT/RIM_INPUTSINK).
@@ -259,7 +245,6 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
     let mut size: u32 = 0;
     let rc = GetRawInputData(hraw, RID_INPUT, None, &mut size, header_size);
     if rc != 0 || size == 0 {
-        DBG_REG_FAILED.fetch_add(1, Ordering::Relaxed); // ici : erreur GetRawInputData
         return;
     }
     let mut buf = vec![0u8; size as usize];
@@ -270,17 +255,10 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
     );
     let ri = &*(buf.as_ptr() as *const RAWINPUT);
 
-    let ts_ns = {
-        let t = ticks_now();
-        let f = state.freq;
-        (t / f).saturating_mul(1_000_000_000) + (t % f) * 1_000_000_000 / f
-    };
-
     match ri.header.dwType {
         RIM_TYPEKEYBOARD => {
-            let kb = unsafe { &ri.data.keyboard };
+            let kb = &ri.data.keyboard;
             if kb.ExtraInformation as usize == state.config.injection_tag as u32 as usize {
-                DBG_FILTERED_TAG.fetch_add(1, Ordering::Relaxed);
                 return; // injection de l'agent : ignoree
             }
             // Raw Input donne Ctrl, Alt et Maj sans leur côté. La droite se
@@ -295,23 +273,21 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
             };
             // Liste vide : toutes les touches sont transmises.
             if !state.config.keyboard_vkeys.is_empty() && !state.config.keyboard_vkeys.contains(&vkey) {
-                DBG_VKEY_REJ.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            DBG_VKEY_OK.fetch_add(1, Ordering::Relaxed);
             let ev = if kb.Flags & RI_KEY_BREAK != 0 {
-                PtEvent::KeyUp { vkey, ts_ns }
+                PtEvent::KeyUp { vkey }
             } else {
-                PtEvent::KeyDown { vkey, ts_ns }
+                PtEvent::KeyDown { vkey }
             };
             let _ = state.tx.send(ev);
         }
         RIM_TYPEMOUSE => {
-            let m = unsafe { &ri.data.mouse };
+            let m = &ri.data.mouse;
             if m.ulExtraInformation as usize == state.config.injection_tag as u32 as usize {
                 return;
             }
-            let flags = unsafe { m.Anonymous.ulButtons } & 0xFFFF; // usButtonFlags
+            let flags = m.Anonymous.ulButtons & 0xFFFF; // usButtonFlags
             if flags == 0 {
                 return; // simple deplacement : non suivi
             }
@@ -331,11 +307,10 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
                     if !state.config.mouse_buttons.contains(&button) {
                         continue;
                     }
-                    DBG_MOUSE_OK.fetch_add(1, Ordering::Relaxed);
                     let ev = if down {
-                        PtEvent::MouseDown { button, ts_ns }
+                        PtEvent::MouseDown { button }
                     } else {
-                        PtEvent::MouseUp { button, ts_ns }
+                        PtEvent::MouseUp { button }
                     };
                     let _ = state.tx.send(ev);
                 }
@@ -344,10 +319,3 @@ unsafe fn handle_raw_input(lparam: LPARAM) { unsafe {
         _ => {}
     }
 }}
-
-fn ticks_now() -> u64 {
-    use windows::Win32::System::Performance::QueryPerformanceCounter;
-    let mut c: i64 = 0;
-    unsafe { QueryPerformanceCounter(&mut c) }.expect("QueryPerformanceCounter");
-    c as u64
-}

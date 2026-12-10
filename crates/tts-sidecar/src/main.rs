@@ -1,5 +1,5 @@
 //! tts-sidecar — processus de voix piper pour AlbertBot (Phase 1).
-//! Isole ort rc.12 (piper-rs) de ort rc.13+ (parakeet STT) : conflit Phase 0 confirmé,
+//! Isole ort rc.12 (piper-rs) de ort rc.13+ (parakeet STT) : les deux ne cohabitent pas dans un processus,
 //! d'où le sidecar (processus séparé, IPC stdin/stdout).
 //! Protocole : stdin "<id>\t<texte>" par ligne ; stdout en-tête JSON
 //! {"sr":N,"n":M,"id":I} suivi de M échantillons i16 LE bruts.
@@ -30,7 +30,7 @@ fn main() -> Result<()> {
     );
 
     // piper-rs 0.2 : clés de phonèmes multi-codepoints cassent la désérialisation
-    // -> config filtrée (bug documenté Phase 0).
+    // -> config filtrée (défaut connu de piper-rs 0.2).
     let tmp_cfg = std::env::temp_dir().join(format!("albertbot_{voice}.filtered.json"));
     let dropped = strip_multi_char_phonemes(&cfg_orig, &tmp_cfg)?;
     eprintln!("[tts-sidecar] {dropped} clés multi-codepoints retirées");

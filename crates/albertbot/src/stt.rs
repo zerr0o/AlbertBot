@@ -1,4 +1,4 @@
-//! STT : parakeet TDT v3 CPU — décision Phase 0 (WER 6,8 %, ~200 ms, 0 VRAM).
+//! Transcription : parakeet TDT v3 sur CPU (mesuré : WER 6,8 %, ~200 ms, 0 VRAM).
 //! Chargé une fois au démarrage (4,8 s), partagé via Mutex entre les tours.
 use anyhow::Result;
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
@@ -17,7 +17,7 @@ impl Stt {
         let mut p = ParakeetTDT::from_pretrained(model_dir, Some(config))?;
         // Warmup : init paresseuse (premiers appels lents sinon).
         let _ = p.transcribe_samples(vec![0.0f32; 8000], 16000, 1, Some(TimestampMode::Sentences));
-        eprintln!("[stt] parakeet chargé + warmup en {} ms", t.elapsed().as_millis());
+        crate::note!("[stt] parakeet chargé + warmup en {} ms", t.elapsed().as_millis());
         Ok(Self { inner: Mutex::new(p) })
     }
 

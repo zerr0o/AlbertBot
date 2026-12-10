@@ -72,8 +72,7 @@ pub fn start() -> Result<Audio> {
         in_cfg.sample_format()
     );
     let native_rate = in_cfg.sample_rate().0;
-    println!("[audio] micro : {} Hz, f32", native_rate);
-
+    
     let out_dev = host
         .default_output_device()
         .context("aucun périphérique de sortie détecté")?;
@@ -86,8 +85,7 @@ pub fn start() -> Result<Audio> {
         out_cfg.sample_format()
     );
     let device_rate = out_cfg.sample_rate().0;
-    println!("[audio] sortie : {} Hz, f32", device_rate);
-
+    
     let state = Arc::new(Mutex::new(AudioState {
         recording: false,
         preroll: VecDeque::new(),
@@ -101,8 +99,7 @@ pub fn start() -> Result<Audio> {
     // mono écrit dans un buffer stéréo entrelacé donne une voix chipmunk 2x rapide.
     let in_cfg_stream = in_cfg.config();
     let in_stride = in_cfg_stream.channels.max(1) as usize;
-    println!("[audio] micro : {} Hz, {} canaux appareil -> mono par moyenne de trame", native_rate, in_cfg.channels());
-    let in_stream = in_dev
+        let in_stream = in_dev
         .build_input_stream(
             &in_cfg_stream,
             {
@@ -122,7 +119,7 @@ pub fn start() -> Result<Audio> {
                     }
                 }
             },
-            |err| eprintln!("[audio] erreur micro : {err}"),
+            |err| crate::note!("[audio] erreur micro : {err}"),
             None,
         )
         .context("build_input_stream")?;
@@ -132,8 +129,7 @@ pub fn start() -> Result<Audio> {
     // canaux de la trame (L/R identiques) -> vitesse et ton justes en stéréo.
     let out_cfg_stream = out_cfg.config();
     let out_stride = out_cfg_stream.channels.max(1) as usize;
-    println!("[audio] sortie : {} Hz, {} canaux appareil -> mono répliqué sur chaque trame", device_rate, out_cfg.channels());
-    let out_stream = out_dev
+        let out_stream = out_dev
         .build_output_stream(
             &out_cfg_stream,
             {
@@ -158,7 +154,7 @@ pub fn start() -> Result<Audio> {
                     }
                 }
             },
-            |err| eprintln!("[audio] erreur sortie : {err}"),
+            |err| crate::note!("[audio] erreur sortie : {err}"),
             None,
         )
         .context("build_output_stream")?;

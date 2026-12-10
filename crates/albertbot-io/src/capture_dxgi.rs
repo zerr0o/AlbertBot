@@ -16,7 +16,7 @@
 //! - Awareness DPI per-monitor a regler au demarrage du processus, sinon
 //!   tailles logiques et physiques divergent.
 //! - Le curseur et le HUD WDA_EXCLUDEFROMCAPTURE n'apparaissent pas dans la
-//!   frame (le HUD spike-gpui est donc jamais capture par DXGI).
+//!   frame (le HUD n'est donc jamais capture par DXGI).
 
 use anyhow::{Context, Result, bail};
 use windows::core::Interface as _;
@@ -44,7 +44,7 @@ pub struct OutputInfo {
 /// Enumere les sorties de l'adaptateur rattache au device D3D11 hardware.
 pub fn list_outputs() -> Result<Vec<OutputInfo>> {
     let (device, _context) = create_device_with_context()?;
-    let dxgi_device: IDXGIDevice = unsafe { device.cast() }.context("cast IDXGIDevice")?;
+    let dxgi_device: IDXGIDevice = device.cast().context("cast IDXGIDevice")?;
     let adapter: IDXGIAdapter = unsafe { dxgi_device.GetParent() }.context("GetParent adapter")?;
 
     let mut outputs = Vec::new();
@@ -99,7 +99,8 @@ fn create_device_with_context() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 /// Duplication DXGI pour UN moniteur : acquire -> copie region -> lecture CPU.
 pub struct DesktopDup {
     duplication: IDXGIOutputDuplication,
-    device: ID3D11Device,
+    /// Gardé en vie avec la duplication.
+    _device: ID3D11Device,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     pub width: u32,
@@ -113,7 +114,7 @@ impl DesktopDup {
     pub fn new(output_index: u32) -> Result<Self> {
         let (device, context) = create_device_with_context()?;
 
-        let dxgi_device: IDXGIDevice = unsafe { device.cast() }.context("cast IDXGIDevice")?;
+        let dxgi_device: IDXGIDevice = device.cast().context("cast IDXGIDevice")?;
         let adapter: IDXGIAdapter = unsafe { dxgi_device.GetParent() }.context("GetParent adapter")?;
         let output = unsafe { adapter.EnumOutputs(output_index) }
             .with_context(|| format!("EnumOutputs({output_index})"))?;
@@ -124,7 +125,7 @@ impl DesktopDup {
         let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
         let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
 
-        let output1: IDXGIOutput1 = unsafe { output.cast() }.context("cast IDXGIOutput1")?;
+        let output1: IDXGIOutput1 = output.cast().context("cast IDXGIOutput1")?;
         let duplication = unsafe { output1.DuplicateOutput(&device) }
             .context("DuplicateOutput (DXGI desktop duplication indisponible ?)")?;
 
@@ -146,7 +147,7 @@ impl DesktopDup {
             .context("CreateTexture2D staging")?;
         let staging = staging.context("staging non cree")?;
 
-        Ok(Self { duplication, device, context, staging, width, height, frame: None })
+        Ok(Self { duplication, _device: device, context, staging, width, height, frame: None })
     }
 
     /// Attend une NOUVELLE frame presentee (timeout ms). Erreur = timeout ou
@@ -157,7 +158,7 @@ impl DesktopDup {
         unsafe { self.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut res) }
             .context("AcquireNextFrame")?;
         let res = res.context("resource de bureau absente")?;
-        let tex: ID3D11Texture2D = unsafe { res.cast() }.context("cast ID3D11Texture2D")?;
+        let tex: ID3D11Texture2D = res.cast().context("cast ID3D11Texture2D")?;
         self.frame = Some(tex);
         Ok(info)
     }

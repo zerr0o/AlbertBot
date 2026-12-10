@@ -151,11 +151,7 @@ fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Contex
     if name.is_empty() || (!clear && key.is_empty()) {
         return;
     }
-    s.note = match secrets::store(&name, &key) {
-        Ok(()) if clear => "Clé effacée.".into(),
-        Ok(()) => "Clé enregistrée dans le gestionnaire d'identifiants Windows.".into(),
-        Err(e) => format!("La clé n'a pas pu être enregistrée : {e:#}"),
-    };
+    s.note = super::store_secret(&name, &key);
     s.model.key_stored = secrets::stored(&name).is_some();
     set(&s.model.key, "", window, cx);
 }
@@ -340,7 +336,6 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
     };
     let running = matches!(m.models, Lookup::Running);
 
-    let key_status = if m.key_stored { ui::status(GREEN, "Clé enregistrée") } else { ui::status(FAINT, "Aucune clé enregistrée") };
 
     div()
         .flex()
@@ -372,29 +367,7 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 .children(lookup)
                 .children(picker),
         )
-        .child(
-            ui::block("Clé API")
-                .child(key_status)
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(div().flex_1().child(input(&m.key, false)))
-                        .child(
-                            ui::button("k-save", "Enregistrer la clé", Kind::Secondary)
-                                .on_click(cx.listener(|this, _, window, cx| store_key(this, false, window, cx))),
-                        )
-                        .when(m.key_stored, |d| {
-                            d.child(
-                                ui::button("k-clear", "Effacer la clé", Kind::Danger)
-                                    .on_click(cx.listener(|this, _, window, cx| store_key(this, true, window, cx))),
-                            )
-                        }),
-                )
-                .child(ui::help(
-                    "Rangée dans le gestionnaire d'identifiants Windows, jamais dans albertbot.toml. Effet immédiat.",
-                )),
-        )
+        .child(super::key_block(cx, &m.key, m.key_stored, "k", store_key))
         .child(
             ui::block("Variable d'environnement de repli")
                 .child(input(&m.env, true))

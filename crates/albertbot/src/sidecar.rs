@@ -1,5 +1,5 @@
 //! Client du sidecar piper (processus séparé : isole ort rc.12 de l'ort rc.13+
-//! parakeet — conflit Phase 0 confirmé). Protocole :
+//! parakeet — les deux ne peuvent pas cohabiter dans un processus). Protocole :
 //!   stdin  : "<id>\t<texte>" par ligne ; "QUIT" pour fermer.
 //!   stdout : '{"ready":true}' au démarrage, puis par requête une ligne d'en-tête
 //!            {"sr":N,"n":M,"id":I} suivie de M échantillons i16 LE bruts.
@@ -33,7 +33,7 @@ impl SidecarClient {
         let id = self.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut guard = self.stdin.lock().expect("sidecar stdin");
         if let Err(e) = writeln!(guard, "{id}\t{text}") {
-            eprintln!("[sidecar] écriture impossible : {e}");
+            crate::note!("[sidecar] écriture impossible : {e}");
         }
         let _ = guard.flush();
     }
@@ -99,17 +99,16 @@ pub fn spawn(exe: &std::path::Path, voice: &str, queue: PlaybackQueue, device_ra
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                    eprintln!("[sidecar] ligne inattendue : {line}");
+                    crate::note!("[sidecar] ligne inattendue : {line}");
                     continue;
                 };
                 if v.get("ready").and_then(serde_json::Value::as_bool) == Some(true) {
                     ready.store(true, Ordering::Relaxed);
-                    println!("[sidecar] piper prêt");
-                    continue;
+                                        continue;
                 }
                 lines_read.fetch_add(1, Ordering::Relaxed);
                 if v.get("error").is_some() {
-                    eprintln!("[sidecar] erreur de synthèse : {v}");
+                    crate::note!("[sidecar] erreur de synthèse : {v}");
                     continue;
                 }
                 let Some(sr) = v["sr"].as_u64() else { continue };
@@ -130,8 +129,7 @@ pub fn spawn(exe: &std::path::Path, voice: &str, queue: PlaybackQueue, device_ra
                 let mut q = queue2.lock().expect("queue mutex");
                 q.push_back((id, VecDeque::from(rs)));
             }
-            println!("[sidecar] lecteur terminé");
-        })
+                    })
         .ok()?;
     Some(client)
 }

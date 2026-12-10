@@ -1,5 +1,5 @@
 //! SendInput taggé (dwExtraInfo) + bookkeeping des inputs tenus.
-//! Limites dures reprises de la référence PrimeAgentGUI (port-spec §2) :
+//! Limites dures, reprises de Prime Agent Studio :
 //! texte ≤ 2000 caractères, touches ≤ 8 par press, drag ≤ 20 points,
 //! scroll ± 100 ticks (Y inversé : Windows positif = haut), chunks ≤ 3 × WHEEL_DELTA,
 //! 15 ms entre chunks, clic move+20 ms → down+40 ms → up, double-clic 60 ms,
@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
-/// Tag dwExtraInfo — même valeur que l'injection_tag du PTT (spike-io) :
+/// Tag dwExtraInfo — même valeur que l'injection_tag de la surveillance des touches :
 /// lesWM_INPUT correspondants sont filtrés côté moniteur PTT.
 pub const INPUT_TAG: usize = 0x414254;
 

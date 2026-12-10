@@ -19,6 +19,7 @@ fn main() -> anyhow::Result<()> {
 
     let root = config::root();
     let lat = Arc::new(latency::LatencyLog::new(root.join("logs").join("albertbot-latency.jsonl"))?);
+    latency::set_global(lat.clone());
     lat.event("app_start", json!({ "root": root.display().to_string() }));
     if let Some(e) = &config_error {
         lat.event("config_error", json!({ "err": e }));

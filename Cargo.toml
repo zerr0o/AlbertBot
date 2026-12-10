@@ -4,4 +4,4 @@
 [workspace]
 resolver = "2"
 members = ["crates/albertbot-io", "crates/tts-sidecar"]
-exclude = ["crates/albertbot", "spikes"]
+exclude = ["crates/albertbot"]

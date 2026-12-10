@@ -3,7 +3,6 @@
 use super::ui::{self, c, Kind};
 use super::{field_on, input, line, set, Settings};
 use crate::config;
-use crate::orchestrator::INJECT_PORT;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
@@ -117,16 +116,16 @@ fn clock(epoch_ms: i64) -> String {
         .unwrap_or_default()
 }
 
-/// Envoie le texte en UDP au port d'injection, comme une phrase dictée.
+/// Soumet le texte à AlbertBot, comme une phrase dictée.
 fn send(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
     let text = s.journal.inject.read(cx).value().trim().to_string();
     if text.is_empty() {
         return;
     }
-    let sent = std::net::UdpSocket::bind("127.0.0.1:0").and_then(|sock| sock.send_to(text.as_bytes(), ("127.0.0.1", INJECT_PORT)));
-    s.note = match sent {
-        Ok(_) => format!("Demande envoyée : « {text} »."),
-        Err(e) => format!("Envoi impossible : {e}"),
+    s.note = if crate::orchestrator::inject(text.clone()) {
+        format!("Demande envoyée : « {text} ».")
+    } else {
+        "AlbertBot n'a pas fini de démarrer.".into()
     };
     set(&s.journal.inject, "", window, cx);
 }

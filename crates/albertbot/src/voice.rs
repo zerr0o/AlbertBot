@@ -179,7 +179,7 @@ impl Api {
                                 queue.lock().expect("file de lecture").push_back((0, VecDeque::from(out)));
                             }
                         }
-                        Err(e) => eprintln!("[voix] service de synthèse : {e}"),
+                        Err(e) => crate::note!("[voix] service de synthèse : {e}"),
                     }
                 }
                 left.fetch_sub(1, Ordering::Relaxed);

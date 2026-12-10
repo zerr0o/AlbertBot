@@ -11,7 +11,6 @@ commandes PowerShell et appeler des serveurs MCP.
 | `crates/albertbot` | L'application `albertbot.exe` : assistant, HUD et fenêtre de réglages |
 | `crates/albertbot-io` | Capture d'écran DXGI et push-to-talk Raw Input |
 | `crates/tts-sidecar` | Voix piper, dans un processus séparé |
-| `spikes/` | Mesures et prototypes de la phase 0, hors build |
 | `models/` | Modèles parakeet (transcription) et piper (voix), non versionnés |
 
 `albertbot` est hors du workspace Cargo : piper et parakeet demandent deux
@@ -73,9 +72,8 @@ Les champs sont décrits dans `crates/albertbot/src/config.rs`.
 
 ## Diagnostic
 
-- `logs/albertbot-latency.jsonl` : un événement par ligne (latences, appels d'outils).
-- Envoyer une demande sans micro : un datagramme UDP texte sur `127.0.0.1:39017`
-  (`tests/inject_test.py`).
+- `logs/albertbot-latency.jsonl` : un événement par ligne (latences, appels d'outils, messages `note`).
+- Envoyer une demande sans micro : champ « Envoyer une demande » de la page Journal.
 - `cargo run --release --example type_check` : vérifie la frappe dans le
   Bloc-notes. Ouvre une fenêtre et prend le clavier pendant quelques secondes.
 

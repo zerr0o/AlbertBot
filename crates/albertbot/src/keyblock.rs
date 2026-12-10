@@ -41,7 +41,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 pub fn spawn() {
     let _ = std::thread::Builder::new().name("keyblock".into()).spawn(|| unsafe {
         if SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0).is_err() {
-            eprintln!("[keyblock] crochet clavier refusé : les combinaisons de dictée peuvent gêner la frappe");
+            crate::note!("[keyblock] crochet clavier refusé : les combinaisons de dictée peuvent gêner la frappe");
             return;
         }
         let mut msg = MSG::default();

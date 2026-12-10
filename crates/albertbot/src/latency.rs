@@ -49,3 +49,24 @@ impl LatencyLog {
         }
     }
 }
+
+static GLOBAL: std::sync::OnceLock<std::sync::Arc<LatencyLog>> = std::sync::OnceLock::new();
+
+/// Désigne le journal du processus, pour `note!`.
+pub fn set_global(log: std::sync::Arc<LatencyLog>) {
+    let _ = GLOBAL.set(log);
+}
+
+/// Écrit un message de diagnostic dans le journal (événement `note`).
+/// L'application n'a pas de console : c'est le seul endroit où il reste visible.
+pub fn note_str(text: String) {
+    if let Some(log) = GLOBAL.get() {
+        log.event("note", json!({ "text": text }));
+    }
+}
+
+/// Comme `eprintln!`, mais vers le journal.
+#[macro_export]
+macro_rules! note {
+    ($($arg:tt)*) => { $crate::latency::note_str(format!($($arg)*)) };
+}

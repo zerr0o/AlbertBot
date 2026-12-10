@@ -33,10 +33,6 @@ use crate::voice::Voice;
 const VK_ESCAPE: u16 = 0x1B;
 /// Un appui plus court est ignoré (touche effleurée).
 const MIN_SPEECH_S: f64 = 0.25;
-/// Port local d'injection de texte : un datagramme UDP = une demande, sans
-/// micro ni transcription. Sert aux tests et à la fenêtre de réglages.
-pub const INJECT_PORT: u16 = 39017;
-
 pub struct Deps {
     pub audio_state: Arc<Mutex<AudioState>>,
     pub native_rate: u32,
@@ -47,6 +43,14 @@ pub struct Deps {
     pub desktop: Arc<Desktop>,
     pub hud: hud::Handle,
     pub lat: Arc<LatencyLog>,
+}
+
+static INJECT: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
+
+/// Soumet une demande écrite, comme si elle avait été dite. Sert au champ
+/// « Envoyer une demande » des réglages.
+pub fn inject(text: String) -> bool {
+    INJECT.get().is_some_and(|tx| tx.send(text).is_ok())
 }
 
 /// (réglages, attendre la fin du tour en cours)
@@ -335,10 +339,10 @@ impl Orchestrator {
 
     fn on_ptt(&mut self, ev: PtEvent) {
         let (trigger, down) = match ev {
-            PtEvent::KeyDown { vkey, .. } => (Trigger::Key(vkey), true),
-            PtEvent::KeyUp { vkey, .. } => (Trigger::Key(vkey), false),
-            PtEvent::MouseDown { button, .. } => (button.into(), true),
-            PtEvent::MouseUp { button, .. } => (button.into(), false),
+            PtEvent::KeyDown { vkey } => (Trigger::Key(vkey), true),
+            PtEvent::KeyUp { vkey } => (Trigger::Key(vkey), false),
+            PtEvent::MouseDown { button } => (button.into(), true),
+            PtEvent::MouseUp { button } => (button.into(), false),
         };
         // Une touche tenue se répète : seul le premier appui change l'état.
         let changed = if down { self.down.insert(trigger) } else { self.down.remove(&trigger) };
@@ -450,28 +454,6 @@ impl Orchestrator {
     }
 }
 
-/// Écoute les demandes texte sur le port local d'injection.
-fn spawn_inject_listener() -> mpsc::UnboundedReceiver<String> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        let sock = match std::net::UdpSocket::bind(("127.0.0.1", INJECT_PORT)) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[orchestrateur] port d'injection {INJECT_PORT} indisponible : {e}");
-                // Garde l'émetteur en vie : le récepteur ne doit pas se fermer.
-                return std::thread::park();
-            }
-        };
-        let mut buf = [0u8; 8192];
-        while let Ok((n, _)) = sock.recv_from(&mut buf) {
-            if tx.send(String::from_utf8_lossy(&buf[..n]).into_owned()).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
 /// Transcrit et tape les phrases dictées, une à la fois, dans l'ordre.
 fn spawn_dictation_worker(stt: Arc<Stt>, desktop: Arc<Desktop>, lat: Arc<LatencyLog>) -> mpsc::UnboundedSender<Vec<f32>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<f32>>();
@@ -510,7 +492,8 @@ pub async fn run(deps: Deps) -> Result<()> {
             }
         }
     });
-    let mut inject_rx = spawn_inject_listener();
+    let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
+    let _ = INJECT.set(inject_tx);
     let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
     let _ = RELOAD.set(reload_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(50));

@@ -212,7 +212,7 @@ unsafe fn run(slot: Arc<AtomicU32>) {
                             .collect();
                         match built {
                             Some(all) => windows = all,
-                            None => eprintln!("[overlay] bordure non affichée : exclusion des captures impossible"),
+                            None => crate::note!("[overlay] bordure non affichée : exclusion des captures impossible"),
                         }
                         built_for = now;
                     }

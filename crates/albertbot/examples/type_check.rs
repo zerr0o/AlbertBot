@@ -1,7 +1,7 @@
 //! Vérifie la frappe en conditions réelles : ouvre le Bloc-notes, clique dans la
 //! zone de texte, tape une URL tout de suite après, puis relit le texte par le
 //! presse-papiers. Usage : `cargo run --release --example type_check`.
-use albertbot::desktop::{windows, Action, Button, Desktop, ObserveScope};
+use albertbot::desktop::{windows, Action, Button, Desktop};
 use std::time::Duration;
 
 const TEXT: &str = "https://www.youtube.com/watch?v=aaa&t=11 – wwww éèà";
@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<()> {
     let desktop = Desktop::new();
     std::thread::sleep(Duration::from_millis(500));
     desktop.focus_window(hwnd)?;
-    let frame = desktop.observe(ObserveScope::Window { hwnd, max_width: 1280 })?;
+    let frame = desktop.observe(Some(hwnd))?;
     desktop.act(
         &frame.meta.frame_id,
         vec![
@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
         &|| false,
     )?;
     std::thread::sleep(Duration::from_millis(300));
-    if let Ok(after) = desktop.observe(ObserveScope::Window { hwnd, max_width: 1280 }) {
+    if let Ok(after) = desktop.observe(Some(hwnd)) {
         let _ = std::fs::write(std::env::temp_dir().join("albertbot-type-check.jpg"), &after.jpeg);
     }
     let out = std::process::Command::new("powershell.exe")

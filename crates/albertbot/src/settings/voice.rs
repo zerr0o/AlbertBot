@@ -81,11 +81,7 @@ fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Contex
     if !clear && key.is_empty() {
         return;
     }
-    s.note = match secrets::store(SECRET, &key) {
-        Ok(()) if clear => "Clé de la voix effacée.".into(),
-        Ok(()) => "Clé de la voix enregistrée dans le gestionnaire d'identifiants Windows.".into(),
-        Err(e) => format!("La clé n'a pas pu être enregistrée : {e:#}"),
-    };
+    s.note = super::store_secret(SECRET, &key);
     s.voice.key_stored = secrets::stored(SECRET).is_some();
     set(&s.voice.key, "", window, cx);
 }
@@ -146,7 +142,6 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 cx.notify();
             }))
     }));
-    let key_status = if f.key_stored { ui::status(GREEN, "Clé enregistrée") } else { ui::status(FAINT, "Aucune clé enregistrée") };
     ui::section(
         "Service en ligne",
         Some("Tout service compatible avec l'API OpenAI /audio/speech (réponse PCM 16 bits mono). Voix plus naturelles, avec un délai réseau à chaque phrase."),
@@ -161,27 +156,7 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
             .child(ui::block("Modèle").flex_1().child(input(&f.model, true)))
             .child(ui::block("Voix").flex_1().child(input(&f.voice, true))),
     )
-    .child(
-        ui::block("Clé API")
-            .child(key_status)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(input(&f.key, false)))
-                    .child(
-                        ui::button("vk-save", "Enregistrer la clé", Kind::Secondary)
-                            .on_click(cx.listener(|this, _, window, cx| store_key(this, false, window, cx))),
-                    )
-                    .when(f.key_stored, |d| {
-                        d.child(
-                            ui::button("vk-clear", "Effacer la clé", Kind::Danger)
-                                .on_click(cx.listener(|this, _, window, cx| store_key(this, true, window, cx))),
-                        )
-                    }),
-            )
-            .child(ui::help("Rangée dans le gestionnaire d'identifiants Windows, jamais dans albertbot.toml.")),
-    )
+    .child(super::key_block(cx, &f.key, f.key_stored, "vk", store_key))
     .child(
         ui::block("Variable d'environnement de repli")
             .child(input(&f.env, true))

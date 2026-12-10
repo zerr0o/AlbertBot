@@ -76,7 +76,7 @@ impl Agent {
         let llm = llm::Client::new(cfg)?;
         let (tools, mcp_errors) = Registry::new(cfg, desktop, lat.path()).await;
         for e in &mcp_errors {
-            eprintln!("[outils] {e}");
+            crate::note!("[outils] {e}");
             lat.event("mcp_error", json!({ "err": e }));
         }
         lat.event("agent_ready", json!({ "provider": cfg.brain.provider, "tools": tools.names() }));
@@ -275,7 +275,7 @@ impl Agent {
     }
 
     fn fail(&self, e: &anyhow::Error) {
-        eprintln!("[agent] {e:#}");
+        crate::note!("[agent] {e:#}");
         self.lat.event("llm_error", json!({ "err": format!("{e:#}") }));
         self.hud.status(hud::State::Error, &format!("{e:#}"));
         self.voice.say("Je n'arrive pas à joindre le modèle.");

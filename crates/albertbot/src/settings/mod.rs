@@ -117,6 +117,46 @@ pub fn input(state: &Entity<InputState>, mono: bool) -> Input {
         .when(mono, |i| i.font_family(FONT_MONO).text_size(px(TEXT_UI)))
 }
 
+/// Enregistre une clé dans le gestionnaire d'identifiants Windows (vide :
+/// l'efface) et renvoie le message à afficher. La valeur n'est jamais réaffichée.
+pub fn store_secret(name: &str, key: &str) -> String {
+    match crate::secrets::store(name, key) {
+        Ok(()) if key.is_empty() => "Clé effacée.".into(),
+        Ok(()) => "Clé enregistrée dans le gestionnaire d'identifiants Windows.".into(),
+        Err(e) => format!("La clé n'a pas pu être enregistrée : {e:#}"),
+    }
+}
+
+/// Bloc « Clé API » : état, champ masqué, boutons. `store(…, true, …)` efface.
+pub fn key_block(
+    cx: &mut Context<Settings>,
+    field: &Entity<InputState>,
+    stored: bool,
+    id: &'static str,
+    store: fn(&mut Settings, bool, &mut Window, &mut Context<Settings>),
+) -> Div {
+    let status = if stored { ui::status(GREEN, "Clé enregistrée") } else { ui::status(FAINT, "Aucune clé enregistrée") };
+    ui::block("Clé API")
+        .child(status)
+        .child(
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(div().flex_1().child(input(field, false)))
+                .child(
+                    ui::button((id, 0usize), "Enregistrer la clé", Kind::Secondary)
+                        .on_click(cx.listener(move |this, _, window, cx| store(this, false, window, cx))),
+                )
+                .when(stored, |d| {
+                    d.child(
+                        ui::button((id, 1usize), "Effacer la clé", Kind::Danger)
+                            .on_click(cx.listener(move |this, _, window, cx| store(this, true, window, cx))),
+                    )
+                }),
+        )
+        .child(ui::help("Rangée dans le gestionnaire d'identifiants Windows, jamais dans albertbot.toml. Effet immédiat."))
+}
+
 /// Remplace le texte d'un champ (changement de sélection).
 pub fn set(state: &Entity<InputState>, value: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     let value = value.into();
