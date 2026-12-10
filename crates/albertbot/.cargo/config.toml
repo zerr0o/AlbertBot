@@ -1,5 +1,0 @@
-# albertbot est hors du workspace racine (graphes ort incompatibles avec
-# tts-sidecar). Ses artefacts vont quand même dans le target du projet, à côté
-# de tts-sidecar.exe, que main.rs cherche dans son propre dossier.
-[build]
-target-dir = "../../target"

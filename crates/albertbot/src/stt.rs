@@ -5,6 +5,17 @@ use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
 use std::path::Path;
 use std::sync::Mutex;
 
+/// Environnement ONNX Runtime du processus. Il n'y en a qu'un : la
+/// transcription et la voix le partagent.
+pub fn onnx() -> Result<parakeet_rs::ort::environment::Environment> {
+    static ENV: Mutex<Option<parakeet_rs::ort::environment::Environment>> = Mutex::new(None);
+    let mut env = ENV.lock().expect("onnx");
+    if env.is_none() {
+        *env = Some(parakeet_rs::ort::init().build()?);
+    }
+    Ok(env.clone().expect("environnement créé"))
+}
+
 pub struct Stt {
     inner: Mutex<ParakeetTDT>,
 }
@@ -13,7 +24,7 @@ impl Stt {
     /// `model_dir` = dossier models/parakeet (onnx encoder + decoder_joint + vocab.txt).
     pub fn load(model_dir: &Path) -> Result<Self> {
         let t = std::time::Instant::now();
-        let config = ExecutionConfig::new().with_environment(parakeet_rs::ort::init().build()?);
+        let config = ExecutionConfig::new().with_environment(onnx()?);
         let mut p = ParakeetTDT::from_pretrained(model_dir, Some(config))?;
         // Warmup : init paresseuse (premiers appels lents sinon).
         let _ = p.transcribe_samples(vec![0.0f32; 8000], 16000, 1, Some(TimestampMode::Sentences));

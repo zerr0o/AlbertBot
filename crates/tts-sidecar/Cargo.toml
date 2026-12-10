@@ -1,9 +1,0 @@
-[package]
-name = "tts-sidecar"
-version = "0.2.0"
-edition = "2024"
-
-[dependencies]
-anyhow = "1"
-serde_json = "1"
-piper-rs = "0.2"

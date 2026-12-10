@@ -1,5 +1,5 @@
 //! Voix de l'assistant. Deux moteurs :
-//! - piper, dans un processus voisin (`tts-sidecar.exe`) : local, très rapide ;
+//! - piper, dans le processus (`tts`) : local, très rapide ;
 //! - un service compatible avec l'API OpenAI `/audio/speech` : voix plus
 //!   naturelles, au prix d'un délai réseau.
 //! Dans les deux cas l'audio arrive dans la file de lecture, clause par clause.
@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::audio::{resample, PlaybackQueue};
 use crate::config::VoiceCfg;
-use crate::sidecar::{self, SidecarClient};
+use crate::tts::Piper;
 
 /// Numéro de file réservé aux sons d'appui.
 const CUE: u64 = u64::MAX;
@@ -35,7 +35,7 @@ fn cue_samples(press: bool, rate: u32) -> Vec<f32> {
 
 enum Engine {
     None,
-    Piper(Arc<SidecarClient>),
+    Piper(Piper),
     Api(Api),
 }
 
@@ -75,23 +75,19 @@ impl Voice {
         let (engine, error) = if cfg.provider == "api" {
             (Engine::Api(Api::start(cfg, self.queue.clone(), self.device_rate, &self.runtime)), None)
         } else {
-            let exe = std::env::current_exe().unwrap_or_default().with_file_name("tts-sidecar.exe");
-            match sidecar::spawn(&exe, &cfg.piper_voice, self.queue.clone(), self.device_rate) {
-                Some(sc) => (Engine::Piper(sc), None),
-                None => (Engine::None, Some(format!("{} introuvable : pas de voix", exe.display()))),
+            match Piper::start(&cfg.piper_voice, self.queue.clone(), self.device_rate) {
+                Ok(piper) => (Engine::Piper(piper), None),
+                Err(e) => (Engine::None, Some(format!("pas de voix : {e:#}"))),
             }
         };
-        let old = std::mem::replace(&mut *self.engine.write().expect("voix"), engine);
-        if let Engine::Piper(sc) = old {
-            sc.shutdown();
-        }
+        *self.engine.write().expect("voix") = engine;
         *self.current.write().expect("voix") = Some(cfg.clone());
         error
     }
 
     pub fn say(&self, text: &str) {
         match &*self.engine.read().expect("voix") {
-            Engine::Piper(sc) => sc.send(text),
+            Engine::Piper(piper) => piper.say(text),
             Engine::Api(api) => api.say(text),
             Engine::None => {}
         }
@@ -100,7 +96,7 @@ impl Voice {
     /// Coupe la parole tout de suite : audio en file et synthèses en cours.
     pub fn silence(&self) {
         match &*self.engine.read().expect("voix") {
-            Engine::Piper(sc) => sc.cancel(),
+            Engine::Piper(piper) => piper.cancel(),
             Engine::Api(api) => api.cancel(),
             Engine::None => {}
         }
@@ -122,15 +118,9 @@ impl Voice {
     /// Une synthèse demandée n'est pas encore arrivée en entier.
     pub fn synthesizing(&self) -> bool {
         match &*self.engine.read().expect("voix") {
-            Engine::Piper(sc) => sc.pending(),
+            Engine::Piper(piper) => piper.pending(),
             Engine::Api(api) => api.pending.load(Ordering::Relaxed) > 0,
             Engine::None => false,
-        }
-    }
-
-    pub fn shutdown(&self) {
-        if let Engine::Piper(sc) = std::mem::replace(&mut *self.engine.write().expect("voix"), Engine::None) {
-            sc.shutdown();
         }
     }
 }

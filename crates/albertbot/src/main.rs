@@ -71,6 +71,5 @@ fn main() -> anyhow::Result<()> {
 
     lat.event("app_exit", json!({}));
     drop(rt);
-    voice.shutdown();
     Ok(())
 }

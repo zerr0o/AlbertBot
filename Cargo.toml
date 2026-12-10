@@ -1,7 +1,3 @@
-# albertbot est hors workspace : piper-rs (ort rc.12, tts-sidecar) et
-# parakeet-rs (ort rc.13+, albertbot) ont des graphes ort incompatibles.
-# Build complet : `cargo build --release` ici, puis dans crates/albertbot.
 [workspace]
 resolver = "2"
-members = ["crates/albertbot-io", "crates/tts-sidecar"]
-exclude = ["crates/albertbot"]
+members = ["crates/*"]

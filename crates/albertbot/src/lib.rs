@@ -15,7 +15,6 @@ pub mod llm;
 pub mod orchestrator;
 pub mod secrets;
 pub mod settings;
-pub mod sidecar;
 pub mod skills;
 pub mod speech;
 pub mod stt;
@@ -23,6 +22,7 @@ pub mod subagents;
 pub mod sysaudio;
 pub mod theme;
 pub mod tools;
+pub mod tts;
 pub mod voice;
 
 /// Drapeau de création `CREATE_NO_WINDOW` : AlbertBot n'a pas de console, donc
