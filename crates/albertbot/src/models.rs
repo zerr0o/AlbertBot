@@ -24,8 +24,10 @@ pub struct Pack {
     pub id: &'static str,
     pub name: &'static str,
     pub about: &'static str,
-    /// Sans lui, AlbertBot ne peut pas écouter.
+    /// Proposé par défaut : sans transcription, AlbertBot ne peut pas écouter.
     pub required: bool,
+    /// Lot de transcription (et non de voix).
+    pub transcription: bool,
     pub files: &'static [File],
 }
 
@@ -54,6 +56,12 @@ fn file_ok(f: &File) -> bool {
 
 pub fn pack(id: &str) -> Option<&'static Pack> {
     PACKS.iter().find(|p| p.id == id)
+}
+
+/// Une transcription est installée : la version compressée, ou l'ancienne
+/// version complète des premières installations.
+pub fn transcription_installed() -> bool {
+    PACKS.iter().any(|p| p.transcription && installed(p.id))
 }
 
 /// Tous les fichiers du lot sont là, à la bonne taille.
@@ -156,10 +164,23 @@ fn sha256(path: &std::path::Path) -> Result<String> {
 /// la machine de développement ont été contrôlés contre elles.
 pub const PACKS: &[Pack] = &[
     Pack {
-        id: "parakeet",
+        id: "parakeet-int8",
         name: "Transcription · Parakeet TDT v3",
-        about: "Indispensable : transforme votre voix en texte. Tourne sur le processeur.",
+        about: "Indispensable : transforme votre voix en texte, sur le processeur. Version compressée : environ 700 Mo de mémoire.",
         required: true,
+        transcription: true,
+        files: &[
+            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx", path: "parakeet-int8/encoder-model.int8.onnx", size: 652183999, sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09" },
+            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx", path: "parakeet-int8/decoder_joint-model.int8.onnx", size: 18202004, sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70" },
+            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt", path: "parakeet-int8/vocab.txt", size: 93939, sha256: "" },
+        ],
+    },
+    Pack {
+        id: "parakeet",
+        name: "Transcription · version complète",
+        about: "Même modèle en pleine précision : environ 2,4 Go de mémoire, sans gain de précision mesuré. Inutile si la version compressée est installée.",
+        required: false,
+        transcription: true,
         files: &[
             File { url: "https://huggingface.co/altunenes/parakeet-rs/resolve/main/parakeet-tdt-0.6b-v3/decoder_joint-model.onnx", path: "parakeet/decoder_joint-model.onnx", size: 72584074, sha256: "9ce45c12b84c88366e259d51701eb6061bb40a8f3caee486fb7c3fe52ac131ac" },
             File { url: "https://huggingface.co/altunenes/parakeet-rs/resolve/main/parakeet-tdt-0.6b-v3/encoder-model.onnx", path: "parakeet/encoder-model.onnx", size: 3437572, sha256: "8f72233edd8175da74950bbcec59f4fe8405455f6e038cdb2e530c54ab0d46ed" },
@@ -172,6 +193,7 @@ pub const PACKS: &[Pack] = &[
         name: "Voix Piper · Siwis",
         about: "Très rapide et légère. Timbre synthétique.",
         required: false,
+        transcription: false,
         files: &[
             File { url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx", path: "piper/fr_FR-siwis-medium.onnx", size: 63221984, sha256: "b1d946fd68d0347155fa59bce0a018924abbef3c1561181db45ca463d83963ef" },
             File { url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx.json", path: "piper/fr_FR-siwis-medium.onnx.json", size: 6369, sha256: "" },
@@ -182,6 +204,7 @@ pub const PACKS: &[Pack] = &[
         name: "Voix Piper · UPMC",
         about: "Très rapide et légère. Timbre synthétique.",
         required: false,
+        transcription: false,
         files: &[
             File { url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/upmc/medium/fr_FR-upmc-medium.onnx", path: "piper/fr_FR-upmc-medium.onnx", size: 76753841, sha256: "5fb1f33170653efe62f5d209d7c89743c5402e24e6010cb0b66cd39ec836e315" },
             File { url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/upmc/medium/fr_FR-upmc-medium.onnx.json", path: "piper/fr_FR-upmc-medium.onnx.json", size: 6307, sha256: "" },
@@ -192,6 +215,7 @@ pub const PACKS: &[Pack] = &[
         name: "Voix Piper · Tom",
         about: "Très rapide et légère. Voix masculine, timbre synthétique.",
         required: false,
+        transcription: false,
         files: &[
             File { url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/tom/medium/fr_FR-tom-medium.onnx", path: "piper/fr_FR-tom-medium.onnx", size: 63511038, sha256: "bf65074ccdeeeeaa832e75edb1c0a513c01c9a972bdf085ff8a6e71ea234fd41" },
             File { url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/tom/medium/fr_FR-tom-medium.onnx.json", path: "piper/fr_FR-tom-medium.onnx.json", size: 4959, sha256: "" },
@@ -202,6 +226,7 @@ pub const PACKS: &[Pack] = &[
         name: "Voix Kokoro · Siwis",
         about: "Plus naturelle que Piper. Une voix française, sur le processeur.",
         required: false,
+        transcription: false,
         files: &[
             File { url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model.onnx", path: "kokoro/model.onnx", size: 325532232, sha256: "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb" },
             File { url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/ff_siwis.bin", path: "kokoro/voices/ff_siwis.bin", size: 522240, sha256: "a35f5675ad08948e326ae75fd0ea16ba5d0042e4f76b5f3d1df77d0a48c54861" },
@@ -213,6 +238,7 @@ pub const PACKS: &[Pack] = &[
         name: "Voix Supertonic 3",
         about: "Naturelle, dix voix (cinq féminines, cinq masculines), sur le processeur.",
         required: false,
+        transcription: false,
         files: &[
             File { url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/duration_predictor.onnx", path: "supertonic/duration_predictor.onnx", size: 3700147, sha256: "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db" },
             File { url: "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/text_encoder.onnx", path: "supertonic/text_encoder.onnx", size: 36416150, sha256: "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff" },
@@ -243,7 +269,7 @@ mod tests {
         let mut ids: Vec<&str> = PACKS.iter().map(|p| p.id).collect();
         ids.dedup();
         assert_eq!(ids.len(), PACKS.len());
-        assert!(pack("parakeet").unwrap().required);
+        assert!(pack("parakeet-int8").unwrap().required && !pack("parakeet").unwrap().required);
         for f in PACKS.iter().flat_map(|p| p.files) {
             assert!(f.url.starts_with("https://huggingface.co/") && f.size > 0 && !f.path.contains(".."), "{}", f.path);
             assert!(f.sha256.is_empty() || f.sha256.len() == 64, "{}", f.path);

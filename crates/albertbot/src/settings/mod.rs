@@ -201,7 +201,7 @@ impl Settings {
             saved: if load_error.is_some() { Config::default() } else { cfg.clone() },
             cfg,
             load_error,
-            page: if crate::models::installed("parakeet") { Page::Model } else { Page::Install },
+            page: if crate::models::transcription_installed() { Page::Model } else { Page::Install },
             note: String::new(),
             external: false,
             applied_at: None,

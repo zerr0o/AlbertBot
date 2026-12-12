@@ -25,7 +25,7 @@ pub fn steps(cfg: &Config, transcription: bool, voice: bool) -> [bool; 4] {
     [transcription, voice, brain, !cfg.keys.agent.is_empty()]
 }
 
-const KOKORO_FIRST: [&str; 2] = ["parakeet", "kokoro"];
+const KOKORO_FIRST: [&str; 2] = ["parakeet-int8", "kokoro"];
 
 fn step(cx: &mut Context<Settings>, n: usize, title: &'static str, done: bool, action: (&'static str, Option<Page>)) -> Div {
     let (label, page) = action;
@@ -112,7 +112,11 @@ fn pack_row(cx: &mut Context<Settings>, p: &'static models::Pack) -> Div {
                                 .gap(px(8.))
                                 .child(ui::label(p.name))
                                 .child(ui::mono(size(p.size())).text_color(c(FAINT)))
-                                .when(p.required, |d| d.child(div().text_size(px(TEXT_META)).text_color(c(AMBER)).child("Indispensable"))),
+                                .when(p.required && !models::installed(p.id), |d| {
+                                    // Ancienne version complète déjà là : la compressée reste conseillée.
+                                    let word = if models::transcription_installed() { "Recommandé · 1,7 Go de mémoire en moins" } else { "Indispensable" };
+                                    d.child(div().text_size(px(TEXT_META)).text_color(c(AMBER)).child(word))
+                                }),
                         )
                         .child(ui::help(p.about)),
                 )
@@ -122,9 +126,9 @@ fn pack_row(cx: &mut Context<Settings>, p: &'static models::Pack) -> Div {
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
-    let voice = models::PACKS.iter().any(|p| !p.required && models::installed(p.id));
-    let done = steps(&s.cfg, models::installed("parakeet"), voice);
-    let missing = KOKORO_FIRST.iter().any(|id| !models::installed(id));
+    let voice = models::PACKS.iter().any(|p| !p.transcription && models::installed(p.id));
+    let done = steps(&s.cfg, models::transcription_installed(), voice);
+    let missing = !done[0] || !models::installed("kokoro");
     div()
         .child(ui::page_title("Installation", "Démarrage · transcription · voix"))
         .child(
@@ -146,7 +150,10 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 .when(missing, |d| {
                     d.child(ui::button("all", "Tout installer : transcription et Kokoro", Kind::Primary).on_click(cx.listener(
                         |_, _, _, cx| {
-                            KOKORO_FIRST.iter().for_each(|id| models::download(id));
+                            if !models::transcription_installed() {
+                                models::download(KOKORO_FIRST[0]);
+                            }
+                            models::download(KOKORO_FIRST[1]);
                             cx.notify();
                         },
                     )))

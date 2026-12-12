@@ -121,3 +121,42 @@ pub(crate) fn round_trip(synth: &mut dyn Synth) {
         assert!(heard.contains(word), "« {word} » absent de la relecture");
     }
 }
+
+#[cfg(test)]
+mod memory {
+    /// Mémoire privée du processus, en Mo.
+    fn private_mb() -> u64 {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+        unsafe {
+            let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, std::mem::size_of_val(&c) as u32);
+        }
+        (c.PrivateUsage / (1024 * 1024)) as u64
+    }
+
+    /// Mémoire de chaque modèle chargé :
+    /// `cargo test -p albertbot --lib memory_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "charge tous les modèles de la machine"]
+    fn memory_live() {
+        let mut last = private_mb();
+        let mut step = |name: &str| {
+            let now = private_mb();
+            println!("{name:<24} +{:>5} Mo  (total {now} Mo)", now - last);
+            last = now;
+        };
+        step("départ");
+        crate::stt::warm().unwrap();
+        step("transcription parakeet");
+        let mut piper = super::piper::Piper::load("fr_FR-siwis-medium").unwrap();
+        let _ = super::Synth::speak(&mut piper, "bonjour").unwrap();
+        step("voix piper");
+        let mut kokoro = super::kokoro::Kokoro::load("ff_siwis").unwrap();
+        let _ = super::Synth::speak(&mut kokoro, "bonjour").unwrap();
+        step("voix kokoro");
+        let mut supertonic = super::supertonic::Supertonic::load("F4").unwrap();
+        let _ = super::Synth::speak(&mut supertonic, "bonjour").unwrap();
+        step("voix supertonic");
+    }
+}

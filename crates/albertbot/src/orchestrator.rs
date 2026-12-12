@@ -129,7 +129,7 @@ struct Orchestrator {
 
 fn ready_hint(cfg: &Config) -> String {
     let list = |names: &[String]| if names.is_empty() { "aucune touche".to_string() } else { names.join(" ou ") };
-    if !crate::models::installed("parakeet") {
+    if !crate::models::transcription_installed() {
         return "transcription à installer · clic sur l'icône AlbertBot, page Installation".into();
     }
     let subs = match crate::subagents::running() {
