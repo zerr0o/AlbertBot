@@ -3,17 +3,20 @@
 //! 2 pixels du bord, fondu quadratique jusqu'à 24 pixels vers l'intérieur.
 //! Les fenêtres laissent passer les clics, ne prennent jamais le focus et sont
 //! exclues des captures : le modèle ne voit pas la bordure. Sans exclusion
-//! confirmée, la bordure n'est pas affichée.
+//! confirmée, la bordure n'est pas affichée. Pendant l'affichage, un garde
+//! (`TopmostGuard`, partagé avec le HUD) la remet au-dessus si une autre
+//! fenêtre passe devant.
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Shell::{QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FADE_PX: i32 = 24;
@@ -23,6 +26,8 @@ const G: u32 = 138;
 const B: u32 = 36;
 const WM_SHOW: u32 = WM_APP + 1;
 const WM_HIDE: u32 = WM_APP + 2;
+/// Lecture du premier plan pendant que la bordure est affichée.
+const POLL_MS: u32 = 100;
 
 /// Rectangle d'un écran en pixels physiques : (x, y, largeur, hauteur).
 type Screen = (i32, i32, i32, i32);
@@ -174,6 +179,171 @@ unsafe fn create_strip(hinst: HINSTANCE, screen: Screen, strip: (i32, i32, i32, 
     }
 }
 
+// ------------------------------------------------- rang « au-dessus de tout »
+
+/// Une fenêtre de la pile Windows, du haut vers le bas, réduite à ce qui
+/// compte pour savoir si elle recouvre nos fenêtres.
+#[derive(Clone, Copy, Debug)]
+struct Layer {
+    id: isize,
+    /// Une de nos fenêtres à garder au-dessus.
+    ours: bool,
+    /// Visible, non réduite, d'un autre processus : elle peut nous cacher.
+    blocks: bool,
+    rect: (i32, i32, i32, i32), // gauche, haut, droite, bas
+}
+
+fn overlaps(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+/// Première fenêtre étrangère placée au-dessus d'une de nos fenêtres et qui la
+/// chevauche. `stack` va du haut vers le bas de la pile.
+fn first_blocker(stack: &[Layer]) -> Option<isize> {
+    stack.iter().enumerate().find_map(|(i, l)| {
+        (l.blocks && stack[i + 1..].iter().any(|o| o.ours && overlaps(l.rect, o.rect))).then_some(l.id)
+    })
+}
+
+/// Quand vérifier le rang. Vérification immédiate au changement de premier
+/// plan, puis une seconde peu après : une fenêtre activée se remonte parfois
+/// elle-même au-dessus juste après. Sinon, une vérification par période.
+#[derive(Debug)]
+struct Schedule {
+    foreground: isize,
+    next: Option<std::time::Instant>,
+}
+
+const RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+const PERIOD: std::time::Duration = std::time::Duration::from_millis(700);
+
+impl Schedule {
+    /// (vérification due, premier plan changé).
+    fn due(&mut self, foreground: isize, now: std::time::Instant) -> (bool, bool) {
+        if foreground != self.foreground {
+            self.foreground = foreground;
+            self.next = Some(now + RECHECK);
+            return (true, true);
+        }
+        match self.next {
+            Some(t) if now < t => (false, false),
+            _ => {
+                self.next = Some(now + PERIOD);
+                (true, false)
+            }
+        }
+    }
+}
+
+/// Garde des fenêtres toujours au-dessus (HUD, bordure) : Windows et d'autres
+/// applications « toujours au-dessus » peuvent passer devant elles. `poll` est
+/// à appeler souvent (toutes les 30 à 100 ms) depuis le thread propriétaire
+/// des fenêtres ; il ne lit que la fenêtre de premier plan, sauf quand une
+/// vérification est due. Il ne montre jamais une fenêtre cachée, n'active
+/// rien et ne touche pas à l'exclusion des captures.
+pub(crate) struct TopmostGuard {
+    schedule: Schedule,
+    /// Fenêtre restée devant malgré une réassertion (bande système : menu
+    /// Démarrer, Alt+Tab...). Ignorée jusqu'au prochain changement de premier plan.
+    unbeatable: Option<isize>,
+}
+
+impl TopmostGuard {
+    pub(crate) fn new() -> Self {
+        Self { schedule: Schedule { foreground: 0, next: None }, unbeatable: None }
+    }
+
+    /// Force la prochaine vérification (fenêtres tout juste montrées).
+    pub(crate) fn wake(&mut self) {
+        self.schedule.next = None;
+    }
+
+    pub(crate) fn poll(&mut self, ours: &[HWND]) {
+        unsafe {
+            let fg = GetForegroundWindow();
+            // Pas de premier plan : bureau sécurisé (UAC, verrouillage) ou
+            // changement en cours. On ne touche à rien.
+            if fg.is_invalid() {
+                return;
+            }
+            let (due, fg_changed) = self.schedule.due(fg.0 as isize, std::time::Instant::now());
+            if fg_changed {
+                self.unbeatable = None;
+            }
+            if !due {
+                return;
+            }
+            let visible: Vec<HWND> = ours.iter().copied().filter(|&h| IsWindowVisible(h).as_bool()).collect();
+            if visible.is_empty() {
+                return;
+            }
+            let flag_lost =
+                visible.iter().any(|&h| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0);
+            let blocker = blocker_above(&visible);
+            let covered = blocker.is_some() && blocker != self.unbeatable;
+            if !flag_lost && !covered {
+                return;
+            }
+            // Plein écran exclusif Direct3D ou session absente : ne pas lutter.
+            if matches!(
+                SHQueryUserNotificationState(),
+                Ok(s) if s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_NOT_PRESENT
+            ) {
+                return;
+            }
+            raise(&visible);
+            if covered && blocker_above(&visible) == blocker {
+                self.unbeatable = blocker;
+            }
+        }
+    }
+}
+
+/// Remonte les fenêtres en tête de la bande « toujours au-dessus ». Sans
+/// SWP_SHOWWINDOW (une fenêtre cachée le reste) ni activation.
+pub(crate) fn raise(ours: &[HWND]) {
+    for &h in ours {
+        unsafe {
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
+/// Parcourt la pile depuis le haut jusqu'à nos fenêtres (rapide : elles sont
+/// près du sommet) et renvoie la première fenêtre étrangère qui les recouvre.
+fn blocker_above(ours: &[HWND]) -> Option<isize> {
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let mut stack = Vec::new();
+        let mut left = ours.len();
+        let mut next = GetTopWindow(None).ok();
+        while let Some(h) = next {
+            if left == 0 || stack.len() >= 2048 {
+                break;
+            }
+            let is_ours = ours.contains(&h);
+            left -= is_ours as usize;
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut owner as *mut u32));
+            let blocks = !is_ours && owner != pid && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool();
+            let mut r = RECT::default();
+            if (is_ours || blocks) && GetWindowRect(h, &mut r).is_ok() {
+                stack.push(Layer { id: h.0 as isize, ours: is_ours, blocks, rect: (r.left, r.top, r.right, r.bottom) });
+            }
+            next = GetWindow(h, GW_HWNDNEXT).ok();
+        }
+        first_blocker(&stack)
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> windows::Win32::Foundation::LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -198,6 +368,9 @@ unsafe fn run(slot: Arc<AtomicU32>) {
 
         let mut built_for: Vec<Screen> = Vec::new();
         let mut windows: Vec<HWND> = Vec::new();
+        let mut guard = TopmostGuard::new();
+        // Minuterie de thread, active seulement pendant l'affichage.
+        let mut timer = 0usize;
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
                 WM_SHOW => {
@@ -219,10 +392,26 @@ unsafe fn run(slot: Arc<AtomicU32>) {
                     for &h in &windows {
                         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                     }
+                    // Une fenêtre réaffichée garde son ancien rang : la remonter.
+                    raise(&windows);
+                    guard.wake();
+                    if timer == 0 && !windows.is_empty() {
+                        timer = SetTimer(None, 0, POLL_MS, None);
+                    }
                 }
                 WM_HIDE => {
+                    if timer != 0 {
+                        let _ = KillTimer(None, timer);
+                        timer = 0;
+                    }
                     for &h in &windows {
                         let _ = ShowWindow(h, SW_HIDE);
+                    }
+                }
+                // Minuterie de thread (sans fenêtre) : jamais distribuée.
+                WM_TIMER if msg.hwnd.is_invalid() => {
+                    if msg.wParam.0 == timer {
+                        guard.poll(&windows);
                     }
                 }
                 _ => {
@@ -247,6 +436,41 @@ mod tests {
         // Prémultiplié : aucune composante ne dépasse l'alpha.
         let p = border_pixel(5);
         assert!((p >> 16 & 0xff) <= p >> 24);
+    }
+
+    fn layer(id: isize, ours: bool, blocks: bool, rect: (i32, i32, i32, i32)) -> Layer {
+        Layer { id, ours, blocks, rect }
+    }
+
+    #[test]
+    fn blocker_must_be_above_and_overlap_one_of_ours() {
+        let hud = (0, 0, 100, 100);
+        // Au-dessus et chevauchante : bloque.
+        assert_eq!(first_blocker(&[layer(1, false, true, (50, 50, 200, 200)), layer(9, true, false, hud)]), Some(1));
+        // Au-dessus mais ailleurs, ou juste au bord : ne bloque pas.
+        assert_eq!(first_blocker(&[layer(1, false, true, (100, 0, 200, 100)), layer(9, true, false, hud)]), None);
+        // En dessous : ne bloque pas.
+        assert_eq!(first_blocker(&[layer(9, true, false, hud), layer(1, false, true, hud)]), None);
+        // Invisible, réduite ou de notre processus : ignorée.
+        assert_eq!(first_blocker(&[layer(1, false, false, hud), layer(9, true, false, hud)]), None);
+        // Entre deux de nos fenêtres : bloque celle du dessous.
+        let s = [layer(8, true, false, (0, 0, 10, 10)), layer(2, false, true, hud), layer(9, true, false, hud)];
+        assert_eq!(first_blocker(&s), Some(2));
+    }
+
+    #[test]
+    fn schedule_checks_on_foreground_change_then_periodically() {
+        let t0 = std::time::Instant::now();
+        let mut s = Schedule { foreground: 0, next: None };
+        assert_eq!(s.due(1, t0), (true, true));
+        assert_eq!(s.due(1, t0 + RECHECK / 2), (false, false));
+        assert_eq!(s.due(1, t0 + RECHECK), (true, false));
+        assert_eq!(s.due(1, t0 + RECHECK + PERIOD / 2), (false, false));
+        assert_eq!(s.due(1, t0 + RECHECK + PERIOD), (true, false));
+        assert_eq!(s.due(2, t0 + RECHECK + PERIOD), (true, true));
+        // wake() : vérification immédiate.
+        s.next = None;
+        assert_eq!(s.due(2, t0 + RECHECK + PERIOD), (true, false));
     }
 
     #[test]

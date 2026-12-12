@@ -2,6 +2,7 @@
 //! figée au démarrage : un préfixe de prompt stable garde le cache chaud.
 mod computer;
 mod files;
+mod heure;
 pub mod mcp;
 mod shell;
 
@@ -28,15 +29,30 @@ pub struct Ctx {
     /// L'utilisateur a déjà dit oui pendant cette tâche : les actions
     /// suivantes hors des dossiers autorisés ne redemandent pas.
     pub granted: AtomicBool,
+    // Une tâche de fond ne peut pas ouvrir une question vocale spontanée.
+    background: bool,
+    blocked: AtomicBool,
 }
 
 impl Ctx {
     pub fn new(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
-        Self { cancel, confirm, granted: AtomicBool::new(false) }
+        Self { cancel, confirm, granted: AtomicBool::new(false), background: false, blocked: AtomicBool::new(false) }
+    }
+
+    pub(crate) fn background(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
+        Self { background: true, ..Self::new(cancel, confirm) }
+    }
+
+    pub(crate) fn blocked(&self) -> bool {
+        self.blocked.load(Ordering::Relaxed)
     }
 
     /// Demande une confirmation, sauf si elle a déjà été donnée pour cette tâche.
     pub async fn confirm(&self, spoken: &str, shown: &str) -> bool {
+        if self.background {
+            self.blocked.store(true, Ordering::Relaxed);
+            return false;
+        }
         if self.granted.load(Ordering::Relaxed) {
             return true;
         }
@@ -52,6 +68,15 @@ pub struct Registry {
     files: files::Files,
     mcp: mcp::Hub,
     log_path: std::path::PathBuf,
+    /// Réveil des rappels d'agenda après une écriture réussie du modèle.
+    agenda_wake: Arc<crate::agenda_watch::Wake>,
+}
+
+/// Date, jour de semaine, heure et décalage UTC de Windows, sans ambiguïté,
+/// pour le prompt et `get_time`.
+/// Ex. : `vendredi 11 décembre 2026, 09:05 (2026-12-11T09:05:00+01:00, UTC+01:00)`.
+pub(crate) fn local_time() -> String {
+    heure::local_time()
 }
 
 pub fn schema(name: &str, description: &str, parameters: Value) -> Value {
@@ -65,7 +90,7 @@ impl Registry {
         let (mcp, errors) = mcp::Hub::connect(&cfg.mcp).await;
         let mut schemas = vec![schema(
             "get_time",
-            "Renvoie la date et l'heure locales.",
+            "Renvoie la date, le jour de la semaine, l'heure locale et le décalage UTC en vigueur.",
             json!({ "type": "object", "properties": {} }),
         )];
         schemas.push(schema(
@@ -88,7 +113,7 @@ impl Registry {
         schemas.push(shell::spec());
         schemas.extend(mcp.schemas());
         let files = files::Files::new(&cfg.files);
-        (Self { schemas, desktop, files, mcp, log_path }, errors)
+        (Self { schemas, desktop, files, mcp, log_path, agenda_wake: Arc::default() }, errors)
     }
 
     pub fn schemas(&self) -> &[Value] {
@@ -101,6 +126,18 @@ impl Registry {
         self.desktop.release();
     }
 
+    /// Lecture seule de l'agenda pour les rappels autonomes : réponse JSON
+    /// entière de l'unique `agenda_lire` (24 h, 100 max, moins de 30 s).
+    /// Ne passe ni par le modèle ni par le journal.
+    pub async fn agenda_read(&self) -> Result<String> {
+        self.mcp.agenda_read().await
+    }
+
+    /// Réveil partagé avec `agenda_watch::run`.
+    pub(crate) fn agenda_wake(&self) -> Arc<crate::agenda_watch::Wake> {
+        self.agenda_wake.clone()
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.schemas
             .iter()
@@ -110,7 +147,7 @@ impl Registry {
 
     pub async fn execute(&self, name: &str, args: Value, ctx: &Ctx) -> Result<Output> {
         match name {
-            "get_time" => Ok(Output::Text(chrono::Local::now().format("%A %d/%m/%Y %H:%M").to_string())),
+            "get_time" => Ok(Output::Text(local_time())),
             "settings_reload" => {
                 let text = std::fs::read_to_string(crate::config::path())?;
                 let cfg = Config::parse(&text).map_err(|e| anyhow::anyhow!("fichier de réglages invalide, rien n'est rechargé : {e}"))?;
@@ -133,9 +170,26 @@ impl Registry {
             }
             n if n.starts_with("file_") => self.files.execute(name, &args, ctx).await.map(Output::Text),
             "shell" => shell::execute(&self.files, &args, ctx).await.map(Output::Text),
-            n if self.mcp.has(n) => self.mcp.call(n, args).await.map(Output::Text),
+            n if self.mcp.has(n) => {
+                // Garde horaire : un décalage incohérent est refusé avant
+                // envoi, le modèle corrige et refait l'appel lui-même.
+                if heure::guarded(n) {
+                    heure::check_agenda(&args).map_err(anyhow::Error::msg)?;
+                }
+                let result = self.mcp.call(n, args).await;
+                after_mcp_call(&self.mcp, &self.agenda_wake, n, result.is_ok());
+                result.map(Output::Text)
+            }
             other => bail!("outil inconnu : {other}"),
         }
+    }
+}
+
+/// Après un appel MCP : une écriture d'agenda réussie réveille les rappels
+/// (sans effet s'ils sont désactivés). Ni lecture ni nouvel appel ici.
+fn after_mcp_call(mcp: &mcp::Hub, wake: &crate::agenda_watch::Wake, name: &str, ok: bool) {
+    if ok && mcp.is_agenda_write(name) {
+        wake.signal();
     }
 }
 
@@ -176,6 +230,33 @@ mod tests {
         // Une nouvelle tâche redemande.
         let next = Ctx::new(Arc::new(AtomicBool::new(false)), confirm);
         assert!(tokio::time::timeout(std::time::Duration::from_millis(200), next.confirm("Supprimer c ?", "c")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn background_cannot_speak_or_obtain_a_grant() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let voice = Arc::new(crate::voice::Voice::new(Default::default(), 48000, tokio::runtime::Handle::current()));
+        let confirm = Arc::new(Confirm::new(voice, crate::hud::Handle::new(tx)));
+        let ctx = Ctx::background(Arc::new(AtomicBool::new(false)), confirm.clone());
+        let answer = tokio::time::timeout(std::time::Duration::from_millis(100), ctx.confirm("Accès ?", "Accès ?")).await.unwrap();
+        assert!(!answer && ctx.blocked() && !confirm.is_pending());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_successful_agenda_write_signals_an_active_watcher() {
+        let hub = mcp::tests::hub(&[("agenda", "agenda_creer", "", false), ("agenda", "agenda_lire", "", true), ("fs", "write_file", "", false)]);
+        let wake = crate::agenda_watch::Wake::default();
+        // Aucun moteur actif (rappels désactivés) : rien, même après création.
+        after_mcp_call(&hub, &wake, "agenda__agenda_creer", true);
+        assert!(!wake.test_take());
+        let _active = wake.test_enter();
+        for (name, ok) in [("agenda__agenda_lire", true), ("fs__write_file", true), ("agenda__agenda_creer", false), ("get_time", true)] {
+            after_mcp_call(&hub, &wake, name, ok);
+            assert!(!wake.test_take(), "{name}");
+        }
+        after_mcp_call(&hub, &wake, "agenda__agenda_creer", true);
+        assert!(wake.test_take() && !wake.test_take());
     }
 
     #[test]

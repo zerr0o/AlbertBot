@@ -7,6 +7,7 @@ use crate::secrets;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::{switch::Switch, Sizable as _};
 
 /// Entrée du gestionnaire d'identifiants qui porte la clé du service de voix.
 const SECRET: &str = "voice";
@@ -18,6 +19,7 @@ const PRESETS: [(&str, &str, &str, &str, &str); 2] = [
 ];
 
 pub struct Voice {
+    pub(super) speaker: std::sync::Arc<crate::voice::Voice>,
     url: Entity<InputState>,
     model: Entity<InputState>,
     voice: Entity<InputState>,
@@ -30,9 +32,16 @@ pub struct Voice {
     voices: Vec<String>,
 }
 
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.speaker.stop_preview();
+    }
+}
+
 impl Voice {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
         Self {
+            speaker: cx.global::<super::Speaker>().0.clone(),
             url: field(window, cx, "https://api.openai.com/v1", line, |s, v| s.cfg.voice.api_base_url = v.trim().to_string()),
             model: field(window, cx, "gpt-4o-mini-tts", line, |s, v| s.cfg.voice.api_model = v.trim().to_string()),
             voice: field(window, cx, "alloy", line, |s, v| s.cfg.voice.api_voice = v.trim().to_string()),
@@ -100,11 +109,51 @@ fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Contex
     set(&s.voice.key, "", window, cx);
 }
 
+fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
+    let speed = v.speed_for(&v.provider);
+    let about = if v.provider == "api" {
+        "À 1,00×, aucun paramètre n'est envoyé. Les autres vitesses nécessitent un service compatible avec speed."
+    } else {
+        "Débit mémorisé pour ce moteur, de 0,80× à 1,25×. Un clic change la vitesse de 0,05×."
+    };
+    let button = |id: &'static str, text: &'static str, step: i16| {
+        ui::button(id, text, Kind::Secondary).on_click(cx.listener(move |this, _, _, cx| {
+            this.cfg.voice.adjust_speed(step);
+            cx.notify();
+        }))
+    };
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(button("speed-down", "−", -5))
+        .child(ui::mono(format!("{speed:.2}×").replace('.', ",")))
+        .child(button("speed-up", "+", 5))
+        .child(ui::button("speed-reset", "Par défaut", Kind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+            let v = &mut this.cfg.voice;
+            v.speed_percent.remove(&v.provider);
+            cx.notify();
+        })));
+    div()
+        .child(ui::setting_row("Vitesse de parole", about, controls))
+        .child(ui::setting_row(
+            "Phrasé naturel",
+            "Garde les phrases ensemble pour préserver l’intonation. Le premier mot peut arriver un peu plus tard.",
+            Switch::new("natural-phrasing").small().checked(v.natural_phrasing).on_click(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.cfg.voice.natural_phrasing = *checked;
+                    cx.notify();
+                },
+            )),
+        ))
+}
+
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let current = s.cfg.voice.provider.as_str();
     let options = crate::tts::ENGINES.iter().copied().chain([("api", "Service en ligne")]);
     let engine = ui::segmented(options.map(|(value, text)| {
         ui::segment(SharedString::from(format!("engine-{value}")), text, current == value).on_click(cx.listener(move |this, _, _, cx| {
+            this.voice.speaker.stop_preview();
             this.cfg.voice.provider = value.to_string();
             reload(this);
             if let Some(v) = keep(&this.cfg.voice.voice, &this.voice.voices) {
@@ -114,14 +163,18 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         }))
     }));
     div()
-        .child(ui::page_title("Voix", "Moteur · voix · service en ligne"))
-        .child(ui::setting_row("Moteur", "Synthèse vocale des réponses d'AlbertBot.", engine))
+        .child(ui::page_title("Voix", "Moteur · débit · phrasé · voix"))
+        .child(ui::section("Moteur", None).child(engine.w_full().flex_wrap()))
+        .child(delivery(&s.cfg.voice, cx))
         .child(if current == "api" { render_api(s, cx) } else { render_local(s, cx) })
 }
 
 fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let voices = &s.voice.voices;
-    ui::section("Voix", Some(about(&s.cfg.voice.provider))).child(
+    let status = s.voice.speaker.preview_status();
+    ui::section("Voix", Some(about(&s.cfg.voice.provider)))
+        .when_some(status.as_ref().err(), |d, err| d.child(ui::status(RED, err.clone())))
+        .child(
         div()
             .flex()
             .flex_col()
@@ -138,12 +191,31 @@ fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
             })
             .children(voices.iter().map(|name| {
                 let pick = name.clone();
-                ui::list_row(SharedString::from(format!("v-{name}")), *name == s.cfg.voice.voice)
+                let test = name.clone();
+                let active = matches!(&status, Ok(Some((engine, voice))) if engine == &s.cfg.voice.provider && voice == name);
+                // Deux cibles sœurs : tester une voix ne la sélectionne jamais.
+                let row = ui::list_row(SharedString::from(format!("v-{name}")), *name == s.cfg.voice.voice)
+                    .flex_1().min_w(px(0.))
                     .child(ui::mono(name.clone()).truncate())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cfg.voice.voice = pick.clone();
                         cx.notify();
-                    }))
+                    }));
+                let button = ui::button(
+                    SharedString::from(format!("test-{name}")),
+                    if active { "Arrêter" } else { "Tester" },
+                    if active { Kind::Primary } else { Kind::Secondary },
+                )
+                .w(px(90.)).h(px(28.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if active {
+                        this.voice.speaker.stop_preview();
+                    } else {
+                        this.voice.speaker.preview(&this.cfg.voice, &test);
+                    }
+                    cx.notify();
+                }));
+                div().flex().items_center().gap(px(12.)).child(row).child(button)
             })),
     )
 }

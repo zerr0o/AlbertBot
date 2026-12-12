@@ -16,8 +16,13 @@ pub struct Skill {
 fn description(text: &str) -> String {
     let mut lines = text.lines();
     if lines.next().map(str::trim) == Some("---") {
-        for line in lines.by_ref().take_while(|l| l.trim() != "---") {
+        while let Some(line) = lines.next() {
+            if line.trim() == "---" { break; }
             if let Some(d) = line.trim().strip_prefix("description:") {
+                if matches!(d.trim(), ">" | "|" | ">-" | "|-") {
+                    return lines.take_while(|s| s.starts_with(' ')).map(str::trim).collect::<Vec<_>>().join(" ")
+                        .chars().take(400).collect();
+                }
                 return d.trim().trim_matches('"').to_string();
             }
         }
@@ -40,7 +45,10 @@ pub fn list(dir: &Path) -> Vec<Skill> {
         .filter_map(|entry| {
             let p = entry.path();
             let (name, path) = if p.is_dir() {
-                (entry.file_name().to_string_lossy().to_string(), p.join("SKILL.md"))
+                let name = entry.file_name().to_string_lossy().to_string();
+                let manifest = p.join("SKILL.md");
+                let path = if manifest.is_file() { manifest } else { p.join(format!("{name}.md")) };
+                (name, path)
             } else {
                 (p.file_stem()?.to_string_lossy().to_string(), p.extension().is_some_and(|e| e == "md").then_some(p)?)
             };
@@ -85,8 +93,11 @@ mod tests {
         std::fs::write(dir.join("bureau.md"), "# Bureau\nRange le bureau.").unwrap();
         std::fs::write(dir.join("notes.txt"), "ignoré").unwrap();
         std::fs::create_dir_all(dir.join("vide")).unwrap();
+        std::fs::create_dir_all(dir.join("ponytail")).unwrap();
+        std::fs::write(dir.join("ponytail/ponytail.md"), "---\ndescription: >\n  Le plus simple\n  possible.\n---").unwrap();
         let found = list(&dir);
-        assert_eq!(found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["bureau", "photos"]);
+        assert_eq!(found[2].description, "Le plus simple possible.");
+        assert_eq!(found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["bureau", "photos", "ponytail"]);
         assert_eq!(found[1].description, "Trie les photos");
         assert!(prompt(&found, &dir).contains("- photos : Trie les photos"));
         std::fs::remove_dir_all(dir).ok();

@@ -63,7 +63,7 @@ fn color(state: &State) -> u32 {
         State::Done => GREEN,
         State::Failed => RED,
         State::Stopped => FAINT,
-        State::Interrupted => AMBER,
+        State::Interrupted | State::Blocked => AMBER,
     }
 }
 
@@ -91,7 +91,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         None => ui::status(AMBER, format!("Aucun modèle renseigné pour « {name} » (page Modèle).")),
     };
     let effort = ui::segmented(EFFORTS.iter().map(|&(value, text)| {
-        ui::segment(SharedString::from(format!("sub-effort-{text}")), text, s.cfg.subagents.effort == value).on_click(
+        ui::segment(SharedString::from(format!("sub-effort-{text}")), text, s.cfg.subagents.effort == value).flex_grow().on_click(
             cx.listener(move |this, _, _, cx| {
                 this.cfg.subagents.effort = value.to_string();
                 cx.notify();
@@ -105,11 +105,10 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             "L'agent principal délègue le développement et les tâches longues à des sous-agents. Ils travaillent en arrière-plan avec les fichiers, le shell et les serveurs MCP, sans piloter l'écran, puis lui rendent compte. Gardez un modèle rapide pour la voix et choisissez ici un modèle plus fort.",
         ).pb(px(18.)))
         .child(ui::section("Fournisseur", Some("Fournisseurs déclarés sur la page Modèle.")).child(provider).child(model))
-        .child(ui::setting_row(
+        .child(ui::section(
             "Effort de raisonnement par défaut",
-            "L'agent principal peut en choisir un autre par tâche. Non envoyé : le fournisseur garde son réglage.",
-            effort,
-        ))
+            Some("L’agent vocal peut choisir un autre niveau par tâche. « Non envoyé » laisse le fournisseur décider."),
+        ).child(effort.w_full().flex_wrap()))
         .child(ui::setting_row(
             "Sous-agents en parallèle",
             "Au-delà, l'agent principal doit attendre la fin de l'un d'eux.",

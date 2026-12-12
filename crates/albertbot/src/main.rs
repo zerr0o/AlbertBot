@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
 
     hud::spawn_tray(app_tx);
     // Bloque le thread principal jusqu'à « Quitter ».
-    hud::run(app_rx);
+    hud::run(app_rx, voice);
 
     lat.event("app_exit", json!({}));
     Ok(())

@@ -20,6 +20,8 @@ pub struct Kokoro {
     styles: Vec<f32>,
     /// Voix espeak-ng de la langue, déduite du nom de la voix.
     language: &'static str,
+    /// Entrée `speed` du modèle : 1,0 = vitesse de la voix.
+    speed: f32,
 }
 
 /// Langue d'une voix Kokoro, donnée par sa première lettre (`ff_siwis` = français).
@@ -39,7 +41,7 @@ fn token_ids(vocab: &HashMap<char, i64>, phonemes: &str) -> Vec<i64> {
 }
 
 impl Kokoro {
-    pub fn load(voice: &str) -> Result<Self> {
+    pub fn load(voice: &str, speed: f32) -> Result<Self> {
         let dir = super::dir("kokoro");
         let tokenizer: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join("tokenizer.json")).context("models/kokoro/tokenizer.json illisible")?,
@@ -53,7 +55,7 @@ impl Kokoro {
         let bytes = std::fs::read(dir.join("voices").join(format!("{voice}.bin"))).with_context(|| format!("voix Kokoro {voice} introuvable"))?;
         let styles = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let session = Session::builder(&crate::stt::onnx()?)?.commit_from_file(dir.join("model.onnx")).context("chargement de models/kokoro/model.onnx")?;
-        Ok(Self { session, vocab, styles, language: language(voice) })
+        Ok(Self { session, vocab, styles, language: language(voice), speed })
     }
 }
 
@@ -71,7 +73,7 @@ impl Synth for Kokoro {
         let outputs = self.session.run(ort::inputs![
             "input_ids" => Tensor::<i64>::from_array(([1, n], ids.into_boxed_slice()))?,
             "style" => Tensor::<f32>::from_array(([1, STYLE_DIM], style.into_boxed_slice()))?,
-            "speed" => Tensor::<f32>::from_array(([1], vec![1.0f32].into_boxed_slice()))?,
+            "speed" => Tensor::<f32>::from_array(([1], vec![self.speed].into_boxed_slice()))?,
         ])?;
         let (_, audio) = outputs[0].try_extract_tensor::<f32>()?;
         Ok((audio.to_vec(), SAMPLE_RATE))
@@ -98,6 +100,6 @@ mod tests {
     #[test]
     #[ignore = "charge le modèle de voix de la machine"]
     fn kokoro_live() {
-        super::super::round_trip(&mut Kokoro::load("ff_siwis").unwrap());
+        super::super::round_trip(&mut Kokoro::load("ff_siwis", 1.0).unwrap());
     }
 }

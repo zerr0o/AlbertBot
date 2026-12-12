@@ -52,17 +52,20 @@ fn phoneme_ids(map: &HashMap<String, Vec<i64>>, phonemes: &str) -> Vec<i64> {
 pub struct Piper {
     session: Session,
     config: Config,
+    /// Multiplicateur de vitesse : divise `length_scale` (durée des phonèmes).
+    speed: f32,
 }
 
 impl Piper {
     /// Charge `models/piper/<voice>.onnx` et son fichier `.onnx.json`.
-    pub fn load(voice: &str) -> Result<Self> {
+    /// `speed` : 1,0 = vitesse de la voix ; 1,2 = 20 % plus rapide.
+    pub fn load(voice: &str, speed: f32) -> Result<Self> {
         let onnx = &super::dir("piper").join(format!("{voice}.onnx"));
         let json = onnx.with_extension("onnx.json");
         let config = serde_json::from_str(&std::fs::read_to_string(&json).with_context(|| format!("{} illisible", json.display()))?)
             .context("réglages de la voix invalides")?;
         let session = Session::builder(&crate::stt::onnx()?)?.commit_from_file(onnx).with_context(|| format!("chargement de {}", onnx.display()))?;
-        Ok(Self { session, config })
+        Ok(Self { session, config, speed })
     }
 }
 
@@ -76,7 +79,7 @@ impl Synth for Piper {
         let inf = &self.config.inference;
         let input = Tensor::<i64>::from_array(([1, n], ids.into_boxed_slice()))?;
         let lengths = Tensor::<i64>::from_array(([1], vec![n as i64].into_boxed_slice()))?;
-        let scales = Tensor::<f32>::from_array(([3], vec![inf.noise_scale, inf.length_scale, inf.noise_w].into_boxed_slice()))?;
+        let scales = Tensor::<f32>::from_array(([3], vec![inf.noise_scale, inf.length_scale / self.speed, inf.noise_w].into_boxed_slice()))?;
         let outputs = if self.config.num_speakers > 1 {
             let speaker = Tensor::<i64>::from_array(([1], vec![0i64].into_boxed_slice()))?;
             self.session.run(ort::inputs![input, lengths, scales, speaker])?
@@ -107,6 +110,6 @@ mod tests {
     #[test]
     #[ignore = "charge le modèle de voix de la machine"]
     fn piper_live() {
-        super::super::round_trip(&mut Piper::load("fr_FR-siwis-medium").unwrap());
+        super::super::round_trip(&mut Piper::load("fr_FR-siwis-medium", 1.0).unwrap());
     }
 }

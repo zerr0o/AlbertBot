@@ -19,7 +19,10 @@ const PRESETS: [(&str, &str, &str, &str); 6] = [
     ("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
 ];
 
-pub const EFFORTS: [(&str, &str); 4] = [("", "Non envoyé"), ("low", "low"), ("medium", "medium"), ("high", "high")];
+/// `none` coupe le raisonnement (réponse vocale la plus rapide) sur les modèles
+/// qui l'acceptent ; il n'est jamais choisi d'office.
+pub const EFFORTS: [(&str, &str); 5] =
+    [("", "Non envoyé"), ("none", "none"), ("low", "low"), ("medium", "medium"), ("high", "high")];
 
 pub enum Lookup {
     Idle,
@@ -249,7 +252,7 @@ pub fn render(s: &Settings, _window: &mut Window, cx: &mut Context<Settings>) ->
     };
 
     let effort = ui::segmented(EFFORTS.iter().map(|&(value, text)| {
-        ui::segment(SharedString::from(format!("effort-{text}")), text, s.cfg.brain.effort == value).on_click(
+        ui::segment(SharedString::from(format!("effort-{text}")), text, s.cfg.brain.effort == value).flex_grow().on_click(
             cx.listener(move |this, _, _, cx| {
                 this.cfg.brain.effort = value.to_string();
                 cx.notify();
@@ -270,11 +273,10 @@ pub fn render(s: &Settings, _window: &mut Window, cx: &mut Context<Settings>) ->
                 .child(div().flex_1().min_w(px(0.)).child(detail)),
         )
         .child(
-            ui::setting_row(
+            ui::section(
                 "Effort de raisonnement",
-                "Valeur de reasoning_effort. Non envoyé : le fournisseur garde son réglage.",
-                effort,
-            ),
+                Some("« Non envoyé » laisse le fournisseur décider. « none » désactive le raisonnement si le modèle le permet."),
+            ).child(effort.w_full().flex_wrap()),
         )
 }
 

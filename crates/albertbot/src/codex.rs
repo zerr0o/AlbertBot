@@ -2,11 +2,11 @@
 //! `codex login` a rangés dans `~/.codex/auth.json` et l'API « Responses » du
 //! service Codex. Le format diffère de l'API Chat Completions : ce module
 //! traduit dans les deux sens.
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-use crate::llm::{Reply, ToolCall};
+use crate::llm::{ProviderError, Reply, ToolCall};
 
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -33,13 +33,14 @@ pub struct Auth {
 /// Relit le fichier à chaque appel : Codex renouvelle lui-même ses jetons.
 pub fn auth() -> Result<Auth> {
     let path = auth_path();
+    let auth_err = |m: String| anyhow::Error::from(ProviderError::new("auth", None, m));
     let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("{} illisible : lancez `codex login` avec votre compte ChatGPT", path.display()))?;
-    let v: Value = serde_json::from_str(&text).context("auth.json de Codex invalide")?;
+        .map_err(|_| auth_err(format!("{} illisible : lancez `codex login` avec votre compte ChatGPT", path.display())))?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| auth_err("auth.json de Codex invalide".into()))?;
     let token = |k: &str| v["tokens"][k].as_str().map(str::to_string).filter(|s| !s.is_empty());
     match (token("access_token"), token("account_id")) {
         (Some(access_token), Some(account_id)) => Ok(Auth { access_token, account_id }),
-        _ => bail!("Codex n'est pas connecté avec un compte ChatGPT : lancez `codex login`"),
+        _ => Err(auth_err("Codex n'est pas connecté avec un compte ChatGPT : lancez `codex login`".into())),
     }
 }
 
@@ -48,8 +49,14 @@ pub fn auth() -> Result<Auth> {
 /// sinon Codex lui-même serait déconnecté.
 pub async fn refresh(http: &reqwest::Client) -> Result<Auth> {
     let path = auth_path();
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
-    let refresh_token = v["tokens"]["refresh_token"].as_str().context("pas de jeton de renouvellement")?.to_string();
+    let mut v: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or_else(|| ProviderError::new("auth", None, "auth.json de Codex illisible : relancez `codex login`"))?;
+    let refresh_token = v["tokens"]["refresh_token"]
+        .as_str()
+        .ok_or_else(|| ProviderError::new("auth", None, "pas de jeton de renouvellement : relancez `codex login`"))?
+        .to_string();
     let resp = http
         .post(TOKEN_URL)
         .json(&json!({
@@ -61,7 +68,10 @@ pub async fn refresh(http: &reqwest::Client) -> Result<Auth> {
         .send()
         .await?;
     if !resp.status().is_success() {
-        bail!("connexion ChatGPT expirée (HTTP {}) : relancez `codex login`", resp.status());
+        let status = resp.status().as_u16();
+        // Un 5xx du serveur d'identité reste une panne, pas une déconnexion.
+        let code = if status >= 500 { "server_error" } else { "auth" };
+        return Err(ProviderError::new(code, Some(status), "renouvellement du jeton ChatGPT refusé : relancez `codex login`").into());
     }
     let fresh: Value = resp.json().await?;
     for key in ["id_token", "access_token", "refresh_token"] {
@@ -159,7 +169,8 @@ pub fn request_body(model: &str, effort: &str, session_id: &str, messages: &[Val
 #[derive(Default)]
 pub struct Parser {
     reply: Reply,
-    pub error: Option<String>,
+    completed: bool,
+    error: Option<ProviderError>,
 }
 
 impl Parser {
@@ -180,12 +191,30 @@ impl Parser {
                 self.reply.calls.push(ToolCall { id: field("call_id"), name: field("name"), arguments: field("arguments") });
             }
             Some("response.completed") => {
+                self.completed = true;
                 self.reply.prompt_tokens = v["response"]["usage"]["input_tokens"].as_u64();
                 return true;
             }
+            Some("response.incomplete") => {
+                // Réponse tronquée : ses appels d'outils ne doivent pas être exécutés.
+                let reason = v["response"]["incomplete_details"]["reason"].as_str().unwrap_or_default();
+                let reason: String = reason.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
+                let code = match reason.as_str() {
+                    "max_output_tokens" => "max_output_tokens",
+                    "content_filter" => "content_filter",
+                    _ => "incomplete",
+                };
+                let detail = if reason.is_empty() { "response.incomplete".to_string() } else { format!("response.incomplete reason={reason}") };
+                self.error = Some(ProviderError::new(code, None, detail));
+                return true;
+            }
             Some("response.failed") | Some("error") => {
-                let message = v["response"]["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or("erreur du service");
-                self.error = Some(message.to_string());
+                let has_error = v["response"]["error"].is_object() || !v["error"].is_null() || !v["code"].is_null() || !v["message"].is_null();
+                self.error = Some(if has_error {
+                    ProviderError::from_value(None, &v)
+                } else {
+                    ProviderError::new("provider_error", None, format!("{} sans détail", v["type"].as_str().unwrap_or_default()))
+                });
                 return true;
             }
             _ => {}
@@ -195,7 +224,10 @@ impl Parser {
 
     pub fn finish(self) -> Result<Reply> {
         match self.error {
-            Some(e) => bail!("ChatGPT : {e}"),
+            Some(e) => Err(e.into()),
+            None if !self.completed => {
+                Err(ProviderError::new("stream_interrupted", None, "flux ChatGPT interrompu avant la fin").into())
+            }
             None => Ok(self.reply),
         }
     }
@@ -204,6 +236,13 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_response_cannot_execute_an_incomplete_tool_batch() {
+        let mut p = Parser::default();
+        p.line(r#"data: {"type":"response.output_item.done","item":{"type":"function_call","name":"file_write"}}"#, &mut |_| {});
+        assert!(p.finish().is_err());
+    }
 
     #[test]
     fn conversation_is_translated_to_responses_items() {
@@ -243,6 +282,37 @@ mod tests {
         let mut failed = Parser::default();
         assert!(failed.line(r#"data: {"type":"response.failed","response":{"error":{"message":"quota"}}}"#, &mut |_: &str| {}));
         assert!(failed.finish().unwrap_err().to_string().contains("quota"));
+    }
+
+    fn ends_with(line: &str) -> crate::llm::Failure {
+        let mut p = Parser::default();
+        p.line(r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"file_write","arguments":"{}"}}"#, &mut |_| {});
+        assert!(p.line(line, &mut |_| {}), "{line}");
+        crate::llm::failure(&p.finish().unwrap_err())
+    }
+
+    #[test]
+    fn stream_errors_are_categorised_and_reject_the_calls() {
+        let f = ends_with(r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#);
+        assert_eq!((f.code, f.retry), ("max_output_tokens", false));
+        assert_eq!(ends_with(r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#).code, "content_filter");
+        let f = ends_with(r#"data: {"type":"response.incomplete","response":{}}"#);
+        assert_eq!((f.code, f.retry), ("incomplete", true));
+        assert_eq!(
+            ends_with(r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}}"#).code,
+            "context_length_exceeded"
+        );
+        assert_eq!(ends_with(r#"data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"x"}}}"#).code, "server_error");
+        assert_eq!(ends_with(r#"data: {"type":"error","code":"rate_limit_exceeded","message":"slow down"}"#).code, "rate_limit");
+        assert_eq!(ends_with(r#"data: {"type":"error","error":{"type":"usage_limit_reached","message":"limit"}}"#).code, "quota");
+        // Ni message ni code : catégorie générique, sans texte inventé.
+        assert_eq!(ends_with(r#"data: {"type":"response.failed","response":{"status":"failed"}}"#).code, "provider_error");
+        assert_eq!(ends_with(r#"data: {"type":"error"}"#).code, "provider_error");
+
+        let mut cut = Parser::default();
+        cut.line(r#"data: {"type":"response.output_text.delta","delta":"Bon"}"#, &mut |_| {});
+        let f = crate::llm::failure(&cut.finish().unwrap_err());
+        assert_eq!((f.code, f.retry), ("stream_interrupted", true));
     }
 
     #[test]

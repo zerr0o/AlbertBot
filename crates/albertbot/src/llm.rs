@@ -67,6 +67,19 @@ impl Client {
         })
     }
 
+    /// Une interruption du fournisseur n'implique pas de relancer les outils :
+    /// seul l'appel modèle en cours est réessayé, avant toute exécution locale.
+    pub async fn background(&self, messages: &[Value], tools: &[Value]) -> Result<Reply> {
+        let result = self.stream(messages, tools, |_| {}).await;
+        let retry = match &result {
+            Ok(r) => r.calls.is_empty() && r.content.trim().is_empty(),
+            Err(e) => transient(e),
+        };
+        if !retry { return result; }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.stream(messages, tools, |_| {}).await
+    }
+
     /// Envoie `messages` et lit la réponse en flux. `on_text` reçoit chaque
     /// fragment de texte dès son arrivée.
     pub async fn stream(&self, messages: &[Value], tools: &[Value], mut on_text: impl FnMut(&str)) -> Result<Reply> {
@@ -110,16 +123,241 @@ impl Client {
         let resp = req.send().await.context("requête au fournisseur")?;
         let mut sse = SseParser::default();
         read_sse(resp, |line| sse.line(line, &mut on_text)).await?;
-        Ok(sse.finish())
+        sse.finish()
     }
 }
 
+fn transient(e: &anyhow::Error) -> bool {
+    failure(e).retry
+}
+
+// ------------------------------------------------------------------ erreurs
+
+/// Erreur du fournisseur, déjà catégorisée. `code` est l'une des clés de
+/// [`failure`] ; `detail` (code, type et début du message du fournisseur)
+/// ne sert qu'aux journaux : il n'est jamais prononcé.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderError {
+    pub code: &'static str,
+    pub status: Option<u16>,
+    pub detail: String,
+}
+
+impl ProviderError {
+    pub fn new(code: &'static str, status: Option<u16>, detail: impl Into<String>) -> Self {
+        Self { code, status, detail: clean(&detail.into()) }
+    }
+
+    /// Corps d'une réponse HTTP en échec (JSON OpenAI, `{"detail":…}` ou texte).
+    pub fn from_body(status: Option<u16>, body: &str) -> Self {
+        match serde_json::from_str::<Value>(body.trim()) {
+            Ok(v) if v.is_object() => Self::from_value(status, &v),
+            _ => Self::from_parts(status, "", body),
+        }
+    }
+
+    /// Objet d'erreur OpenAI, sous toutes ses formes rencontrées :
+    /// `{"error":{…}}`, `{"response":{"error":{…}}}`, événement SSE à plat
+    /// (`{"type":"error","code":…,"message":…}`), `{"error":"texte"}`,
+    /// `{"detail":…}`, et un JSON d'erreur glissé dans le message (proxys).
+    pub fn from_value(status: Option<u16>, v: &Value) -> Self {
+        Self::from_value_depth(status, v, 0)
+    }
+
+    fn from_value_depth(status: Option<u16>, v: &Value, depth: u8) -> Self {
+        let obj = [&v["error"], &v["response"]["error"]].into_iter().find(|e| e.is_object()).unwrap_or(v);
+        let status = status.or_else(|| obj["status"].as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| *s >= 400));
+        let text = |x: &Value| match x {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        let mut ids = Vec::new();
+        for k in ["code", "type", "status"] {
+            let s = text(&obj[k]);
+            if !s.is_empty() && s != "error" && !s.starts_with("response.") {
+                ids.push(format!("{k}={s}"));
+            }
+        }
+        // `param` n'entre pas dans la catégorie (ex. param=max_output_tokens
+        // sur une requête invalide) : il va seulement dans le détail.
+        let param = text(&obj["param"]);
+        let message = [&obj["message"], &v["error"], &v["detail"], &obj["detail"]["message"], &v["message"]]
+            .into_iter()
+            .map(text)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        // Erreur imbriquée dans le texte du message : on lit la plus profonde.
+        if depth < 3 {
+            if let Some(inner) = message.find('{').and_then(|i| serde_json::from_str::<Value>(&message[i..]).ok()) {
+                if inner.is_object() && (inner.get("error").is_some() || inner.get("code").is_some()) {
+                    let deep = Self::from_value_depth(status, &inner, depth + 1);
+                    if deep.code != "provider_error" {
+                        return deep;
+                    }
+                }
+            }
+        }
+        let code = classify(status, &ids.join(" ").to_lowercase(), &message.to_lowercase());
+        if !param.is_empty() {
+            ids.push(format!("param={param}"));
+        }
+        Self::new(code, status, join_detail(&ids.join(" "), &message))
+    }
+
+    fn from_parts(status: Option<u16>, ids: &str, message: &str) -> Self {
+        Self::new(classify(status, &ids.to_lowercase(), &message.to_lowercase()), status, join_detail(ids, message))
+    }
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fournisseur : {}", self.code)?;
+        if let Some(s) = self.status {
+            write!(f, " (HTTP {s})")?;
+        }
+        if !self.detail.is_empty() {
+            write!(f, " — {}", self.detail)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+fn join_detail(ids: &str, message: &str) -> String {
+    match (ids.is_empty(), message.trim().is_empty()) {
+        (true, _) => message.to_string(),
+        (false, true) => ids.to_string(),
+        (false, false) => format!("{ids} : {message}"),
+    }
+}
+
+/// Texte d'erreur sur une ligne, borné pour les journaux.
+fn clean(s: &str) -> String {
+    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = one_line.chars().filter(|c| !c.is_control()).take(240).collect();
+    if one_line.chars().count() > 240 {
+        out.push('…');
+    }
+    out
+}
+
+/// Catégorie normalisée à partir du statut HTTP, des identifiants du
+/// fournisseur (`code=… type=…`) et, pour le contexte seulement, du message.
+fn classify(status: Option<u16>, ids: &str, msg: &str) -> &'static str {
+    let has = |keys: &[&str]| keys.iter().any(|k| ids.contains(k));
+    if has(&["context_length", "context_window", "too_many_tokens", "max_tokens_exceeded"])
+        || ["maximum context length", "context window", "context_length_exceeded", "prompt is too long", "input is too long"]
+            .iter()
+            .any(|k| msg.contains(k))
+        || status == Some(413)
+    {
+        "context_length_exceeded"
+    } else if has(&["max_output_tokens"]) {
+        "max_output_tokens"
+    } else if has(&["content_filter", "content_policy", "safety", "moderation"]) {
+        "content_filter"
+    } else if has(&["insufficient_quota", "usage_limit", "usage_not_included", "billing", "quota"]) {
+        "quota"
+    } else if has(&["rate_limit", "too_many_requests"]) || status == Some(429) {
+        "rate_limit"
+    } else if has(&["invalid_api_key", "unauthorized", "authentication", "permission", "forbidden", "token_expired"])
+        || matches!(status, Some(401 | 403))
+    {
+        "auth"
+    } else if has(&["timeout", "timed_out"]) || matches!(status, Some(408 | 504)) {
+        "timeout"
+    } else if has(&["server_error", "overloaded", "internal", "unavailable", "server_is_overloaded", "slow_down"])
+        || status.is_some_and(|s| s >= 500)
+    {
+        "server_error"
+    } else if has(&["model_not_found", "unsupported_model"]) || status == Some(404) {
+        "model_not_found"
+    } else if has(&["invalid_request", "invalid_prompt", "invalid_value", "invalid_type", "bad_request"])
+        || status.is_some_and(|s| (400..500).contains(&s))
+    {
+        "invalid_request"
+    } else {
+        "provider_error"
+    }
+}
+
+/// Échec d'un appel modèle, réduit à une catégorie stable. Ne contient aucun
+/// texte venu du fournisseur ni de la conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// Clé normalisée, en anglais : voir [`failure`].
+    pub code: &'static str,
+    /// Statut HTTP, s'il y en a un.
+    pub status: Option<u16>,
+    /// Vrai si refaire le même appel a des chances d'aboutir.
+    pub retry: bool,
+    /// Courte phrase française à dire à l'utilisateur.
+    pub spoken: &'static str,
+}
+
+/// Catégorise une erreur d'appel modèle. Clés : `context_length_exceeded`,
+/// `max_output_tokens`, `content_filter`, `quota`, `rate_limit`, `auth`,
+/// `timeout`, `network`, `server_error`, `stream_interrupted`, `incomplete`,
+/// `model_not_found`, `invalid_request`, `provider_error`, `unknown`.
+pub fn failure(e: &anyhow::Error) -> Failure {
+    let (code, status) = if let Some(p) =
+        e.downcast_ref::<ProviderError>().or_else(|| e.chain().find_map(|c| c.downcast_ref::<ProviderError>()))
+    {
+        (p.code, p.status)
+    } else if let Some(r) = e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) {
+        let status = r.status().map(|s| s.as_u16());
+        let code = if r.is_timeout() {
+            "timeout"
+        } else if r.is_connect() {
+            "network"
+        } else if r.is_body() || r.is_decode() {
+            "stream_interrupted"
+        } else if status.is_some() {
+            classify(status, "", "")
+        } else {
+            "network"
+        };
+        (code, status)
+    } else if let Some(io) = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) {
+        use std::io::ErrorKind as K;
+        match io.kind() {
+            K::TimedOut => ("timeout", None),
+            K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof => ("stream_interrupted", None),
+            K::ConnectionRefused | K::NotConnected | K::AddrNotAvailable => ("network", None),
+            _ => ("unknown", None),
+        }
+    } else {
+        ("unknown", None)
+    };
+    let (retry, spoken) = match code {
+        "context_length_exceeded" => (false, "La conversation est trop longue pour le modèle."),
+        "max_output_tokens" => (false, "La réponse du modèle a été coupée, elle était trop longue."),
+        "content_filter" => (false, "Le modèle a refusé de répondre à cette demande."),
+        "quota" => (false, "Le quota du service est épuisé."),
+        "rate_limit" => (true, "Le service est saturé de demandes, réessaie dans un instant."),
+        "auth" => (false, "La connexion au service a expiré, il faut se reconnecter."),
+        "timeout" => (true, "Le service a mis trop de temps à répondre."),
+        "network" => (true, "Je n'arrive pas à joindre le service."),
+        "server_error" => (true, "Le service a un problème de son côté."),
+        "stream_interrupted" => (true, "La réponse du service a été interrompue."),
+        "incomplete" => (true, "La réponse du modèle est incomplète."),
+        "model_not_found" => (false, "Le modèle demandé n'est pas disponible."),
+        "invalid_request" => (false, "Le service a refusé la requête."),
+        "provider_error" => (false, "Le service a renvoyé une erreur."),
+        _ => (false, "Une erreur inattendue est survenue."),
+    };
+    Failure { code, status, retry, spoken }
+}
+
 /// Lit un flux SSE ligne par ligne jusqu'à ce que `on_line` renvoie `true`.
+/// Un statut HTTP en échec devient une [`ProviderError`] lue dans le corps.
 async fn read_sse(resp: reqwest::Response, mut on_line: impl FnMut(&str) -> bool) -> Result<()> {
     if !resp.status().is_success() {
-        let status = resp.status();
-        let text: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
-        bail!("fournisseur : HTTP {status} {text}");
+        let status = resp.status().as_u16();
+        let text: String = resp.text().await.unwrap_or_default().chars().take(16_000).collect();
+        return Err(ProviderError::from_body(Some(status), &text).into());
     }
     let mut stream = resp.bytes_stream();
     // Octets en attente : un caractère UTF-8 peut être coupé entre deux paquets.
@@ -129,8 +367,12 @@ async fn read_sse(resp: reqwest::Response, mut on_line: impl FnMut(&str) -> bool
         let Some(nl) = pending.iter().rposition(|&b| b == b'\n') else { continue };
         let lines: Vec<u8> = pending.drain(..=nl).collect();
         if String::from_utf8_lossy(&lines).lines().any(&mut on_line) {
-            break;
+            return Ok(());
         }
+    }
+    // Dernière ligne sans saut de ligne final (ex. `data: [DONE]`).
+    if !pending.is_empty() {
+        let _ = String::from_utf8_lossy(&pending).lines().any(&mut on_line);
     }
     Ok(())
 }
@@ -142,6 +384,10 @@ struct SseParser {
     content: String,
     calls: Vec<ToolCall>,
     prompt_tokens: Option<u64>,
+    /// `[DONE]` reçu.
+    done: bool,
+    finish_reason: Option<String>,
+    error: Option<ProviderError>,
 }
 
 impl SseParser {
@@ -150,9 +396,18 @@ impl SseParser {
         let Some(data) = line.trim().strip_prefix("data:") else { return false };
         let data = data.trim();
         if data == "[DONE]" {
+            self.done = true;
             return true;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else { return false };
+        // Erreur envoyée dans le flux, après un statut 200.
+        if !v["error"].is_null() {
+            self.error = Some(ProviderError::from_value(None, &v));
+            return true;
+        }
+        if let Some(reason) = v["choices"][0]["finish_reason"].as_str() {
+            self.finish_reason = Some(reason.to_string());
+        }
         if let Some(pt) = v["usage"]["prompt_tokens"].as_u64() {
             self.prompt_tokens = Some(pt);
         }
@@ -183,9 +438,26 @@ impl SseParser {
         false
     }
 
-    fn finish(mut self) -> Reply {
+    /// Refuse une réponse en erreur, tronquée (`length`, filtre) ou dont le
+    /// flux s'est arrêté sans `[DONE]` ni `finish_reason` : ses appels
+    /// d'outils pourraient être incomplets.
+    fn finish(mut self) -> Result<Reply> {
+        if let Some(e) = self.error {
+            return Err(e.into());
+        }
+        let reason = self.finish_reason.as_deref();
+        match reason {
+            None if !self.done => {
+                return Err(ProviderError::new("stream_interrupted", None, "flux interrompu avant la fin").into())
+            }
+            Some("length") => return Err(ProviderError::new("max_output_tokens", None, "finish_reason=length").into()),
+            Some("content_filter") => {
+                return Err(ProviderError::new("content_filter", None, "finish_reason=content_filter").into())
+            }
+            _ => {}
+        }
         self.calls.retain(|c| !c.name.is_empty());
-        Reply { content: self.content, calls: self.calls, prompt_tokens: self.prompt_tokens }
+        Ok(Reply { content: self.content, calls: self.calls, prompt_tokens: self.prompt_tokens })
     }
 }
 
@@ -325,7 +597,7 @@ mod tests {
             assert!(!p.line(line, &mut on));
         }
         assert!(p.line("data: [DONE]", &mut on));
-        let r = p.finish();
+        let r = p.finish().unwrap();
         assert_eq!(heard, "Bonjour");
         assert_eq!(r.content, "Bonjour");
         assert_eq!(r.prompt_tokens, Some(42));
@@ -333,6 +605,97 @@ mod tests {
             r.calls,
             vec![ToolCall { id: "c1".into(), name: "file_read".into(), arguments: r#"{"path":"a"}"#.into() }]
         );
+    }
+
+    fn http(status: u16, body: &str) -> Failure {
+        failure(&anyhow::Error::from(ProviderError::from_body(Some(status), body)))
+    }
+
+    #[test]
+    fn http_errors_are_categorised_with_their_status() {
+        let ctx = http(400, r#"{"error":{"message":"This model's maximum context length is 128000 tokens.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#);
+        assert_eq!((ctx.code, ctx.status, ctx.retry), ("context_length_exceeded", Some(400), false));
+        assert_eq!(http(400, r#"{"error":{"message":"Your input exceeds the context window of this model."}}"#).code, "context_length_exceeded");
+        assert_eq!(http(429, r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}"#).code, "quota");
+        let rl = http(429, r#"{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}"#);
+        assert_eq!((rl.code, rl.retry), ("rate_limit", true));
+        assert_eq!(http(401, r#"{"detail":"Unauthorized"}"#).code, "auth");
+        assert_eq!(http(404, r#"{"error":{"code":"model_not_found","message":"no"}}"#).code, "model_not_found");
+        assert_eq!(http(400, r#"{"error":{"message":"bad","type":"invalid_request_error"}}"#).code, "invalid_request");
+        let s = http(502, "<html>Bad Gateway</html>");
+        assert_eq!((s.code, s.status, s.retry), ("server_error", Some(502), true));
+        assert_eq!(http(504, "").code, "timeout");
+        assert_eq!(http(413, "too large").code, "context_length_exceeded");
+        // `param` va au journal, pas dans la catégorie.
+        let p = ProviderError::from_body(Some(400), r#"{"error":{"message":"Unsupported value","type":"invalid_request_error","param":"max_output_tokens"}}"#);
+        assert_eq!(p.code, "invalid_request");
+        assert!(p.detail.contains("param=max_output_tokens"), "{}", p.detail);
+    }
+
+    #[test]
+    fn nested_error_in_message_is_read() {
+        let body = r#"{"error":{"message":"upstream: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}","type":"proxy_error"}}"#;
+        assert_eq!(http(400, body).code, "context_length_exceeded");
+        // Statut porté par l'objet d'erreur lui-même.
+        let e = ProviderError::from_value(None, &json!({ "error": { "status": 503, "message": "x" } }));
+        assert_eq!((e.code, e.status), ("server_error", Some(503)));
+    }
+
+    #[test]
+    fn failure_never_speaks_provider_text_and_survives_context() {
+        let e = anyhow::Error::from(ProviderError::from_body(Some(400), r#"{"error":{"message":"SECRET prompt text","code":"weird"}}"#))
+            .context("tour vocal");
+        let f = failure(&e);
+        assert_eq!((f.code, f.status), ("invalid_request", Some(400)));
+        assert!(!f.spoken.contains("SECRET") && !f.code.contains("weird"));
+        // Le journal, lui, garde le détail et le statut.
+        let log = format!("{e:#}");
+        assert!(log.contains("HTTP 400") && log.contains("code=weird"), "{log}");
+
+        let io = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("flux du fournisseur");
+        assert_eq!((failure(&io).code, failure(&io).retry), ("timeout", true));
+        let other = failure(&anyhow::anyhow!("fournisseur « x » absent"));
+        assert_eq!((other.code, other.retry, other.status), ("unknown", false, None));
+        for code in ["context_length_exceeded", "max_output_tokens", "rate_limit", "stream_interrupted", "incomplete"] {
+            let f = failure(&ProviderError::new(code, None, "").into());
+            assert_eq!(f.code, code);
+            assert_ne!(f.spoken, failure(&anyhow::anyhow!("x")).spoken);
+        }
+        assert!(transient(&ProviderError::new("stream_interrupted", None, "").into()));
+        assert!(!transient(&ProviderError::new("context_length_exceeded", Some(400), "").into()));
+    }
+
+    #[test]
+    fn detail_is_one_bounded_line() {
+        let e = ProviderError::from_body(Some(500), &format!("ligne\nsuivante {}", "y".repeat(1000)));
+        assert!(!e.detail.contains('\n') && e.detail.chars().count() <= 241);
+    }
+
+    fn chat(lines: &[&str]) -> Result<Reply> {
+        let mut p = SseParser::default();
+        for l in lines {
+            if p.line(l, &mut |_| {}) {
+                break;
+            }
+        }
+        p.finish()
+    }
+
+    #[test]
+    fn chat_stream_rejects_errors_and_truncation() {
+        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"file_write","arguments":"{\"pa"}}]}}]}"#;
+        let cut = chat(&[call, r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#, "data: [DONE]"]);
+        assert_eq!(failure(&cut.unwrap_err()).code, "max_output_tokens");
+        assert_eq!(failure(&chat(&[call]).unwrap_err()).code, "stream_interrupted");
+        let err = chat(&[r#"data: {"error":{"message":"overloaded","type":"server_error"}}"#]).unwrap_err();
+        assert_eq!((failure(&err).code, failure(&err).retry), ("server_error", true));
+        assert_eq!(
+            failure(&chat(&[r#"data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#]).unwrap_err()).code,
+            "content_filter"
+        );
+        // `finish_reason` sans `[DONE]` suffit ; `"error": null` n'est pas une erreur.
+        let ok = chat(&[r#"data: {"error":null,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]).unwrap();
+        assert_eq!(ok.content, "ok");
     }
 
     #[test]

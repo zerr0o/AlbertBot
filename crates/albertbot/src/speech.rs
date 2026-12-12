@@ -9,11 +9,20 @@
 ///   peu pour la toute première clause (le premier mot audible doit partir
 ///   vite), beaucoup ensuite (une phrase entière sonne mieux) ;
 /// - coupe de force à 260 octets.
+///
+/// Mode « phrasé naturel » (`Chunker::new(true)`) : on ne coupe qu'en fin de
+/// phrase complète, pour laisser au moteur tout le contexte prosodique (une
+/// virgule ou deux-points garde son intonation suspensive). Au-delà de 260
+/// octets sans fin de phrase, on coupe après la dernière virgule,
+/// point-virgule ou deux-points avant la limite, sinon à la dernière espace.
+/// La ponctuation reste toujours dans la clause qu'elle termine.
 #[derive(Default)]
 pub struct Chunker {
     buf: String,
     /// La première clause est déjà partie.
     started: bool,
+    /// Phrases complètes plutôt que découpe réactive aux virgules.
+    natural: bool,
 }
 
 const HARD_CUT: usize = 260;
@@ -22,6 +31,12 @@ const SOFT_WORDS_FIRST: usize = 3;
 const SOFT_WORDS_NEXT: usize = 12;
 
 impl Chunker {
+    /// `false` (= `Default`) : découpe réactive, premier mot audible au plus vite.
+    /// `true` : phrasé naturel, phrases complètes (voir le type).
+    pub fn new(natural_phrasing: bool) -> Self {
+        Self { natural: natural_phrasing, ..Self::default() }
+    }
+
     pub fn push(&mut self, token: &str) -> Vec<String> {
         self.buf.push_str(token);
         let mut out = Vec::new();
@@ -47,7 +62,9 @@ impl Chunker {
             let before = &self.buf[..i];
             let last_word = before.split_whitespace().next_back().unwrap_or_default();
             let strong = matches!(ch, '.' | '!' | '?' | '…') && !(ch == '.' && last_word.chars().count() == 1);
-            let soft = matches!(ch, ',' | ';' | ':') && before.split_whitespace().count() >= soft_words;
+            let soft = !self.natural
+                && matches!(ch, ',' | ';' | ':')
+                && before.split_whitespace().count() >= soft_words;
             if strong || soft {
                 return Some(end);
             }
@@ -59,6 +76,22 @@ impl Chunker {
         let mut limit = HARD_CUT;
         while !self.buf.is_char_boundary(limit) {
             limit -= 1;
+        }
+        if self.natural {
+            // Phrase trop longue : coupe après la dernière ponctuation faible
+            // suivie d'une espace (donc pas dans « 3,14 » ni « 10:30 »).
+            let head = &self.buf[..limit];
+            let soft_end = head
+                .char_indices()
+                .filter(|&(i, ch)| {
+                    matches!(ch, ',' | ';' | ':')
+                        && self.buf[i + ch.len_utf8()..].starts_with(char::is_whitespace)
+                })
+                .map(|(i, ch)| i + ch.len_utf8())
+                .last();
+            if let Some(end) = soft_end {
+                return Some(end);
+            }
         }
         Some(self.buf[..limit].rfind(' ').filter(|&i| i > 0).unwrap_or(limit))
     }
@@ -111,9 +144,15 @@ fn frame_levels(samples: &[f32], rate: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Vrai si l'enregistrement contient autre chose que du silence.
+/// Trames au-dessus du plancher pour croire à de la voix : 60 ms en tout.
+/// Un clic de clavier ou de souris n'en remplit qu'une ou deux ; le plus bref
+/// « oui » en remplit bien plus.
+const MIN_SPEECH_FRAMES: usize = 3;
+
+/// Vrai si l'enregistrement contient autre chose que du silence ou un bruit
+/// bref (clic, choc), qui ferait halluciner la transcription.
 pub fn has_speech(samples: &[f32], rate: u32) -> bool {
-    frame_levels(samples, rate).into_iter().any(|l| l > NOISE_FLOOR)
+    frame_levels(samples, rate).into_iter().filter(|&l| l > NOISE_FLOOR).count() >= MIN_SPEECH_FRAMES
 }
 
 /// Vrai si l'enregistrement finit par au moins `silence_ms` de silence : la
@@ -135,7 +174,14 @@ mod tests {
     use super::*;
 
     fn clauses(text: &str) -> Vec<String> {
-        let mut c = Chunker::default();
+        clauses_with(Chunker::default(), text)
+    }
+
+    fn natural(text: &str) -> Vec<String> {
+        clauses_with(Chunker::new(true), text)
+    }
+
+    fn clauses_with(mut c: Chunker, text: &str) -> Vec<String> {
         // Flux par petits fragments, comme un modèle en streaming.
         let chars: Vec<char> = text.chars().collect();
         let mut out: Vec<String> = chars.chunks(3).flat_map(|t| c.push(&t.iter().collect::<String>())).collect();
@@ -171,6 +217,50 @@ mod tests {
     }
 
     #[test]
+    fn new_false_is_the_reactive_default() {
+        let text = "Oui, bien sûr, je peux le faire tout de suite, sans problème.";
+        assert_eq!(clauses_with(Chunker::new(false), text), clauses(text));
+    }
+
+    #[test]
+    fn natural_phrasing_keeps_whole_sentences() {
+        let text = "Oui, bien sûr, je peux le faire tout de suite, sans problème. Voici le plan : d'abord, on lit; ensuite on écrit !";
+        assert_eq!(
+            clauses(text),
+            ["Oui, bien sûr,", "je peux le faire tout de suite, sans problème.", "Voici le plan : d'abord, on lit; ensuite on écrit !"]
+        );
+        assert_eq!(
+            natural(text),
+            ["Oui, bien sûr, je peux le faire tout de suite, sans problème.", "Voici le plan : d'abord, on lit; ensuite on écrit !"]
+        );
+        // Mêmes protections que le mode réactif sur les points.
+        assert_eq!(natural("Ça fait 3,14 € sur exemple.com. M. Dupont arrive à 10:30. Bien"),
+            ["Ça fait 3,14 € sur exemple.com.", "M. Dupont arrive à 10:30.", "Bien"]);
+        // Rien ne part avant la fin de phrase ; flush rend le reste intact.
+        let mut c = Chunker::new(true);
+        assert!(c.push("Alors, voyons : ").is_empty());
+        assert_eq!(c.flush().as_deref(), Some("Alors, voyons :"));
+        assert_eq!(c.flush(), None);
+    }
+
+    #[test]
+    fn natural_phrasing_cuts_long_sentences_after_soft_punctuation() {
+        let part = "le chat dort sur le canapé du salon depuis ce matin";
+        let text = format!("{part}, {part}; {part}: {part}, {part}, {part} et voilà.");
+        let out = natural(&text);
+        assert!(out.len() >= 2, "{out:?}");
+        assert!(out.iter().all(|s| s.len() <= HARD_CUT), "{out:?}");
+        assert!(out[..out.len() - 1].iter().all(|s| s.ends_with([',', ';', ':'])), "{out:?}");
+        // Aucun caractère perdu, ponctuation comprise.
+        assert_eq!(out.join(" "), text);
+        // Sans ponctuation faible : dernière espace, frontière de caractère.
+        let mut c = Chunker::new(true);
+        let out = c.push(&"éé ".repeat(120));
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|s| s.len() <= HARD_CUT && !s.is_empty()));
+    }
+
+    #[test]
     fn markdown_is_removed() {
         assert_eq!(clean_for_tts("**Voici**  `le` # titre"), "Voici le titre");
     }
@@ -201,5 +291,25 @@ mod tests {
             assert!(phrase_ended(&rec, 16000, 400));
         }
         assert!(!has_speech(&tone(500, 0.001), 16000));
+    }
+
+    #[test]
+    fn brief_noise_is_not_speech_but_a_short_word_is() {
+        let silence = |ms| tone(ms, 0.0005);
+        // Clic de 20 ou 40 ms, même fort, au milieu du silence.
+        for click_ms in [20, 40] {
+            let mut rec = silence(800);
+            rec.extend(tone(click_ms, 0.4));
+            rec.extend(silence(800));
+            assert!(!has_speech(&rec, 16000), "clic de {click_ms} ms");
+        }
+        // « oui » bref et doux : 150 ms à faible gain.
+        let mut rec = silence(500);
+        rec.extend(tone(150, 0.01));
+        rec.extend(silence(500));
+        assert!(has_speech(&rec, 16000));
+        // Au taux natif du micro aussi.
+        let oui_48k: Vec<f32> = (0..48 * 150).map(|i| 0.01 * (i as f32 * 0.1).sin()).collect();
+        assert!(has_speech(&oui_48k, 48000));
     }
 }

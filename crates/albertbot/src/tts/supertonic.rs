@@ -13,8 +13,8 @@ use super::Synth;
 
 /// Pas de débruitage : 8 par défaut chez Supertone ; plus = plus net mais plus lent.
 const STEPS: usize = 8;
-/// Vitesse de parole (1,05 par défaut chez Supertone).
-const SPEED: f32 = 1.05;
+/// Vitesse de parole par défaut chez Supertone.
+pub const DEFAULT_SPEED: f32 = 1.05;
 const LANG: &str = "fr";
 
 pub struct Supertonic {
@@ -33,6 +33,8 @@ pub struct Supertonic {
     /// Canaux latents (latent_dim × chunk_compress_factor).
     channels: usize,
     rng: u64,
+    /// Vitesse de parole : divise la durée prédite (1,05 par défaut).
+    speed: f32,
 }
 
 fn json(path: &std::path::Path) -> Result<Value> {
@@ -115,7 +117,7 @@ fn text_ids(indexer: &[i64], text: &str) -> Vec<i64> {
 }
 
 impl Supertonic {
-    pub fn load(voice: &str) -> Result<Self> {
+    pub fn load(voice: &str, speed: f32) -> Result<Self> {
         let dir = super::dir("supertonic");
         let cfg = json(&dir.join("tts.json"))?;
         let get = |a: &str, b: &str| cfg[a][b].as_u64().map(|v| v as usize).with_context(|| format!("tts.json : {a}.{b} absent"));
@@ -143,6 +145,7 @@ impl Supertonic {
             chunk: get("ae", "base_chunk_size")? * compress,
             channels: get("ttl", "latent_dim")? * compress,
             rng: seed | 1,
+            speed,
         })
     }
 
@@ -175,7 +178,7 @@ impl Synth for Supertonic {
             "style_dp" => tensor(&self.style_dp)?,
             "text_mask" => text_mask()?,
         ])?;
-        let seconds = outputs[0].try_extract_tensor::<f32>()?.1[0] / SPEED;
+        let seconds = outputs[0].try_extract_tensor::<f32>()?.1[0] / self.speed;
         drop(outputs);
 
         let outputs = self.encoder.run(ort::inputs![
@@ -238,6 +241,6 @@ mod tests {
     #[test]
     #[ignore = "charge le modèle de voix de la machine"]
     fn supertonic_live() {
-        super::super::round_trip(&mut Supertonic::load("F1").unwrap());
+        super::super::round_trip(&mut Supertonic::load("F1", DEFAULT_SPEED).unwrap());
     }
 }

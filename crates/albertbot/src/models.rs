@@ -58,10 +58,88 @@ pub fn pack(id: &str) -> Option<&'static Pack> {
     PACKS.iter().find(|p| p.id == id)
 }
 
-/// Une transcription est installée : la version compressée, ou l'ancienne
-/// version complète des premières installations.
+/// Une transcription est installée : Whisper, Parakeet compressé, ou
+/// l'ancienne version complète des premières installations.
 pub fn transcription_installed() -> bool {
     PACKS.iter().any(|p| p.transcription && installed(p.id))
+}
+
+/// Valeur de `audio.transcription` qui choisit le moteur tout seul.
+pub const AUTO: &str = "auto";
+
+/// Ordre du choix automatique : Whisper large-v3 complet s'il est installé
+/// (choix inchangé des installations existantes), puis ses variantes Q5, puis
+/// Medium, sinon Parakeet comme avant (la version compressée d'abord : même
+/// précision mesurée, 1,7 Go de mémoire en moins).
+pub const AUTO_ORDER: [&str; 6] = [
+    "whisper-large-v3",
+    "whisper-large-v3-q5",
+    "whisper-large-v3-turbo-q5",
+    "whisper-medium",
+    "parakeet-int8",
+    "parakeet",
+];
+
+/// Choix proposés pour `audio.transcription` : valeur, libellé, matériel.
+/// Toutes les valeurs sauf `auto` sont des identifiants de lot.
+pub const TRANSCRIPTIONS: [(&str, &str, &str); 7] = [
+    (AUTO, "Automatique · premier moteur installé", "Ordre : Whisper Large-v3, Large-v3 Q5, Large-v3 Turbo Q5, Medium, puis Parakeet."),
+    ("whisper-large-v3", "Whisper Large-v3", if cfg!(feature = "cuda") {
+        "Carte graphique NVIDIA (CUDA) : environ 4 Go de mémoire vidéo (VRAM)."
+    } else {
+        "Version CPU de l'application : beaucoup plus lent que Parakeet."
+    }),
+    ("whisper-large-v3-q5", "Whisper Large-v3 Q5", if cfg!(feature = "cuda") {
+        "Carte graphique NVIDIA (CUDA) : Large-v3 quantifié en 5 bits, 1,08 Go à télécharger, moins de VRAM que la version complète."
+    } else {
+        "Version CPU de l'application : Large-v3 quantifié en 5 bits, plus lent que Parakeet."
+    }),
+    ("whisper-large-v3-turbo-q5", "Whisper Large-v3 Turbo Q5", if cfg!(feature = "cuda") {
+        "Carte graphique NVIDIA (CUDA) : Large-v3 Turbo quantifié en 5 bits, 574 Mo à télécharger, le plus rapide des Large-v3."
+    } else {
+        "Version CPU de l'application : Large-v3 Turbo quantifié en 5 bits, plus lent que Parakeet."
+    }),
+    ("whisper-medium", "Whisper Medium", if cfg!(feature = "cuda") {
+        "Carte graphique NVIDIA (CUDA) : plus léger que large-v3, 1,53 Go à télécharger."
+    } else {
+        "Version CPU de l'application : plus lent que Parakeet."
+    }),
+    ("parakeet-int8", "Parakeet · compressé", "Processeur (CPU) : environ 700 Mo de mémoire, 0 VRAM. Rapide."),
+    ("parakeet", "Parakeet · complet", "Processeur (CPU) : environ 2,4 Go de mémoire, 0 VRAM."),
+];
+
+/// Lot de transcription à charger pour le réglage `choice`, selon `installed`.
+/// `auto`, vide ou valeur inconnue : premier lot installé de `AUTO_ORDER`.
+/// Lot nommé mais absent : erreur, sans repli silencieux sur un autre moteur.
+pub fn resolve_transcription(choice: &str, installed: impl Fn(&str) -> bool) -> Result<&'static Pack> {
+    let choice = choice.trim();
+    let named = TRANSCRIPTIONS.iter().any(|&(v, ..)| v == choice && v != AUTO);
+    if named {
+        let p = pack(choice).context("lot de transcription inconnu")?;
+        if !installed(p.id) {
+            bail!("transcription « {} » non installée : installez-la dans les réglages, page Installation, ou choisissez Automatique", p.name);
+        }
+        return Ok(p);
+    }
+    match AUTO_ORDER.iter().find(|id| installed(id)) {
+        Some(id) => Ok(pack(id).expect("lot du catalogue")),
+        None => bail!("modèle de transcription absent : installez-le dans les réglages, page Installation"),
+    }
+}
+
+/// Lot de transcription à charger pour le réglage courant (fichiers sur disque).
+pub fn transcription_pack(choice: &str) -> Result<&'static Pack> {
+    resolve_transcription(choice, installed)
+}
+
+/// Dossier d'un lot : `models/<id>`.
+pub fn pack_dir(id: &str) -> PathBuf {
+    dir().join(id)
+}
+
+/// Chemin local d'un fichier de lot.
+pub fn local_path(f: &File) -> PathBuf {
+    dir().join(f.path)
 }
 
 /// Tous les fichiers du lot sont là, à la bonne taille.
@@ -113,7 +191,7 @@ async fn fetch(pack: &'static Pack) -> Result<()> {
     // Déjà là : fichiers complets, et début des fichiers en cours.
     let mut done: u64 = pack.files.iter().filter(|f| file_ok(f)).map(|f| f.size).sum();
     for f in pack.files.iter().filter(|f| !file_ok(f)) {
-        let target = dir().join(f.path);
+        let target = local_path(f);
         std::fs::create_dir_all(target.parent().context("chemin sans dossier")?)?;
         let part = PathBuf::from(format!("{}.part", target.display()));
         let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0).min(f.size);
@@ -164,9 +242,55 @@ fn sha256(path: &std::path::Path) -> Result<String> {
 /// la machine de développement ont été contrôlés contre elles.
 pub const PACKS: &[Pack] = &[
     Pack {
+        id: "whisper-large-v3",
+        name: "Transcription · Whisper Large-v3",
+        about: "Transcription française. Accélération GPU avec la version CUDA (environ 4 Go de VRAM). Choix du moteur : page Transcription.",
+        required: false,
+        transcription: true,
+        files: &[
+            // ggerganov/whisper.cpp, fichier LFS : taille et SHA-256 publiés par l'API Hugging Face.
+            File { url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin", path: "whisper-large-v3/ggml-large-v3.bin", size: 3095033483, sha256: "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2" },
+        ],
+    },
+    Pack {
+        id: "whisper-large-v3-q5",
+        name: "Transcription · Whisper Large-v3 Q5",
+        about: "Large-v3 quantifié en 5 bits : fichier trois fois plus léger. Accélération GPU avec la version CUDA. Choix du moteur : page Transcription.",
+        required: false,
+        transcription: true,
+        files: &[
+            // ggerganov/whisper.cpp, fichier LFS : taille et SHA-256 publiés par l'API Hugging Face.
+            File { url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin", path: "whisper-large-v3-q5/ggml-large-v3-q5_0.bin", size: 1081140203, sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1" },
+        ],
+    },
+    Pack {
+        id: "whisper-large-v3-turbo-q5",
+        name: "Transcription · Whisper Large-v3 Turbo Q5",
+        about: "Large-v3 Turbo quantifié en 5 bits : le plus léger et le plus rapide des Large-v3. Accélération GPU avec la version CUDA. Choix du moteur : page Transcription.",
+        required: false,
+        transcription: true,
+        files: &[
+            // ggerganov/whisper.cpp, fichier LFS : taille et SHA-256 publiés par l'API Hugging Face.
+            File { url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", path: "whisper-large-v3-turbo-q5/ggml-large-v3-turbo-q5_0.bin", size: 574041195, sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2" },
+        ],
+    },
+    Pack {
+        id: "whisper-medium",
+        name: "Transcription · Whisper Medium",
+        about: "Transcription multilingue réglée sur le français, pour la dictée et les commandes vocales.",
+        required: false,
+        transcription: true,
+        files: &[File {
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
+            path: "whisper-medium/ggml-medium.bin",
+            size: 1533763059,
+            sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+        }],
+    },
+    Pack {
         id: "parakeet-int8",
         name: "Transcription · Parakeet TDT v3",
-        about: "Indispensable : transforme votre voix en texte, sur le processeur. Version compressée : environ 700 Mo de mémoire.",
+        about: "Transforme votre voix en texte, sur le processeur (CPU), sans mémoire vidéo. Version compressée : environ 700 Mo de mémoire.",
         required: true,
         transcription: true,
         files: &[
@@ -275,6 +399,74 @@ mod tests {
             assert!(f.sha256.is_empty() || f.sha256.len() == 64, "{}", f.path);
         }
         assert_eq!(state("inconnu"), State::Missing);
+        // Chaque choix nommé est un lot de transcription ; l'ordre automatique aussi.
+        for &(v, ..) in TRANSCRIPTIONS.iter().filter(|c| c.0 != AUTO) {
+            assert!(pack(v).is_some_and(|p| p.transcription), "{v}");
+        }
+        assert!(AUTO_ORDER.iter().all(|id| pack(id).is_some_and(|p| p.transcription)));
+        let w = pack("whisper-large-v3").unwrap();
+        assert!(!w.required && w.files.len() == 1 && w.files[0].path.ends_with("ggml-large-v3.bin"));
+        // Variantes Q5 : un seul fichier ggml chacune, à l'emplacement attendu par stt.rs.
+        for (id, path, size) in [
+            ("whisper-large-v3-q5", "whisper-large-v3-q5/ggml-large-v3-q5_0.bin", 1081140203),
+            ("whisper-large-v3-turbo-q5", "whisper-large-v3-turbo-q5/ggml-large-v3-turbo-q5_0.bin", 574041195),
+        ] {
+            let p = pack(id).unwrap();
+            assert!(p.transcription && !p.required && id.starts_with("whisper-"));
+            assert!(p.files.len() == 1 && p.files[0].path == path && p.files[0].size == size && p.files[0].sha256.len() == 64);
+            assert!(TRANSCRIPTIONS.iter().any(|t| t.0 == id) && AUTO_ORDER.contains(&id));
+        }
+        // Chaque lot de transcription est proposé page Transcription et dans l'ordre automatique.
+        for p in PACKS.iter().filter(|p| p.transcription) {
+            assert!(TRANSCRIPTIONS.iter().any(|t| t.0 == p.id) && AUTO_ORDER.contains(&p.id), "{}", p.id);
+        }
+    }
+
+    #[test]
+    fn auto_order_keeps_large_v3_first_then_q5_then_medium() {
+        fn id(ids: &[&str]) -> Option<&'static str> {
+            resolve_transcription("auto", |id| ids.iter().any(|x| *x == id)).map(|p| p.id).ok()
+        }
+        // Utilisateur existant avec large-v3 : rien ne change, même avec les Q5 installés.
+        assert_eq!(id(&["whisper-large-v3", "whisper-large-v3-q5", "whisper-large-v3-turbo-q5", "whisper-medium"]), Some("whisper-large-v3"));
+        assert_eq!(id(&["whisper-large-v3-turbo-q5", "whisper-large-v3-q5", "whisper-medium"]), Some("whisper-large-v3-q5"));
+        assert_eq!(id(&["whisper-large-v3-turbo-q5", "whisper-medium", "parakeet-int8"]), Some("whisper-large-v3-turbo-q5"));
+        assert_eq!(id(&["whisper-medium", "parakeet-int8"]), Some("whisper-medium"));
+        assert_eq!(id(&["parakeet-int8"]), Some("parakeet-int8"));
+        // Choix nommé : utilisé s'il est installé, sinon signalé.
+        let only_turbo = |id: &str| id == "whisper-large-v3-turbo-q5";
+        assert_eq!(resolve_transcription("whisper-large-v3-turbo-q5", only_turbo).unwrap().id, "whisper-large-v3-turbo-q5");
+        assert!(resolve_transcription("whisper-large-v3-q5", only_turbo).is_err());
+        assert_eq!(resolve_transcription("whisper-large-v3-q5", |_: &str| true).unwrap().id, "whisper-large-v3-q5");
+    }
+
+    #[test]
+    fn auto_prefers_whisper_then_parakeet_like_before() {
+        fn id(choice: &str, ids: &[&str]) -> Option<&'static str> {
+            resolve_transcription(choice, |id| ids.iter().any(|x| *x == id)).map(|p| p.id).ok()
+        }
+        assert_eq!(id("auto", &AUTO_ORDER), Some("whisper-large-v3"));
+        assert_eq!(id("auto", &["parakeet-int8", "whisper-medium"]), Some("whisper-medium"));
+        assert_eq!(id("whisper-medium", &AUTO_ORDER), Some("whisper-medium"));
+        assert_eq!(id("whisper-medium", &["whisper-large-v3"]), None);
+        assert_eq!(id("auto", &["parakeet", "parakeet-int8"]), Some("parakeet-int8"));
+        assert_eq!(id("auto", &["parakeet"]), Some("parakeet"));
+        assert_eq!(id("auto", &[]), None);
+        // Ancien fichier sans réglage, ou valeur inconnue : comme `auto`.
+        assert_eq!(id("", &["parakeet-int8"]), Some("parakeet-int8"));
+        assert_eq!(id("kokoro", &["parakeet-int8"]), Some("parakeet-int8"));
+    }
+
+    #[test]
+    fn named_engine_is_used_or_reported_missing() {
+        let all = |_: &str| true;
+        assert_eq!(resolve_transcription(" parakeet ", all).unwrap().id, "parakeet");
+        assert_eq!(resolve_transcription("parakeet-int8", all).unwrap().id, "parakeet-int8");
+        assert_eq!(resolve_transcription("whisper-large-v3", all).unwrap().id, "whisper-large-v3");
+        // Pas de repli silencieux : l'utilisateur a choisi ce moteur.
+        let only_parakeet = |id: &str| id == "parakeet-int8";
+        let err = resolve_transcription("whisper-large-v3", only_parakeet).err().unwrap().to_string();
+        assert!(err.contains("non installée"), "{err}");
     }
 
     /// Téléchargement réel d'un petit lot dans un dossier temporaire :

@@ -30,7 +30,19 @@ use crate::speech;
 use crate::voice::Voice;
 
 const VK_ESCAPE: u16 = 0x1B;
-/// Un appui plus court est ignoré (touche effleurée).
+const TAP: Duration = Duration::from_millis(250);
+
+fn asks_for_notifications(text: &str) -> bool {
+    let words = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let request = words.strip_prefix("albert ").unwrap_or(&words);
+    let request = request.strip_suffix(" s il te plaît").or_else(||request.strip_suffix(" s il te plait")).unwrap_or(request);
+    matches!(request, "notifications" | "mes notifications" | "lis mes notifications" | "lis les notifications" |
+        "lis moi les notifications" | "lis moi mes notifications" | "quelles sont mes notifications" |
+        "quelles sont les notifications" | "donne moi mes notifications" | "j ai des notifications" |
+        "est ce que j ai des notifications" | "ai je des notifications" | "peux tu lire mes notifications")
+}
+
+/// Durée minimale du segment à transcrire (pré-roll compris).
 const MIN_SPEECH_S: f64 = 0.25;
 pub struct Deps {
     pub audio_state: Arc<Mutex<AudioState>>,
@@ -49,16 +61,6 @@ static INJECT: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
 /// « Envoyer une demande » des réglages.
 pub fn inject(text: String) -> bool {
     INJECT.get().is_some_and(|tx| tx.send(text).is_ok())
-}
-
-static NOTIFY: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
-
-/// Remet à l'agent principal un message qui ne vient pas de l'utilisateur (fin
-/// d'un sous-agent). Il est traité dès qu'AlbertBot est au repos.
-pub fn notify(text: String) {
-    if let Some(tx) = NOTIFY.get() {
-        let _ = tx.send(text);
-    }
 }
 
 /// (réglages, attendre la fin du tour en cours)
@@ -97,11 +99,13 @@ enum State {
 enum Input {
     Speech(Vec<f32>),
     Text(String),
+    Notifications,
 }
 
 struct Turn {
     task: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
+    reading: Arc<Mutex<Option<crate::inbox::Reading>>>,
 }
 
 struct Orchestrator {
@@ -119,8 +123,9 @@ struct Orchestrator {
     dictating: bool,
     /// Réglages à appliquer quand le tour en cours sera fini.
     pending_reload: Option<Config>,
-    /// Messages des sous-agents en attente d'un moment de repos.
-    notices: Vec<String>,
+    interrupted: bool,
+    agenda: Option<JoinHandle<()>>,
+    last_check: i64,
     /// Sourdine du PC avant la dictée, à remettre au relâchement.
     muted_before: Option<bool>,
     /// La dictée en cours veut la sourdine (elle est posée avec un léger retard).
@@ -129,7 +134,7 @@ struct Orchestrator {
 
 fn ready_hint(cfg: &Config) -> String {
     let list = |names: &[String]| if names.is_empty() { "aucune touche".to_string() } else { names.join(" ou ") };
-    if !crate::models::transcription_installed() {
+    if crate::models::transcription_pack(&config::get().audio.transcription).is_err() {
         return "transcription à installer · clic sur l'icône AlbertBot, page Installation".into();
     }
     let subs = match crate::subagents::running() {
@@ -148,8 +153,9 @@ impl Orchestrator {
     /// Coupe le tour en cours : parole, outils, question de confirmation.
     fn cancel_turn(&mut self, why: &str) {
         let Some(turn) = self.turn.take() else { return };
-        turn.cancel.store(true, Ordering::Relaxed);
+        turn.cancel.store(true, Ordering::Release);
         turn.task.abort();
+        turn.reading.lock().expect("notification").take();
         self.deps.voice.silence();
         self.deps.confirm.clear();
         self.deps.desktop.release();
@@ -161,6 +167,7 @@ impl Orchestrator {
     /// repos, car pendant un tour le micro a pu capter la voix de l'assistant.
     fn start_recording(&mut self) {
         let keep_preroll = self.state == State::Ready && !self.deps.voice.playing();
+        self.deps.voice.stop_preview();
         self.t0 = Instant::now();
         let mut audio = self.deps.audio_state.lock().expect("audio");
         let preroll: Vec<f32> = audio.preroll.drain(..).collect();
@@ -193,6 +200,7 @@ impl Orchestrator {
 
     fn start_listening(&mut self) {
         let answering = self.deps.confirm.is_pending();
+        self.interrupted = self.turn.is_some() || self.deps.voice.playing();
         self.start_recording();
         if answering {
             // L'utilisateur répond à une question : le tour continue.
@@ -201,6 +209,8 @@ impl Orchestrator {
             self.cancel_turn("barge_in");
         }
         self.state = State::Listening;
+        // Même retour immédiat qu'en dictée. Seul le relâchement distingue
+        // la lecture des notifications d'une demande vocale.
         self.cue(true);
         self.deps.lat.event("ptt_down", json!({}));
         self.deps.hud.status(hud::State::Listening, "enregistrement");
@@ -209,6 +219,20 @@ impl Orchestrator {
     fn stop_listening(&mut self) {
         self.deps.audio_state.lock().expect("audio").recording = false;
         crate::keyblock::clear();
+        let held = self.t0.elapsed();
+        let tap = held < TAP && !self.deps.confirm.is_pending();
+        if tap {
+            // Le pré-roll contient parfois la fin de la phrase précédente. Ce
+            // raccourci dépend uniquement de l'appui et ne lance jamais Whisper.
+            self.deps.audio_state.lock().expect("audio").capture.clear();
+            self.deps.lat.event("ptt_up", json!({"ms":held.as_millis(), "tap":true}));
+            if !self.interrupted && crate::inbox::visible_count() > 0 {
+                self.start_turn(Input::Notifications);
+            } else {
+                self.set_ready(&ready_hint(&config::get()));
+            }
+            return;
+        }
         self.cue(false);
         let samples = self.take_recording();
         self.deps.lat.event("ptt_up", json!({ "ms": self.t0.elapsed().as_millis(), "speech": samples.is_some() }));
@@ -277,6 +301,7 @@ impl Orchestrator {
     }
 
     fn start_turn(&mut self, input: Input) {
+        self.deps.voice.stop_preview();
         self.cancel_turn("barge_in");
         self.t0 = Instant::now();
         self.state = State::Working { speaking: false };
@@ -285,8 +310,13 @@ impl Orchestrator {
         let (agent, hud, lat) = (self.deps.agent.clone(), self.deps.hud.clone(), self.deps.lat.clone());
         let turn_cancel = cancel.clone();
         let t0 = self.t0;
+        let reading = Arc::new(Mutex::new(None));
+        let receipt = reading.clone();
+        let voice = self.deps.voice.clone();
         let task = tokio::spawn(async move {
+            let tap = matches!(input, Input::Notifications);
             let text = match input {
+                Input::Notifications => String::new(),
                 Input::Text(text) => {
                     lat.event("inject", json!({ "text": text }));
                     text
@@ -305,13 +335,49 @@ impl Orchestrator {
                     }
                 }
             };
+            if tap || asks_for_notifications(&text) {
+                let batch = crate::inbox::read();
+                // Ce verrou ordonne la mise en file audio et l'annulation.
+                let mut receipt = receipt.lock().expect("notification");
+                if turn_cancel.load(Ordering::Acquire) { return; }
+                if let Some(batch) = batch {
+                    hud.status(hud::State::Thinking, "lecture des notifications");
+                    voice.say(&batch.text);
+                    *receipt = Some(batch);
+                } else if !text.is_empty() {
+                    voice.say("Aucune notification disponible.");
+                }
+                return;
+            }
             if text.trim().is_empty() {
                 return hud.status(hud::State::Error, "parole non détectée");
             }
             hud.status(hud::State::Thinking, &format!("« {text} »"));
             agent.turn(text, turn_cancel).await;
         });
-        self.turn = Some(Turn { task, cancel });
+        self.turn = Some(Turn { task, cancel, reading });
+    }
+
+    fn start_agenda(&mut self) {
+        if let Some(job) = self.agenda.take() { job.abort(); }
+        let cfg = config::get();
+        if cfg.notifications.enabled && cfg.notifications.agenda {
+            self.agenda = Some(tokio::spawn(crate::agenda_watch::run(self.deps.agent.tools.clone())));
+        }
+    }
+
+    fn check_alerts(&mut self) {
+        let time = chrono::Utc::now().timestamp();
+        let jumped = !(0..=3).contains(&(time - self.last_check));
+        self.last_check = time;
+        let busy = self.state != State::Ready || self.dictating || self.deps.confirm.is_pending()
+            || self.deps.voice.playing() || self.deps.voice.synthesizing();
+        if crate::inbox::tick(busy, jumped, &self.deps.voice) { self.start_agenda(); }
+        let reading = self.turn.as_ref().is_some_and(|t| t.reading.lock().expect("notification").is_some());
+        if reading && (crate::inbox::visible_count() == 0 || !crate::hud::session_unlocked()) {
+            self.cancel_turn("notification_interrompue");
+            self.set_ready(&ready_hint(&config::get()));
+        }
     }
 
     fn tick(&mut self) {
@@ -336,13 +402,19 @@ impl Orchestrator {
         if !speaking && playing {
             self.state = State::Working { speaking: true };
             self.deps.lat.event("tts_first_audio", json!({ "ms": self.t0.elapsed().as_millis() }));
-            if self.deps.hud.state() != hud::State::Confirm {
+            if !matches!(self.deps.hud.state(), hud::State::Confirm | hud::State::Error) {
                 self.deps.hud.status(hud::State::Speaking, "");
             }
         }
         let finished = self.turn.as_ref().is_none_or(|t| t.task.is_finished());
-        if finished && !playing && !self.deps.voice.synthesizing() {
-            self.turn = None;
+        if finished && !playing && !self.deps.voice.synthesizing() && !self.deps.voice.playing() {
+            if let Some(turn) = self.turn.take() {
+                if speaking && self.deps.voice.delivery_ok() {
+                    if let Some(batch) = turn.reading.lock().expect("notification").take() {
+                        crate::inbox::finish(batch);
+                    }
+                }
+            }
             self.deps.desktop.release();
             self.deps.lat.event("turn_done", json!({ "ms": self.t0.elapsed().as_millis(), "silent": !speaking }));
             self.state = State::Ready;
@@ -411,6 +483,7 @@ impl Orchestrator {
 
     /// Échap : arrête tout (tour, écoute, dictée, enregistrement de combinaison).
     fn escape(&mut self) {
+        self.deps.voice.stop_preview();
         keys::capture_cancel();
         crate::keyblock::clear();
         if self.state == State::Ready && !self.dictating {
@@ -432,6 +505,8 @@ impl Orchestrator {
     /// passer la reconstruction en tâche de fond si cela gêne.
     async fn reload(&mut self, cfg: Config) {
         self.cancel_turn("reload");
+        if let Some(job) = self.agenda.take() { job.abort(); }
+        crate::inbox::configure(&cfg.notifications);
         self.deps.hud.status(hud::State::Boot, "application des réglages");
         config::set(cfg);
         let cfg = config::get();
@@ -442,7 +517,7 @@ impl Orchestrator {
         self.deps.hud.place();
         let voice_error = self.deps.voice.configure(&cfg.voice);
         // Un modèle de transcription tout juste installé se charge maintenant.
-        tokio::task::spawn_blocking(|| drop(crate::stt::warm()));
+        let transcription = tokio::task::spawn_blocking(crate::stt::warm);
         let d = &self.deps;
         let built = Agent::build(
             &cfg,
@@ -451,13 +526,20 @@ impl Orchestrator {
             d.confirm.clone(),
             d.hud.clone(),
             d.lat.clone(),
-            Some(d.agent.history()),
+            Some(d.agent.conversation.clone()),
         )
         .await;
         match built {
             Ok(agent) => {
                 self.deps.agent = Arc::new(agent);
-                match voice_error {
+                self.start_agenda();
+                let stt_error = match transcription.await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(format!("transcription : {e:#}")),
+                    Err(e) => Some(format!("transcription : {e}")),
+                };
+                if let Some(e) = &stt_error { self.deps.lat.event("stt_error", json!({"err":e})); }
+                match stt_error.or(voice_error) {
                     Some(e) => self.deps.hud.status(hud::State::Error, &e),
                     None => self.set_ready(&format!("réglages appliqués · {}", ready_hint(&cfg))),
                 }
@@ -478,7 +560,13 @@ fn spawn_dictation_worker(desktop: Arc<Desktop>, lat: Arc<LatencyLog>) -> mpsc::
     std::thread::spawn(move || {
         while let Some(samples) = rx.blocking_recv() {
             let started = Instant::now();
-            let text = crate::stt::transcribe(&samples).unwrap_or_default();
+            let text = match crate::stt::transcribe(&samples) {
+                Ok(text) => text,
+                Err(e) => {
+                    lat.event("stt_error", json!({"err":format!("dictée : {e:#}")}));
+                    continue;
+                }
+            };
             if text.is_empty() {
                 continue;
             }
@@ -511,8 +599,9 @@ pub async fn run(deps: Deps) -> Result<()> {
     });
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
     let _ = INJECT.set(inject_tx);
-    let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
-    let _ = NOTIFY.set(notify_tx);
+    crate::inbox::configure(&config::get().notifications);
+    let mut alerts = tokio::time::interval(Duration::from_millis(500));
+    alerts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
     let _ = RELOAD.set(reload_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -527,10 +616,13 @@ pub async fn run(deps: Deps) -> Result<()> {
         dictation,
         dictating: false,
         pending_reload: None,
-        notices: Vec::new(),
+        interrupted: false,
+        agenda: None,
+        last_check: chrono::Utc::now().timestamp(),
         muted_before: None,
         mute_wanted: Arc::new(AtomicBool::new(false)),
     };
+    orch.start_agenda();
     orch.set_ready(&ready_hint(&config::get()));
     orch.deps.lat.event("app_ready", json!({}));
 
@@ -538,7 +630,7 @@ pub async fn run(deps: Deps) -> Result<()> {
         tokio::select! {
             _ = tick.tick() => orch.tick(),
             Some(text) = inject_rx.recv() => orch.start_turn(Input::Text(text)),
-            Some(notice) = notify_rx.recv() => orch.notices.push(notice),
+            _ = alerts.tick() => orch.check_alerts(),
             Some((cfg, after_turn)) = reload_rx.recv() => {
                 if after_turn && orch.state != State::Ready {
                     orch.pending_reload = Some(cfg);
@@ -554,14 +646,26 @@ pub async fn run(deps: Deps) -> Result<()> {
         if orch.state == State::Ready && !orch.dictating {
             if let Some(cfg) = orch.pending_reload.take() {
                 orch.reload(cfg).await;
-            } else if !orch.notices.is_empty() {
-                // Plusieurs fins de sous-agents arrivées ensemble : un seul tour.
-                let notices = std::mem::take(&mut orch.notices).join("\n\n");
-                orch.start_turn(Input::Text(notices));
             }
         }
     }
+    if let Some(job) = orch.agenda.take() { job.abort(); }
     ptt_handle.stop();
     orch.cancel_turn("orch_stop");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_notification_requests_are_local_not_conversation_about_them() {
+        for s in ["Lis mes notifications.", "Albert, lis-moi les notifications, s’il te plaît !", "Quelles sont mes notifications ?"] {
+            assert!(asks_for_notifications(s), "{s}");
+        }
+        for s in ["Explique comment activer mes notifications", "Donne le détail de la deuxième", "Ne lis pas mes notifications", ""] {
+            assert!(!asks_for_notifications(s));
+        }
+    }
 }

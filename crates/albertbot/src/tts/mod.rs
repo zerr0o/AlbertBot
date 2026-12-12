@@ -44,11 +44,13 @@ pub fn voices(engine: &str) -> Vec<String> {
     }
 }
 
-fn load(engine: &str, voice: &str) -> Result<Box<dyn Synth>> {
+/// `speed` : multiplicateur absolu de vitesse, appliqué par le contrôle de
+/// durée propre au moteur (la hauteur de la voix ne change pas).
+pub(crate) fn load(engine: &str, voice: &str, speed: f32) -> Result<Box<dyn Synth>> {
     Ok(match engine {
-        "piper" => Box::new(piper::Piper::load(voice)?),
-        "kokoro" => Box::new(kokoro::Kokoro::load(voice)?),
-        "supertonic" => Box::new(supertonic::Supertonic::load(voice)?),
+        "piper" => Box::new(piper::Piper::load(voice, speed)?),
+        "kokoro" => Box::new(kokoro::Kokoro::load(voice, speed)?),
+        "supertonic" => Box::new(supertonic::Supertonic::load(voice, speed)?),
         other => bail!("moteur de voix inconnu : {other}"),
     })
 }
@@ -61,9 +63,9 @@ pub struct Local {
 }
 
 impl Local {
-    /// Charge la voix et démarre son thread.
-    pub fn start(engine: &str, voice: &str, queue: PlaybackQueue, device_rate: u32) -> Result<Self> {
-        let mut synth = load(engine, voice)?;
+    /// Charge la voix à la vitesse `speed` et démarre son thread.
+    pub fn start(engine: &str, voice: &str, speed: f32, queue: PlaybackQueue, device_rate: u32) -> Result<Self> {
+        let mut synth = load(engine, voice, speed)?;
         let (tx, rx) = mpsc::channel::<(u64, String)>();
         let generation = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicUsize::new(0));
@@ -77,13 +79,16 @@ impl Local {
                         // Une annulation a pu arriver pendant la synthèse.
                         Ok((samples, rate)) if generation == current.load(Ordering::Relaxed) => {
                             let out = resample(&samples, rate, device_rate);
-                            queue.lock().expect("file de lecture").push_back((generation, VecDeque::from(out)));
+                            let mut audio = queue.lock().expect("file de lecture");
+                            if generation == current.load(Ordering::Acquire) {
+                                audio.push_back((generation, VecDeque::from(out)));
+                            }
                         }
                         Ok(_) => {}
                         Err(e) => crate::note!("[voix] synthèse impossible : {e:#}"),
                     }
                 }
-                left.fetch_sub(1, Ordering::Relaxed);
+                left.fetch_sub(1, Ordering::Release);
             }
         })?;
         Ok(Self { tx, generation, pending })
@@ -91,7 +96,9 @@ impl Local {
 
     pub fn say(&self, text: &str) {
         self.pending.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send((self.generation.load(Ordering::Relaxed), text.to_string()));
+        if self.tx.send((self.generation.load(Ordering::Relaxed), text.to_string())).is_err() {
+            self.pending.fetch_sub(1, Ordering::Release);
+        }
     }
 
     pub fn cancel(&self) {
@@ -99,7 +106,7 @@ impl Local {
     }
 
     pub fn pending(&self) -> bool {
-        self.pending.load(Ordering::Relaxed) > 0
+        self.pending.load(Ordering::Acquire) > 0
     }
 }
 
@@ -119,6 +126,31 @@ pub(crate) fn round_trip(synth: &mut dyn Synth) {
     assert!(seconds > 1.5 && seconds < 10.0, "durée anormale");
     for word in ["bonjour", "voix", "fonctionne", "correctement"] {
         assert!(heard.contains(word), "« {word} » absent de la relecture");
+    }
+}
+
+/// Vérifie la vitesse native sans jouer de son. La durée des phonèmes
+/// n'est pas linéaire et Piper introduit du bruit : comparer des médianes.
+#[test]
+#[ignore = "charge les modèles de voix de la machine"]
+fn local_speed_bench() {
+    const SENTENCE: &str = "Bonjour, je vérifie que la vitesse de la voix se règle correctement aujourd'hui.";
+    for (engine, name) in ENGINES {
+        let installed = voices(engine);
+        let voice = installed.iter().find(|v| v.as_str() == "F4").or_else(|| installed.first()).expect("voix installée");
+        let mut seconds = [0f32; 3];
+        for (slot, speed) in [0.85f32, 1.0, 1.20].into_iter().enumerate() {
+            let mut synth = load(engine, voice, speed).unwrap();
+            let mut times = [0f32; 5];
+            for time in &mut times {
+                let (samples, rate) = synth.speak(SENTENCE).unwrap();
+                *time = samples.len() as f32 / rate as f32;
+            }
+            times.sort_by(f32::total_cmp);
+            seconds[slot] = times[2];
+            println!("{name} {voice} ×{speed:.2} : médiane {:.2} s de son", seconds[slot]);
+        }
+        assert!(seconds[0] > seconds[1] && seconds[1] > seconds[2] && seconds[2] > 0., "{name} : {seconds:?}");
     }
 }
 
@@ -149,13 +181,13 @@ mod memory {
         step("départ");
         crate::stt::warm().unwrap();
         step("transcription parakeet");
-        let mut piper = super::piper::Piper::load("fr_FR-siwis-medium").unwrap();
+        let mut piper = super::piper::Piper::load("fr_FR-siwis-medium", 1.0).unwrap();
         let _ = super::Synth::speak(&mut piper, "bonjour").unwrap();
         step("voix piper");
-        let mut kokoro = super::kokoro::Kokoro::load("ff_siwis").unwrap();
+        let mut kokoro = super::kokoro::Kokoro::load("ff_siwis", 1.0).unwrap();
         let _ = super::Synth::speak(&mut kokoro, "bonjour").unwrap();
         step("voix kokoro");
-        let mut supertonic = super::supertonic::Supertonic::load("F4").unwrap();
+        let mut supertonic = super::supertonic::Supertonic::load("F4", super::supertonic::DEFAULT_SPEED).unwrap();
         let _ = super::Synth::speak(&mut supertonic, "bonjour").unwrap();
         step("voix supertonic");
     }

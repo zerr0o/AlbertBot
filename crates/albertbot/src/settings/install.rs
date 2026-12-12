@@ -51,6 +51,23 @@ fn step(cx: &mut Context<Settings>, n: usize, title: &'static str, done: bool, a
         })
 }
 
+/// Mention d'un lot : la transcription conseillée tant qu'aucune n'est installée,
+/// ou si seule l'ancienne version complète de Parakeet est là. Whisper installé
+/// suffit : rien n'est alors réclamé.
+fn badge(p: &models::Pack, installed: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if !p.required || installed(p.id) {
+        return None;
+    }
+    let any = models::PACKS.iter().any(|q| q.transcription && installed(q.id));
+    if !any {
+        Some("Indispensable")
+    } else if installed("parakeet") && !models::AUTO_ORDER.iter().any(|id| id.starts_with("whisper-") && installed(id)) {
+        Some("Recommandé · 1,7 Go de mémoire en moins")
+    } else {
+        None
+    }
+}
+
 fn pack_row(cx: &mut Context<Settings>, p: &'static models::Pack) -> Div {
     let state = models::state(p.id);
     let id = SharedString::from(format!("pk-{}", p.id));
@@ -112,9 +129,7 @@ fn pack_row(cx: &mut Context<Settings>, p: &'static models::Pack) -> Div {
                                 .gap(px(8.))
                                 .child(ui::label(p.name))
                                 .child(ui::mono(size(p.size())).text_color(c(FAINT)))
-                                .when(p.required && !models::installed(p.id), |d| {
-                                    // Ancienne version complète déjà là : la compressée reste conseillée.
-                                    let word = if models::transcription_installed() { "Recommandé · 1,7 Go de mémoire en moins" } else { "Indispensable" };
+                                .when_some(badge(p, models::installed), |d, word| {
                                     d.child(div().text_size(px(TEXT_META)).text_color(c(AMBER)).child(word))
                                 }),
                         )
@@ -161,14 +176,38 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         )
         .children(models::PACKS.iter().map(|p| pack_row(cx, p)))
         .child(div().pt(px(18.)).border_t_1().border_color(c(LINE)).child(ui::help(
-            "Les modèles sont téléchargés depuis Hugging Face et rangés dans le dossier models, à côté d'AlbertBot. Un téléchargement interrompu reprend où il s'était arrêté.",
+            "Les modèles sont téléchargés depuis Hugging Face et rangés dans le dossier models, à côté d'AlbertBot. Un téléchargement interrompu reprend où il s'était arrêté. Le moteur de transcription se choisit page Transcription.",
         )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{percent, size, steps};
+    use super::{badge, percent, size, steps};
     use crate::config::{Config, Provider};
+    use crate::models::pack;
+
+    #[test]
+    fn transcription_badge_follows_what_is_installed() {
+        let int8 = pack("parakeet-int8").unwrap();
+        assert_eq!(badge(int8, |_: &str| false), Some("Indispensable"));
+        assert!(badge(int8, |id: &str| id == "parakeet").is_some_and(|w| w.starts_with("Recommandé")));
+        assert_eq!(badge(int8, |id: &str| id == "whisper-large-v3"), None);
+        assert_eq!(badge(int8, |id| matches!(id, "whisper-medium" | "parakeet")), None);
+        assert_eq!(badge(int8, |_: &str| true), None);
+        assert_eq!(badge(pack("whisper-large-v3").unwrap(), |_: &str| false), None);
+        // Une variante Q5 installée suffit aussi.
+        assert_eq!(badge(int8, |id| matches!(id, "whisper-large-v3-turbo-q5" | "parakeet")), None);
+        assert_eq!(badge(int8, |id: &str| id == "whisper-large-v3-q5"), None);
+        assert_eq!(badge(pack("whisper-large-v3-q5").unwrap(), |_: &str| false), None);
+    }
+
+    #[test]
+    fn q5_variants_are_listed_for_installation() {
+        let ids: Vec<&str> = crate::models::PACKS.iter().filter(|p| p.transcription).map(|p| p.id).collect();
+        assert!(ids.contains(&"whisper-large-v3-q5") && ids.contains(&"whisper-large-v3-turbo-q5"));
+        assert_eq!(size(pack("whisper-large-v3-q5").unwrap().size()), "1,1 Go");
+        assert_eq!(size(pack("whisper-large-v3-turbo-q5").unwrap().size()), "574 Mo");
+    }
 
     #[test]
     fn readable_size() {

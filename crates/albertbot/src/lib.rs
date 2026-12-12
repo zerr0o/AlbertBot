@@ -2,12 +2,16 @@
 //! modèle en streaming, synthèse vocale, outils (ordinateur, fichiers, shell, MCP).
 pub mod access;
 pub mod agent;
+mod agenda_watch;
 pub mod audio;
 pub mod codex;
 pub mod config;
 pub mod confirm;
+mod conversation;
 pub mod desktop;
 pub mod hud;
+mod inbox;
+mod journal;
 pub mod keyblock;
 pub mod keys;
 pub mod latency;
@@ -19,6 +23,7 @@ pub mod secrets;
 pub mod settings;
 pub mod skills;
 pub mod speech;
+mod storage;
 pub mod stt;
 pub mod subagents;
 pub mod sysaudio;

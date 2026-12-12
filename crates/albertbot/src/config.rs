@@ -20,6 +20,7 @@ pub struct Config {
     pub dictation: Dictation,
     pub voice: VoiceCfg,
     pub subagents: Subagents,
+    pub notifications: Notifications,
     pub mcp: BTreeMap<String, McpServer>,
 }
 
@@ -68,6 +69,30 @@ impl Default for Subagents {
     }
 }
 
+/// Notifications : jamais lues spontanément. L'utilisateur les écoute par un
+/// appui bref sur la touche agent ou en disant « lis mes notifications ».
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Notifications {
+    /// Interrupteur maître ; désactivé par défaut.
+    pub enabled: bool,
+    /// Alertes des missions (sous-agents), groupées.
+    pub missions: bool,
+    /// Rendez-vous de l'agenda, dix minutes avant, en lecture seule.
+    pub agenda: bool,
+    /// Bip discret à l'arrivée d'une notification, joué localement.
+    pub sound: bool,
+    /// Bip aussi de 22 h à 8 h (jamais de voix, jamais en mode Ne pas
+    /// déranger). Désactivé par défaut ; absent des anciens fichiers.
+    pub night_sound: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self { enabled: false, missions: true, agenda: true, sound: true, night_sound: false }
+    }
+}
+
 /// Voix de l'assistant.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -78,6 +103,11 @@ pub struct VoiceCfg {
     /// Voix du moteur local, parmi celles installées dans `models/<moteur>`.
     #[serde(alias = "piper_voice")]
     pub voice: String,
+    /// Vitesse en pourcentage par moteur, uniquement si personnalisée.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub speed_percent: BTreeMap<String, u16>,
+    /// Attendre les fins de phrase plutôt que les premières virgules.
+    pub natural_phrasing: bool,
     pub api_base_url: String,
     pub api_model: String,
     pub api_voice: String,
@@ -88,11 +118,29 @@ pub struct VoiceCfg {
     pub api_sample_rate: u32,
 }
 
+impl VoiceCfg {
+    pub fn speed_for(&self, engine: &str) -> f32 {
+        match self.speed_percent.get(engine) {
+            Some(speed) => (*speed).clamp(80, 125) as f32 / 100.0,
+            None if engine == "supertonic" => crate::tts::supertonic::DEFAULT_SPEED,
+            None => 1.0,
+        }
+    }
+
+    pub fn adjust_speed(&mut self, step: i16) {
+        let current = (self.speed_for(&self.provider) * 100.0).round() as i16;
+        let speed = current.saturating_add(step).clamp(80, 125);
+        self.speed_percent.insert(self.provider.clone(), speed as u16);
+    }
+}
+
 impl Default for VoiceCfg {
     fn default() -> Self {
         Self {
             provider: "piper".into(),
             voice: "fr_FR-siwis-medium".into(),
+            speed_percent: BTreeMap::new(),
+            natural_phrasing: false,
             api_base_url: "https://api.openai.com/v1".into(),
             api_model: "gpt-4o-mini-tts".into(),
             api_voice: "alloy".into(),
@@ -164,6 +212,9 @@ pub struct Audio {
     pub preroll_s: f64,
     /// Petit son à l'appui et au relâchement d'une touche de déclenchement.
     pub cues: bool,
+    /// `auto` (large-v3, Large-v3 Q5, Large-v3 Turbo Q5, Medium, puis Parakeet) ou le lot de transcription
+    /// explicite de `models::TRANSCRIPTIONS`. Absent = `auto`.
+    pub transcription: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -223,7 +274,7 @@ impl Default for Agent {
 }
 impl Default for Audio {
     fn default() -> Self {
-        Self { preroll_s: 0.48, cues: true }
+        Self { preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into() }
     }
 }
 impl Default for McpServer {
@@ -375,6 +426,60 @@ mod tests {
         assert!(c.mcp["fs"].enabled);
         let again = Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(c, again);
+    }
+
+    #[test]
+    fn separate_voice_speeds_are_bounded_and_round_trip() {
+        let mut cfg = Config::parse("[voice]\nprovider = \"supertonic\"").unwrap();
+        let v = &mut cfg.voice;
+        assert_eq!(v.speed_for("supertonic"), 1.05);
+        assert!(!v.natural_phrasing);
+        v.natural_phrasing = true;
+        v.adjust_speed(-5);
+        assert_eq!(v.speed_for("supertonic"), 1.0);
+        v.provider = "piper".into();
+        v.adjust_speed(100);
+        assert_eq!(v.speed_for("piper"), 1.25);
+        v.adjust_speed(-100);
+        assert_eq!(v.speed_for("piper"), 0.8);
+        assert_eq!(v.speed_for("api"), 1.0);
+        assert_eq!(v.speed_for("kokoro"), 1.0);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&cfg).unwrap()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn transcription_defaults_to_auto_and_is_kept() {
+        // Ancien fichier : section [audio] sans le réglage.
+        let old = Config::parse("[audio]\npreroll_s = 0.3\ncues = false\n").unwrap();
+        assert_eq!((old.audio.transcription.as_str(), old.audio.preroll_s, old.audio.cues), ("auto", 0.3, false));
+        assert_eq!(Config::parse("").unwrap().audio.transcription, "auto");
+        let c = Config::parse("[audio]\ntranscription = \"parakeet\"\n").unwrap();
+        assert_eq!(c.audio.transcription, "parakeet");
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap(), c);
+    }
+
+    #[test]
+    fn notifications_are_off_by_default_and_round_trip() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.notifications, Notifications { enabled: false, missions: true, agenda: true, sound: true, night_sound: false });
+        // Section partielle : les champs absents gardent leur valeur par défaut.
+        let c = Config::parse("[notifications]\nenabled = true\nsound = false\n").unwrap();
+        assert_eq!(c.notifications, Notifications { enabled: true, missions: true, agenda: true, sound: false, night_sound: false });
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("[notifications]"));
+        assert_eq!(Config::parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn night_sound_is_opt_in_and_keeps_sound() {
+        // Ancien fichier sans `night_sound` : le bip de jour reste tel quel, la nuit reste muette.
+        let old = Config::parse("[notifications]\nenabled = true\nsound = true\n").unwrap();
+        assert!(old.notifications.sound && !old.notifications.night_sound);
+        let c = Config::parse("[notifications]\nenabled = true\nnight_sound = true\n").unwrap();
+        assert!(c.notifications.night_sound && c.notifications.sound);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("night_sound = true"));
+        assert_eq!(Config::parse(&text).unwrap(), c);
     }
 
     #[test]

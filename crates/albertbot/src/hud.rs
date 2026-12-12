@@ -1,10 +1,10 @@
 //! HUD : petite fenêtre d'état toujours au-dessus, qui laisse passer les clics,
 //! ne prend jamais le focus et n'apparaît pas dans les captures d'écran. Elle
 //! s'efface quand la souris approche. Icône de zone de notification : réglages, quitter.
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::theme;
 use gpui::{
@@ -19,7 +19,10 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows::Win32::UI::Shell::{
-    NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP, Shell_NotifyIconW,
+    NOTIFYICONDATAW, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NOTIFY_ICON_INFOTIP_FLAGS,
+    QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
@@ -232,34 +235,24 @@ fn apply_styles(window: &Window) {
     }
 }
 
-/// Remet le HUD au-dessus des autres fenêtres si Windows lui a retiré ce
-/// rang (cela arrive sans raison apparente sur cette machine).
-fn ensure_topmost() {
-    let raw = HUD_HWND.load(Ordering::Relaxed);
-    if raw == 0 {
-        return;
-    }
-    let hwnd = HWND(raw as *mut std::ffi::c_void);
-    unsafe {
-        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-    }
-}
-
 /// Boucle du HUD (33 ms) : applique les messages, suit le curseur pour le
 /// fondu, garde la fenêtre au-dessus des autres, quitte sur `Quit`.
+/// Le rang est vérifié au changement de premier plan et toutes les 700 ms :
+/// si une fenêtre d'un autre processus passe devant le HUD, ou si Windows lui
+/// retire WS_EX_TOPMOST, il est remonté sans activation.
 fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receiver<AppMsg>) {
     window
         .spawn(cx, async move |cx| {
-            let mut last_topmost_guard = Instant::now();
+            let mut guard = crate::desktop::overlay::TopmostGuard::new();
             loop {
                 Timer::after(Duration::from_millis(33)).await;
-                if last_topmost_guard.elapsed() >= Duration::from_millis(700) {
-                    last_topmost_guard = Instant::now();
-                    ensure_topmost();
+                let raw = HUD_HWND.load(Ordering::Relaxed);
+                if raw != 0 {
+                    guard.poll(&[HWND(raw as *mut std::ffi::c_void)]);
                 }
                 let opacity = cursor_distance().map_or(1.0, opacity_for_distance);
+                // Compteur atomique (0 si masqué ou vide) : redessin seulement au changement.
+                let unread = crate::inbox::visible_count();
                 let msgs: Vec<AppMsg> = rx.try_iter().collect();
                 let quit = msgs.iter().any(|m| matches!(m, AppMsg::Quit));
                 let _ = cx.update(|_window, app| {
@@ -281,8 +274,16 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                         }
                     }
                     hud.update(app, |h, cx| {
+                        let mut dirty = false;
                         if (h.opacity - opacity).abs() > 0.01 {
                             h.opacity = opacity;
+                            dirty = true;
+                        }
+                        if h.unread != unread {
+                            h.unread = unread;
+                            dirty = true;
+                        }
+                        if dirty {
                             cx.notify();
                         }
                     });
@@ -307,6 +308,48 @@ const ID_REFRESH: usize = 103;
 
 static TRAY_TX: OnceLock<Sender<AppMsg>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Icône déjà chargée pour la zone de notification, réutilisée par `notify_count`.
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+/// Icône réellement inscrite auprès du shell (dernier NIM_ADD réussi).
+static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+/// Message « TaskbarCreated » : la barre des tâches (re)démarre, l'icône est perdue.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+const TRAY_UID: u32 = 1;
+const TRAY_TIP: &str = "AlbertBot · clic : réglages · clic droit : menu";
+
+/// Données de base de l'icône : taille, fenêtre propriétaire et identifiant.
+fn tray_nid(hwnd: HWND) -> NOTIFYICONDATAW {
+    // SAFETY : NOTIFYICONDATAW est une structure C pure (entiers, tableaux, handles) ; zéro est valide.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid
+}
+
+/// Données NIM_ADD : message de rappel, icône et infobulle.
+fn add_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut nid = tray_nid(hwnd);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = icon;
+    fill_wide(&mut nid.szTip, TRAY_TIP);
+    nid
+}
+
+/// Inscrit l'icône auprès du shell et mémorise le résultat. Appelé au
+/// démarrage, sur « TaskbarCreated », ou une fois si NIM_MODIFY échoue.
+fn add_icon(hwnd: HWND) -> bool {
+    let icon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut std::ffi::c_void);
+    let nid = add_data(hwnd, icon);
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+    if !ok {
+        let err = unsafe { windows::Win32::Foundation::GetLastError() };
+        crate::note!("[hud] Shell_NotifyIconW(NIM_ADD) refusé, code {}", err.0);
+    }
+    TRAY_ADDED.store(ok, Ordering::Relaxed);
+    ok
+}
 
 unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
@@ -337,16 +380,19 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 LRESULT(0)
             }
+            m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                // Explorer a redémarré : l'ancienne icône n'existe plus.
+                crate::note!("[hud] barre des tâches recréée : icône réinscrite");
+                add_icon(hwnd);
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = 1;
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                TRAY_ADDED.store(false, Ordering::Relaxed);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid(hwnd));
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -376,7 +422,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     }
 }
 
-/// Thread dédié avec sa propre boucle de messages : fenêtre message-only + Shell_NotifyIconW.
+/// Thread dédié avec sa propre boucle de messages : fenêtre cachée + Shell_NotifyIconW.
+/// La fenêtre est de premier niveau (jamais affichée, WS_EX_TOOLWINDOW) et non
+/// message-only : seules les fenêtres de premier niveau reçoivent la diffusion
+/// « TaskbarCreated » qui permet de réinscrire l'icône après un redémarrage
+/// d'Explorer ou un lancement avant la barre des tâches.
 pub fn spawn_tray(app_tx: Sender<AppMsg>) {
     std::thread::Builder::new()
         .name("albert-tray".to_string())
@@ -405,8 +455,9 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 crate::note!("[hud] RegisterClassW a échoué");
             }
 
+            TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
             let hwnd = match CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                WS_EX_TOOLWINDOW,
                 class_name,
                 w!("AlbertBotTray"),
                 WINDOW_STYLE(0),
@@ -414,7 +465,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 0,
                 0,
                 0,
-                Some(HWND_MESSAGE),
+                None,
                 None,
                 Some(hinstance),
                 None,
@@ -427,34 +478,155 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
             };
             TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
+            let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+            if taskbar_created != 0 {
+                // Processus élevé : laisser passer la diffusion d'Explorer (UIPI).
+                let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
+            }
+
             // Icône de l'exécutable (ressource n° 1), sinon l'icône générique de Windows.
             let icon = LoadImageW(Some(hinstance), PCWSTR(1 as _), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED)
                 .map(|h| HICON(h.0))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-                .ok();
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = 1;
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAYICON;
-            nid.hIcon = icon
-                .unwrap_or(windows::Win32::UI::WindowsAndMessaging::HICON(std::ptr::null_mut()));
-            let tip = "AlbertBot · clic : réglages · clic droit : menu\0";
-            let mut sz_tip = [0u16; 128];
-            for (i, ch) in tip.encode_utf16().enumerate().take(128) {
-                sz_tip[i] = ch;
-            }
-            nid.szTip = sz_tip;
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-            
+                .unwrap_or(HICON(std::ptr::null_mut()));
+            TRAY_ICON.store(icon.0 as isize, Ordering::Relaxed);
+            // En cas d'échec (barre des tâches pas encore prête), « TaskbarCreated » réessaie.
+            add_icon(hwnd);
+
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-                    })
+        })
         .expect("thread tray");
+}
+
+// ------------------------------------------- notifications non lues (compteur)
+
+/// Libellé du compteur, sans aucun titre ni texte de notification.
+/// `None` pour 0 ; plafonné à « 99+ notifications » pour ne pas déborder.
+pub fn unread_label(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 notification".to_string()),
+        2..=99 => Some(format!("{count} notifications")),
+        _ => Some("99+ notifications".to_string()),
+    }
+}
+
+/// Copie `text` en UTF-16 terminé par 0 dans `dst`, tronqué si besoin.
+fn fill_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
+    *dst = [0; N];
+    for (slot, ch) in dst.iter_mut().zip(text.encode_utf16().take(N.saturating_sub(1))) {
+        *slot = ch;
+    }
+}
+
+/// Drapeaux de la bulle : toujours muette (NIIF_NOSOUND, le bip est joué
+/// localement par Albert), icône de l'application en grand format (l'icône
+/// chargée en LR_DEFAULTSIZE fait SM_CXICON) et respect du mode silencieux Windows.
+fn info_flags() -> NOTIFY_ICON_INFOTIP_FLAGS {
+    NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND
+}
+
+/// Données NIM_MODIFY de la bulle : compteur seul, titre fixe, aucun contenu.
+fn balloon_data(hwnd: HWND, icon: HICON, label: &str) -> NOTIFYICONDATAW {
+    let mut nid = tray_nid(hwnd);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = info_flags();
+    nid.hBalloonIcon = icon;
+    fill_wide(&mut nid.szInfoTitle, "AlbertBot");
+    fill_wide(&mut nid.szInfo, label);
+    nid
+}
+
+/// Notifie le nombre de notifications non lues par l'icône de zone de
+/// notification existante (bulle / toast Windows), STRICTEMENT SILENCIEUSE.
+/// Contenu : compteur seul, jamais de titre de message ni de texte privé.
+/// Aucune action au clic. Windows applique ses règles (Ne pas déranger,
+/// Focus Assist, NIIF_RESPECT_QUIET_TIME). Si le shell refuse parce que
+/// l'icône n'est plus inscrite, une seule réinscription puis un seul nouvel
+/// essai. Renvoie `false` si rien n'a été accepté (compteur nul, icône
+/// absente, refus du shell). Utilisable depuis tout thread.
+pub fn notify_count(count: usize) -> bool {
+    let Some(label) = unread_label(count) else { return false };
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    if tray == 0 {
+        return false;
+    }
+    let hwnd = HWND(tray as *mut std::ffi::c_void);
+    let icon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut std::ffi::c_void);
+    let nid = balloon_data(hwnd, icon, &label);
+    let send = || unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+    if send() {
+        return true;
+    }
+    let err = unsafe { windows::Win32::Foundation::GetLastError() };
+    crate::note!(
+        "[hud] Shell_NotifyIconW(NIM_MODIFY) refusé, code {}, icône inscrite={}",
+        err.0,
+        TRAY_ADDED.load(Ordering::Relaxed)
+    );
+    // Cause identifiée seulement : icône absente côté shell (NIM_ADD raté ou
+    // Explorer relancé sans diffusion reçue). Une réinscription, un essai.
+    add_icon(hwnd) && send()
+}
+
+/// État de session WTS -> déverrouillée ? Seule une session active et
+/// explicitement déverrouillée compte ; tout le reste (inconnu) donne `false`.
+fn unlocked_from(connect_state: i32, session_flags: i32) -> bool {
+    use windows::Win32::System::RemoteDesktop::{WTSActive, WTS_SESSIONSTATE_UNLOCK};
+    connect_state == WTSActive.0 && session_flags == WTS_SESSIONSTATE_UNLOCK as i32
+}
+
+/// Session Windows courante active et déverrouillée (WTSQuerySessionInformationW,
+/// WTSSessionInfoEx, lecture locale sans privilège). `false` si inconnu.
+pub fn session_unlocked() -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+    };
+    let mut buf = windows::core::PWSTR::null();
+    let mut bytes = 0u32;
+    unsafe {
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut bytes,
+        )
+        .is_err()
+            || buf.is_null()
+        {
+            return false;
+        }
+        let ok = if (bytes as usize) >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*(buf.0 as *const WTSINFOEXW);
+            if info.Level == 1 {
+                let l1 = info.Data.WTSInfoExLevel1;
+                unlocked_from(l1.SessionState.0, l1.SessionFlags)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        WTSFreeMemory(buf.0 as *mut std::ffi::c_void);
+        ok
+    }
+}
+
+/// État Windows -> son permis ? Seul QUNS_ACCEPTS_NOTIFICATIONS l'autorise.
+fn sound_from_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    state == QUNS_ACCEPTS_NOTIFICATIONS
+}
+
+/// Son permis par Windows (SHQueryUserNotificationState). Plein écran,
+/// présentation, jeu D3D, heures calmes ou erreur : `false` (silence).
+pub fn sound_allowed() -> bool {
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(sound_from_state)
 }
 
 // ------------------------------------------------------------ vue HUD
@@ -463,6 +635,8 @@ struct Hud {
     state: State,
     detail: SharedString,
     opacity: f32,
+    /// Notifications non lues visibles (compteur seul, jamais de contenu).
+    unread: usize,
 }
 
 impl Render for Hud {
@@ -488,8 +662,16 @@ impl Render for Hud {
                     .gap(px(8.))
                     .text_size(px(14.))
                     .text_color(gpui::rgb(theme::TEXT))
-                    .child(div().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
-                    .child(self.state.label()),
+                    .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(self.state.label()))
+                    .children(unread_label(self.unread).map(|label| {
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(12.))
+                            .text_color(gpui::rgb(theme::ACCENT))
+                            .child(label)
+                    })),
             )
             .child(
                 div()
@@ -504,14 +686,14 @@ impl Render for Hud {
 // ------------------------------------------------------------------- app
 
 /// Bloque le thread appelant jusqu'à « Quitter » (tray). À appeler depuis main().
-pub fn run(app_rx: Receiver<AppMsg>) {
+pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>) {
     // Receiver non-Clone : transmis au callback open_window via Arc<Mutex<Option<..>>>.
     let app_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(app_rx)));
     let hud_w = px(420.0);
     let hud_h = px(96.0);
 
     Application::new().run(move |cx: &mut App| {
-        crate::settings::init(cx);
+        crate::settings::init(cx, voice.clone());
         // Position provisoire : `place` met le HUD au bon coin du bon écran.
         let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(hud_w, hud_h) };
 
@@ -536,7 +718,12 @@ pub fn run(app_rx: Receiver<AppMsg>) {
                 ..Default::default()
             },
             move |window, cx| {
-                let hud = cx.new(|_| Hud { state: State::Boot, detail: "chargement".into(), opacity: 1.0 });
+                let hud = cx.new(|_| Hud {
+                    state: State::Boot,
+                    detail: "chargement".into(),
+                    opacity: 1.0,
+                    unread: crate::inbox::visible_count(),
+                });
                 apply_styles(window);
                 let rx = app_rx
                     .lock()
@@ -563,3 +750,89 @@ pub fn run(app_rx: Receiver<AppMsg>) {
         }
     }
     }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_label_french_plural_and_cap() {
+        assert_eq!(unread_label(0), None);
+        assert_eq!(unread_label(1).as_deref(), Some("1 notification"));
+        assert_eq!(unread_label(3).as_deref(), Some("3 notifications"));
+        assert_eq!(unread_label(99).as_deref(), Some("99 notifications"));
+        assert_eq!(unread_label(100).as_deref(), Some("99+ notifications"));
+        assert_eq!(unread_label(usize::MAX).as_deref(), Some("99+ notifications"));
+        // Libellé court : tient à côté de l'état sans déborder.
+        assert!(unread_label(usize::MAX).unwrap().chars().count() <= 17);
+    }
+
+    #[test]
+    fn fill_wide_truncates_and_terminates() {
+        let mut buf = [7u16; 4];
+        fill_wide(&mut buf, "abcdef");
+        assert_eq!(buf, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+        fill_wide(&mut buf, "é");
+        assert_eq!(buf, [0xe9, 0, 0, 0]);
+    }
+
+    #[test]
+    fn info_flags_always_silent_and_quiet_time() {
+        let f = info_flags().0;
+        for flag in [NIIF_NOSOUND, NIIF_USER, NIIF_RESPECT_QUIET_TIME, NIIF_LARGE_ICON] {
+            assert_eq!(f & flag.0, flag.0);
+        }
+    }
+
+    fn wide(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    #[test]
+    fn balloon_data_is_silent_counter_only_modify() {
+        let nid = balloon_data(HWND(std::ptr::null_mut()), HICON(std::ptr::null_mut()), "3 notifications");
+        assert_eq!(nid.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
+        assert_eq!(nid.uID, TRAY_UID);
+        // NIF_INFO seul : ne touche ni l'icône, ni l'infobulle, ni le rappel.
+        assert_eq!(nid.uFlags, NIF_INFO);
+        assert_eq!(nid.dwInfoFlags.0 & NIIF_NOSOUND.0, NIIF_NOSOUND.0);
+        assert_eq!(wide(&nid.szInfoTitle), "AlbertBot");
+        assert_eq!(wide(&nid.szInfo), "3 notifications");
+        assert_eq!(nid.szTip[0], 0);
+    }
+
+    #[test]
+    fn add_data_registers_callback_icon_and_tip() {
+        let nid = add_data(HWND(std::ptr::null_mut()), HICON(std::ptr::null_mut()));
+        assert_eq!(nid.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
+        assert_eq!(nid.uID, TRAY_UID);
+        assert_eq!(nid.uFlags, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        assert_eq!(nid.uCallbackMessage, WM_TRAYICON);
+        assert_eq!(wide(&nid.szTip), TRAY_TIP);
+        // Pas de bulle à l'inscription.
+        assert_eq!(nid.szInfo[0], 0);
+        assert_eq!(nid.dwInfoFlags.0, 0);
+    }
+
+    #[test]
+    fn session_unlocked_only_when_active_and_unlocked() {
+        use windows::Win32::System::RemoteDesktop::{
+            WTSActive, WTSDisconnected, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNKNOWN,
+            WTS_SESSIONSTATE_UNLOCK,
+        };
+        assert!(unlocked_from(WTSActive.0, WTS_SESSIONSTATE_UNLOCK as i32));
+        assert!(!unlocked_from(WTSActive.0, WTS_SESSIONSTATE_LOCK as i32));
+        assert!(!unlocked_from(WTSActive.0, WTS_SESSIONSTATE_UNKNOWN as i32));
+        assert!(!unlocked_from(WTSDisconnected.0, WTS_SESSIONSTATE_UNLOCK as i32));
+    }
+
+    #[test]
+    fn sound_only_when_windows_accepts_notifications() {
+        use windows::Win32::UI::Shell::{QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME};
+        assert!(sound_from_state(QUNS_ACCEPTS_NOTIFICATIONS));
+        for s in [QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_APP, QUERY_USER_NOTIFICATION_STATE(0)] {
+            assert!(!sound_from_state(s));
+        }
+    }
+}

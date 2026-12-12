@@ -20,6 +20,11 @@ const PROTOCOL: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RESULT_CHARS: usize = 12_000;
+/// Outil MCP lu par les rappels d'agenda, et sa requête fixe (24 h, 100 max).
+pub const AGENDA_TOOL: &str = "agenda_lire";
+/// Écritures d'agenda qui réveillent les rappels après succès (jamais les lectures).
+const AGENDA_WRITES: [&str; 3] = ["agenda_creer", "agenda_modifier", "agenda_supprimer"];
+const AGENDA_TIMEOUT: Duration = Duration::from_secs(25);
 
 type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
@@ -70,6 +75,11 @@ fn rpc_result(msg: Value) -> Result<Value> {
 
 /// Texte d'un résultat `tools/call` ; une erreur d'outil devient une erreur.
 fn call_text(result: &Value) -> Result<String> {
+    Ok(clip(full_text(result)?, MAX_RESULT_CHARS))
+}
+
+/// Comme `call_text`, sans troncature : pour une lecture analysée par le code.
+fn full_text(result: &Value) -> Result<String> {
     let parts: Vec<String> = result["content"]
         .as_array()
         .into_iter()
@@ -87,7 +97,7 @@ fn call_text(result: &Value) -> Result<String> {
     if result["isError"] == true {
         bail!("{text}");
     }
-    Ok(clip(text, MAX_RESULT_CHARS))
+    Ok(text)
 }
 
 impl Server {
@@ -163,7 +173,11 @@ impl Server {
             Transport::Stdio { stdin, waiters, .. } => {
                 let rx = id.map(|id| {
                     let (tx, rx) = oneshot::channel();
-                    waiters.lock().expect("mcp").insert(id, tx);
+                    let mut pending = waiters.lock().expect("mcp");
+                    // Les appels expirés ont perdu leur récepteur. Les lectures
+                    // périodiques ne doivent pas accumuler d'attentes orphelines.
+                    pending.retain(|_, reply| !reply.is_closed());
+                    pending.insert(id, tx);
                     rx
                 });
                 let mut w = stdin.lock().await;
@@ -288,8 +302,46 @@ impl Hub {
     }
 }
 
+impl Hub {
+    /// Nom exposé du seul outil `agenda_lire` qui accepte `jours` et `limite`.
+    /// Absent ou présent sur plusieurs serveurs : erreur, jamais de devinette.
+    fn agenda_tool(&self) -> Result<&str> {
+        let suffix = format!("__{AGENDA_TOOL}");
+        let mut found = self.tools.iter().filter(|(exposed, t)| {
+            let props = &t.schema["function"]["parameters"]["properties"];
+            t.name == AGENDA_TOOL && exposed.ends_with(&suffix) && props.get("jours").is_some() && props.get("limite").is_some()
+        });
+        match (found.next(), found.next()) {
+            (Some((exposed, _)), None) => Ok(exposed.as_str()),
+            (None, _) => bail!("outil {AGENDA_TOOL} absent"),
+            _ => bail!("outil {AGENDA_TOOL} ambigu (plusieurs serveurs)"),
+        }
+    }
+
+    /// Vrai si `exposed` est une écriture d'agenda (`serveur__agenda_creer`,
+    /// `_modifier`, `_supprimer`). Les lectures et autres outils : faux.
+    pub fn is_agenda_write(&self, exposed: &str) -> bool {
+        self.tools.get(exposed).is_some_and(|t| {
+            AGENDA_WRITES.contains(&t.name.as_str()) && exposed.ends_with(&format!("__{}", t.name))
+        })
+    }
+
+    /// Lecture seule de l'agenda pour les rappels : 24 h, 100 événements,
+    /// texte entier (pas de troncature), délai court. Rien n'est journalisé.
+    pub async fn agenda_read(&self) -> Result<String> {
+        let exposed = self.agenda_tool()?;
+        let tool = &self.tools[exposed];
+        let args = json!({ "jours": 1, "limite": 100 });
+        let request = self.servers[tool.server].request("tools/call", json!({ "name": tool.name, "arguments": args }));
+        let result = tokio::time::timeout(AGENDA_TIMEOUT, request)
+            .await
+            .map_err(|_| anyhow!("agenda : pas de réponse en {} s", AGENDA_TIMEOUT.as_secs()))??;
+        full_text(&result)
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -313,5 +365,66 @@ mod tests {
         let err = json!({ "isError": true, "content": [{ "type": "text", "text": "introuvable" }] });
         assert_eq!(call_text(&err).unwrap_err().to_string(), "introuvable");
         assert!(rpc_result(json!({ "error": { "code": -32601, "message": "inconnu" } })).is_err());
+    }
+
+    #[test]
+    fn agenda_text_is_never_clipped() {
+        let long = "x".repeat(MAX_RESULT_CHARS + 10);
+        let ok = json!({ "content": [{ "type": "text", "text": long }] });
+        assert_eq!(full_text(&ok).unwrap(), long);
+        assert!(call_text(&ok).unwrap().contains("tronqué"));
+        assert!(full_text(&json!({ "isError": true, "content": [] })).is_err());
+    }
+
+    pub(in crate::tools) fn hub(tools: &[(&str, &str, &str, bool)]) -> Hub {
+        let mut hub = Hub::default();
+        for (i, (server, tool, desc, args)) in tools.iter().enumerate() {
+            let props = if *args { json!({ "jours": {}, "limite": {} }) } else { json!({}) };
+            let exposed = exposed_name(server, tool);
+            let schema = crate::tools::schema(&exposed, desc, json!({ "type": "object", "properties": props }));
+            hub.tools.insert(exposed, Tool { server: i, name: tool.to_string(), schema });
+        }
+        hub
+    }
+
+    #[test]
+    fn only_agenda_writes_are_detected() {
+        let h = hub(&[
+            ("agenda", "agenda_creer", "", false),
+            ("agenda", "agenda_modifier", "", false),
+            ("agenda", "agenda_supprimer", "", false),
+            ("agenda", "agenda_lire", "", true),
+            ("agenda", "agenda_lister_agendas", "", false),
+            ("fs", "write_file", "", false),
+        ]);
+        for w in ["agenda__agenda_creer", "agenda__agenda_modifier", "agenda__agenda_supprimer"] {
+            assert!(h.is_agenda_write(w), "{w}");
+        }
+        for r in ["agenda__agenda_lire", "agenda__agenda_lister_agendas", "fs__write_file", "agenda_creer", "inconnu__agenda_creer"] {
+            assert!(!h.is_agenda_write(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn agenda_tool_is_the_unique_agenda_lire() {
+        let h = hub(&[
+            ("agenda", "agenda_creer", "", true),
+            ("agenda", "agenda_lister_agendas", "", true),
+            ("autre", "lire", "agenda_lire", true),
+            ("agenda", "agenda_lire", "", true),
+        ]);
+        assert_eq!(h.agenda_tool().unwrap(), "agenda__agenda_lire");
+        assert!(hub(&[("agenda", "agenda_creer", "", true)]).agenda_tool().is_err());
+        // Même nom sans le schéma attendu : pas l'agenda.
+        assert!(hub(&[("x", "agenda_lire", "", false)]).agenda_tool().is_err());
+        // Nom proche, autre outil.
+        assert!(hub(&[("agenda", "agenda.lire", "", true)]).agenda_tool().is_err());
+        let two = hub(&[("agenda", "agenda_lire", "", true), ("perso", "agenda_lire", "", true)]);
+        assert!(two.agenda_tool().unwrap_err().to_string().contains("ambigu"));
+    }
+
+    #[tokio::test]
+    async fn agenda_read_without_server_fails_offline() {
+        assert!(Hub::default().agenda_read().await.is_err());
     }
 }

@@ -7,10 +7,12 @@ mod install;
 mod journal;
 mod keys;
 mod model;
+mod notifications;
 mod pages;
 mod servers;
 mod skills;
 mod subagents;
+mod transcription;
 mod ui;
 mod voice;
 
@@ -27,9 +29,11 @@ use ui::{c, Kind};
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Install,
+    Transcription,
     Model,
     Subagents,
     Voice,
+    Notifications,
     Keys,
     Tools,
     Servers,
@@ -38,11 +42,13 @@ enum Page {
     Journal,
 }
 
-const PAGES: [(Page, &str); 10] = [
+const PAGES: [(Page, &str); 12] = [
     (Page::Install, "Installation"),
+    (Page::Transcription, "Transcription"),
     (Page::Model, "Modèle"),
     (Page::Subagents, "Sous-agents"),
     (Page::Voice, "Voix"),
+    (Page::Notifications, "Notifications"),
     (Page::Keys, "Touches"),
     (Page::Tools, "Outils"),
     (Page::Servers, "Serveurs MCP"),
@@ -174,6 +180,9 @@ pub fn set(state: &Entity<InputState>, value: impl Into<SharedString>, window: &
 
 /// Affiche une page après avoir relu ce qu'elle montre.
 fn go(s: &mut Settings, page: Page) {
+    if s.page == Page::Voice && page != Page::Voice {
+        s.voice.speaker.stop_preview();
+    }
     s.page = page;
     match page {
         Page::Journal => s.journal.reload(),
@@ -386,9 +395,11 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.page {
             Page::Install => install::render(self, cx),
+            Page::Transcription => transcription::render(self, cx),
             Page::Model => model::render(self, window, cx),
             Page::Subagents => subagents::render(self, cx),
             Page::Voice => voice::render(self, cx),
+            Page::Notifications => notifications::render(self, cx),
             Page::Keys => keys::render(self, cx),
             Page::Tools => pages::render_tools(self, cx),
             Page::Servers => servers::render(self, cx),
@@ -476,8 +487,12 @@ fn apply_theme(cx: &mut App) {
     t.scrollbar_thumb_hover = h(FAINT);
 }
 
+struct Speaker(std::sync::Arc<crate::voice::Voice>);
+impl gpui::Global for Speaker {}
+
 /// Initialisation unique, au démarrage de l'application gpui.
-pub fn init(cx: &mut App) {
+pub fn init(cx: &mut App, voice: std::sync::Arc<crate::voice::Voice>) {
+    cx.set_global(Speaker(voice));
     gpui_component::init(cx);
     apply_theme(cx);
 }
@@ -499,7 +514,7 @@ pub fn open(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some("AlbertBot · réglages".into()), ..Default::default() }),
-        window_min_size: Some(size(px(860.), px(560.))),
+        is_resizable: false,
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
@@ -515,8 +530,19 @@ pub fn open(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // Imports explicites : le glob `gpui::*` apporte un attribut `test` qui masque celui de std.
-    use super::unique_name;
+    use super::{unique_name, PAGES};
+    use crate::theme::ROW_H;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn navigation_fits_the_window_without_scrolling() {
+        // En-tête 67 px, lignes de ROW_H séparées de 2 px, pied « Fichier » ~64 px.
+        let n = PAGES.len() as f32;
+        let nav = 67. + n * ROW_H + (n - 1.) * 2. + 64.;
+        // Fenêtre de 780 px, barre de titre comprise (marge large).
+        assert!(nav <= 780. - 48., "navigation de {nav} px");
+        assert_eq!(PAGES.len(), 12);
+    }
 
     #[test]
     fn unique_name_skips_taken_names() {

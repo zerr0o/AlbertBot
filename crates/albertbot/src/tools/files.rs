@@ -139,6 +139,9 @@ impl Files {
             "file_edit" => {
                 let path = self.checked(str_arg(args, "path")?, "Modifier", ctx).await?;
                 let (old, new) = (str_arg(args, "old")?, str_arg(args, "new")?);
+                if old.is_empty() || old == new {
+                    bail!("old doit être non vide et différent de new : aucune modification");
+                }
                 let text = std::fs::read_to_string(&path).with_context(|| format!("lecture de {}", show(&path)))?;
                 match text.matches(old).count() {
                     1 => {}
