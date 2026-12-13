@@ -7,7 +7,7 @@
 //! mais n'entre JAMAIS dans la capture.
 //! La fenêtre vit sur son propre thread (pump de messages = thread créateur) ;
 //! kick() n'utilise que des appels thread-safe (SetWindowPos + PostMessage).
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -50,14 +50,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }}
 
 pub struct Nudge {
-    hwnd: Arc<AtomicI64>,
+    hwnd: Arc<AtomicIsize>,
 }
 
 impl Nudge {
     /// Crée la fenêtre (32x32, topmost, no-activate) sur un thread dédié +
     /// WDA_EXCLUDEFROMCAPTURE. None si la création échoue (capture dégradée).
     pub fn spawn() -> Option<Self> {
-        let nudge = Self { hwnd: Arc::new(AtomicI64::new(0)) };
+        let nudge = Self { hwnd: Arc::new(AtomicIsize::new(0)) };
         let slot = Arc::clone(&nudge.hwnd);
         std::thread::Builder::new()
             .name("nudge".to_string())
@@ -90,23 +90,31 @@ impl Nudge {
                 // 09/12/2026 — carré noir gênerait) mais toujours composité par DWM
                 // → force le present. WDA_EXCLUDEFROMCAPTURE en plus : jamais capturé.
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 12, LWA_ALPHA);
+                if !super::overlay::exclude_from_capture(hwnd) {
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-                slot.store(hwnd.0 as i64, Ordering::Relaxed);
+                slot.store(hwnd.0 as isize, Ordering::Release);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                slot.store(0, Ordering::Release);
             })
             .ok()?;
         Some(nudge)
     }
 
+    pub(super) fn hwnd(&self) -> isize {
+        self.hwnd.load(Ordering::Acquire)
+    }
+
     /// Déplace le carré en (x, y) — coin haut-gauche de la sortie cible — puis
     /// bascule noir/blanc : garantit un present DWM sur CETTE sortie (multi-écran).
     pub fn kick(&self, x: i32, y: i32) {
-        let h = self.hwnd.load(Ordering::Relaxed);
+        let h = self.hwnd();
         if h == 0 {
             return; // thread pas encore prêt : la capture réessaiera
         }

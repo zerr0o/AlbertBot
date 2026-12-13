@@ -147,7 +147,14 @@ impl Desktop {
     }
 
     /// Capture en mémoire uniquement, sans ticket d’action ni export de diagnostic.
-    pub(crate) fn grab(&self, area: Option<Rect>, stop: &dyn Fn() -> bool) -> Result<capture::CaptureResult> {
+    pub(crate) fn grab_client(&self, focus: windows::Focus, stop: &dyn Fn() -> bool) -> Option<String> {
+        let clear = || !stop() && overlay::clear_for_capture(focus, self.nudge.as_ref().map(nudge::Nudge::hwnd));
+        if !clear() { return None; }
+        let image = self.grab(Some(focus.client), stop).ok()?;
+        (image.bounds == focus.client && clear()).then_some(image.base64)
+    }
+
+    fn grab(&self, area: Option<Rect>, stop: &dyn Fn() -> bool) -> Result<capture::CaptureResult> {
         let (output, region) = match area {
             None => (default_output(), None),
             Some(wr) => {

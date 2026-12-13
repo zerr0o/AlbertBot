@@ -23,19 +23,26 @@ pub fn check(test: &mut TestAppContext) {
     let normal = Window::take_test_frames().pop().unwrap();
     let (_, b) = BOXES.get().unwrap();
     assert!(super::painted(&normal, b, tr("Essai", "Test")), "missing ordinary status");
-    resize(cx, CONFIRM_HEIGHT);
-    for (clear, detail) in [
-        (false, tr("Lire le fichier de test ?", "Read the test file?").to_string()),
-        (true, tr("Déplacer le fichier de test ?", "Move the test file?").to_string()),
-        (true, "0123456789abcdef".repeat(10)),
+    let destinations = tr(
+        "Contexte vers https://model.example.org:8443 · voix : https://voice.example.org",
+        "Context to https://model.example.org:8443 · voice: https://voice.example.org",
+    );
+    for (state, clear, detail) in [
+        (State::Listening, false, destinations.to_string()),
+        (State::Listening, true, destinations.to_string()),
+        (State::Confirm, false, tr("Lire le fichier de test ?", "Read the test file?").to_string()),
+        (State::Confirm, true, tr("Déplacer le fichier de test ?", "Move the test file?").to_string()),
+        (State::Confirm, true, "0123456789abcdef".repeat(10)),
     ] {
+        let height = if state == State::Listening { HUD_HEIGHT } else { CONFIRM_HEIGHT };
+        resize(cx, height);
         assert!(detail.chars().count() <= DETAIL_LIMIT);
         let flag = Arc::new(AtomicBool::new(false));
         CLEAR.set(clear);
         BOXES.set(None);
         super::begin_frame();
         view.update_in(cx, |v, _, cx| {
-            v.state = State::Confirm;
+            v.state = state;
             v.detail = detail.clone().into();
             v.presented = Some(flag.clone());
             v.opacity = 0.; // Le fondu du pointeur ne doit pas masquer la question.
@@ -45,8 +52,8 @@ pub fn check(test: &mut TestAppContext) {
         let scene = super::frame();
         let (title, b) = BOXES.get().unwrap();
         assert!(title.top() >= px(0.) && title.bottom() <= b.top());
-        assert!(b.left() >= px(0.) && b.right() <= px(HUD_WIDTH) && b.bottom() <= px(CONFIRM_HEIGHT));
-        let heading = State::Confirm.label();
+        assert!(b.left() >= px(0.) && b.right() <= px(HUD_WIDTH) && b.bottom() <= px(height));
+        let heading = state.label();
         let counter = unread_label(123).unwrap();
         let mut line: Vec<_> = scene.iter().filter(|(x, y, _)| title.contains(&point(px(*x), px(*y)))).collect();
         line.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -87,7 +94,7 @@ pub fn check(test: &mut TestAppContext) {
         } else {
             resize(cx, 50.);
             assert!(!flag.load(Ordering::Acquire), "approval survived clipping");
-            resize(cx, CONFIRM_HEIGHT);
+            resize(cx, height);
             cx.update(|w, cx| w.test_next_frame(cx));
             assert!(!flag.load(Ordering::Acquire), "a lost approval was revived");
         }

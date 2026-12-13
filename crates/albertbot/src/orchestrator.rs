@@ -355,8 +355,9 @@ impl Orchestrator {
         self.deps.lat.event("ptt_down", json!({}));
         if self.answering.is_none() {
             self.look_target = crate::agent::LookTarget::pin(&self.deps.agent);
-            let hint = self.look_target.as_ref().map(crate::agent::LookTarget::hint);
-            self.deps.hud.status(hud::State::Listening, hint.as_deref().unwrap_or(tr("enregistrement", "recording")));
+            if self.look_target.is_none() {
+                self.deps.hud.status(hud::State::Listening, tr("enregistrement", "recording"));
+            }
         }
     }
 

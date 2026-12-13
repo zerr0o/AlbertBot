@@ -63,8 +63,7 @@ impl Confirm {
         {
             let mut slot = self.pending.lock().expect("confirm");
             if slot.is_some() || self.audio_failed() { return false; }
-            let presented = Arc::new(AtomicBool::new(false));
-            self.hud.prompt(shown, presented.clone());
+            let presented = self.hud.present(hud::State::Confirm, shown);
             *slot = Some(Question { id, deadline: Instant::now() + TIMEOUT, presented, recording: false, reply });
         }
         let _waiting = Waiting(self, id);

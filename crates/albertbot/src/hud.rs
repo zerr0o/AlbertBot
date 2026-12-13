@@ -130,9 +130,11 @@ impl Handle {
         self.send(state, text, None);
     }
 
-    /// Une question est transmise en entier, avec un accusé propre à son rendu.
-    pub(crate) fn prompt(&self, detail: &str, presented: Arc<AtomicBool>) {
-        self.send(State::Confirm, detail.to_owned(), Some(presented));
+    /// Question ou destination : texte intégral, accusé propre à cette présentation.
+    pub(crate) fn present(&self, state: State, detail: &str) -> Arc<AtomicBool> {
+        let presented = Arc::new(AtomicBool::new(false));
+        self.send(state, detail.to_owned(), Some(presented.clone()));
+        presented
     }
 
     fn send(&self, state: State, detail: String, presented: Option<Arc<AtomicBool>>) {
@@ -847,9 +849,8 @@ impl Hud {
 
 impl Render for Hud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Une question reste lisible même si le pointeur approche. Ne jamais
-        // accepter un oui si la zone obtenue ne contient pas tout le texte.
-        let confirming = self.state == State::Confirm;
+        // Ni fondu ni troncature pour une question ou une destination à acquitter.
+        let full_text = self.state == State::Confirm || self.presented.is_some();
         self.retry_prompt = false;
         if let Some(flag) = &self.presented {
             let viewport = window.viewport_size();
@@ -881,7 +882,7 @@ impl Render for Hud {
         // Surface, ligne et textes : jetons sombres de Prime Agent Studio.
         div()
             .size_full()
-            .opacity(if confirming { 1. } else { self.opacity })
+            .opacity(if full_text { 1. } else { self.opacity })
             .bg(gpui::rgba(theme::SURFACE_RAISED << 8 | 0xf0))
             .border_1()
             .border_color(gpui::rgb(theme::LINE))
@@ -914,9 +915,9 @@ impl Render for Hud {
                 div()
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .text_color(gpui::rgb(if confirming { theme::TEXT } else { theme::MUTED }))
-                    .when(confirming, |d| d.font_family(theme::FONT_MONO))
-                    .when(!confirming, |d| d.line_clamp(4).text_ellipsis())
+                    .text_color(gpui::rgb(if full_text { theme::TEXT } else { theme::MUTED }))
+                    .when(full_text, |d| d.font_family(theme::FONT_MONO))
+                    .when(!full_text, |d| d.line_clamp(4).text_ellipsis())
                     .child(self.detail.clone()),
             )
     }
@@ -1087,10 +1088,12 @@ mod tests {
         let AppMsg::Status { detail, .. } = rx.try_recv().unwrap() else { panic!() };
         assert_eq!(detail.chars().count(), DETAIL_LIMIT);
         assert!(detail.ends_with('…'));
-        hud.prompt(&full, Arc::new(AtomicBool::new(false)));
-        let AppMsg::Status { detail, presented, .. } = rx.try_recv().unwrap() else { panic!() };
-        assert_eq!(detail, full);
-        assert!(presented.is_some());
+        for state in [State::Listening, State::Confirm] {
+            let flag = hud.present(state, &full);
+            let AppMsg::Status { detail, presented: Some(shown), .. } = rx.try_recv().unwrap() else { panic!() };
+            assert_eq!(detail, full);
+            assert!(Arc::ptr_eq(&flag, &shown) && !flag.load(Ordering::Acquire));
+        }
     }
 
     #[test]

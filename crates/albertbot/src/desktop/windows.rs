@@ -48,7 +48,7 @@ pub fn foreground_hwnd() -> Option<i64> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Focus {
     pub hwnd: i64,
-    pid: u32,
+    pub pid: u32,
     pub client: Rect,
 }
 

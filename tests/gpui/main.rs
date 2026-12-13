@@ -362,6 +362,6 @@ fn main() {
         assert_eq!(clicks, 256);
         messages(&mut test);
         hud::check(&mut test);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 4 installation pages OK");
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages OK");
     }
 }

@@ -46,6 +46,20 @@ Require `OK Auto`. Compare the reported `albertbot.exe` hash with the same exter
 
 **CUDA 13.** The CUDA runtime is statically linked. cuBLAS 13 is not in the folder: the app looks next to the executable, then in `%CUDA_PATH%\bin\x64` or `%CUDA_PATH%\bin`. It also needs NVIDIA GPU 0 with compute capability ≥ 7.5 and a compatible driver. Otherwise the app falls back to the CPU: this is not a startup failure. Prefer an existing CUDA 13 installation; a DLL added next to the executable makes later checks fail and counts as an added prerequisite. “Install all” uses Parakeet on the CPU. For the GPU test, also install Whisper Large-v3 Turbo Q5, select it under Transcription, apply and repeat the requests. Record the **GPU request** (setting, label) separately from **hardware evidence** (observed GPU activity for albertbot.exe during speech recognition). Without evidence, record “CUDA not verified”.
 
+## 0.5 · Regarde ça / Look at this
+
+**FR.** Sur le profil d’essai, utilisez une voix locale et un modèle de test acceptant les images. Observez les requêtes côté modèle sans les conserver. Activez le contrôle du PC pour cet essai seulement. Deux fenêtres du Bloc-notes, sur un seul écran : A contient `TEST-A : fichier absent`, B contient `TEST-B`. Vérifiez l’adresse sur le bandeau pendant chaque appui.
+
+1. Dans A, sélectionnez `fichier absent` puis dites « Albert, regarde ça : reformule ce passage ». Attendu : uniquement cette sélection comme contexte, sans image, sans outil, texte d’origine intact. Sans sélection, aucune requête.
+2. Maximisez A : « Regarde cette fenêtre : explique l’erreur ». Attendu : une image de la zone cliente de A, pas de barre des tâches ni de B. Couvrez une partie de la zone avec une fenêtre toujours au premier plan sans changer la cible : refus.
+3. Recommencez en passant de A à B avant de relâcher la touche : refus, aucun contexte envoyé. Désactivez le contrôle du PC et appliquez : les deux commandes sont refusées. Aucune analyse dans l’historique.
+
+**EN.** Use a local voice and a test vision model on the trial profile. Inspect requests at the model without retaining them. Enable computer use only for this check. On one display, open two Notepad windows: A contains `TEST-A: file missing`, B contains `TEST-B`. Check the address on the overlay while holding the key each time.
+
+1. In A select `file missing`, then say “Hey Albert, look at this: rewrite the passage”. Expect only the selected context, no image, no tools and no edits. With no selection, expect no request.
+2. Maximize A: “Look at this window: explain the error”. Expect one image of A’s client area, no taskbar or B. Cover part of the client area with an always-on-top window without switching focus: expect refusal.
+3. Switch from A to B before releasing the key: expect refusal and no context sent. Turn off computer use and apply: both commands must be refused. No analysis in history.
+
 ## Fiche à remplir séparément / Record separately
 
 Une fiche par machine et tentative. Ne pas noter de noms, chemins, clés, adresses, texte privé ni données audio. / One record per machine and attempt. Exclude names, paths, keys, addresses, private text and audio data.

@@ -323,6 +323,7 @@ impl Api {
     fn start(cfg: &VoiceCfg, key: Option<String>, queue: PlaybackQueue, device_rate: u32, runtime: &tokio::runtime::Handle) -> Result<Self, &'static str> {
         // Un service muet ne bloque jamais la voix : délais bornés.
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none()) // Ne pas relayer la réponse à une autre destination.
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120));
@@ -586,6 +587,15 @@ mod tests {
         api.cancel();
         settled(&api).await;
         assert!(!api.failed.load(super::Ordering::Acquire) && queue.lock().unwrap().chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn voice_never_forwards_text_on_redirect() {
+        let (api, _, seen) = fake_service(Some(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        api.say("Test");
+        settled(&api).await;
+        assert_eq!(seen.len(), 1);
+        assert!(api.failed.load(super::Ordering::Acquire));
     }
 
     #[tokio::test]

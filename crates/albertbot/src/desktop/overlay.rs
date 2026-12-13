@@ -119,11 +119,7 @@ unsafe fn create_strip(hinst: HINSTANCE, screen: Screen, strip: (i32, i32, i32, 
             None,
         )
         .ok()?;
-        let mut affinity = 0u32;
-        let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
-            && GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok()
-            && affinity == WDA_EXCLUDEFROMCAPTURE.0;
-        if !excluded {
+        if !exclude_from_capture(hwnd) {
             let _ = DestroyWindow(hwnd);
             return None;
         }
@@ -330,11 +326,29 @@ pub(crate) fn unobscured(hwnd: HWND) -> bool {
     prompt_clear(&window_stack(&[hwnd], true), cloaked)
 }
 
-/// Pour une image de la fenêtre active, seul le HUD exclu des captures
-/// peut recouvrir la cible. Aucune exception pour les confirmations.
-pub(crate) fn clear_for_capture(id: i64) -> bool {
-    let mut stack = window_stack(&[HWND(id as *mut _)], true);
-    stack.retain(|l| !crate::hud::is_hud(l.id));
+pub(super) fn exclude_from_capture(hwnd: HWND) -> bool {
+    let mut affinity = 0;
+    unsafe {
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
+            && GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok()
+            && affinity == WDA_EXCLUDEFROMCAPTURE.0
+    }
+}
+
+/// Seuls le HUD et le carré DXGI exclus de la capture peuvent recouvrir la zone cliente.
+pub(super) fn clear_for_capture(focus: super::windows::Focus, nudge: Option<isize>) -> bool {
+    let stack = window_stack(&[HWND(focus.hwnd as *mut _)], true);
+    capture_clear(stack, focus.client, nudge, cloaked)
+}
+
+fn capture_clear(mut stack: Vec<Layer>, client: super::Rect, nudge: Option<isize>, cloaked: impl Fn(isize) -> Option<bool>) -> bool {
+    stack.retain(|l| !crate::hud::is_hud(l.id) && Some(l.id) != nudge);
+    let Some(target) = stack.last_mut() else { return false };
+    // Les bordures invisibles d’une fenêtre maximisée peuvent chevaucher la barre des tâches.
+    let (left, top, right, bottom) = target.rect;
+    let (x, y, w, h) = (client.x, client.y, client.w, client.h);
+    if x < left || y < top || x + w > right || y + h > bottom { return false; }
+    target.rect = (x, y, x + w, y + h);
     prompt_clear(&stack, cloaked)
 }
 
@@ -499,6 +513,20 @@ mod tests {
         // Entre deux de nos fenêtres : bloque celle du dessous.
         let s = [layer(8, true, false, (0, 0, 10, 10)), layer(2, false, true, hud), layer(9, true, false, hud)];
         assert_eq!(first_blocker(&s), Some(2));
+    }
+
+    #[test]
+    fn maximized_capture_checks_only_the_client_and_never_ignores_another_window() {
+        let client = crate::desktop::Rect { x: 0, y: 0, w: 1920, h: 1040 };
+        let window = layer(9, true, false, (-8, -8, 1928, 1048));
+        let taskbar = layer(1, false, true, (0, 1040, 1920, 1080));
+        let nudge = layer(2, false, true, (8, 8, 40, 40));
+        let clear = |stack| capture_clear(stack, client, Some(nudge.id), |_| Some(false));
+        assert!(clear(vec![taskbar, nudge, window]));
+        assert!(!clear(vec![layer(3, false, true, nudge.rect), window]));
+        assert!(!clear(vec![layer(1, false, true, (0, 1039, 1920, 1080)), window]));
+        assert!(!clear(vec![taskbar, nudge]));
+        assert!(!clear(vec![layer(9, true, false, (1, 0, 1920, 1040))]));
     }
 
     #[test]
