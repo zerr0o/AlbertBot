@@ -8,6 +8,7 @@ mod activity;
 mod hud;
 mod install;
 mod skills;
+mod watches;
 mod cuda { pub fn available() -> bool { cfg!(feature = "cuda") } }
 use install::{catalog as models, keys, stt, tts};
 mod transcription {
@@ -366,6 +367,7 @@ fn main() {
         hud::check(&mut test);
         let activity = activity::check(&mut test);
         let methods = skills::check(&mut test);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards OK");
+        let watches = watches::check(&mut test);
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks OK");
     }
 }

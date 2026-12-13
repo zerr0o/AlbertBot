@@ -170,6 +170,39 @@ After an exchange, say **“Remember this method”**. The configured model rece
 
 **Settings → Skills → Refresh** shows the local Markdown sheets. Use a short name (20 characters) and steps (56 characters), without proper names, secrets, paths or permissions. Each use supplies a new `{project}` without the old conversation. Creating, editing and deleting require approval. Clearing history does not remove methods.
 
+## Préviens-moi quand… / Notify me when… · 0.9
+
+| Action | Français | English |
+|---|---|---|
+| Arrivée / Arrival | Préviens-moi quand le fichier rapport.pdf arrive. | Notify me when the file report.pdf arrives. |
+| Modification / Change | Préviens-moi quand le fichier rapport point pdf change. | Notify me when the file report dot pdf changes. |
+| Lister / List | Liste mes surveillances. | List my watches. |
+| Suspendre / Pause | Suspends la surveillance 1. | Pause watch 1. |
+| Reprendre / Resume | Reprends la surveillance 1. | Resume watch 1. |
+| Supprimer / Delete | Supprime la surveillance 1. | Delete watch 1. |
+
+**FR.** Mini-essai : activez les notifications, demandez l’arrivée de `rapport.pdf`, puis relancez AlbertBot. Créez ensuite ce fichier dans le dossier de travail. Après quelques secondes, appuyez brièvement sur la touche agent : Albert annonce l’arrivée de `rapport.pdf`. Les surveillances figurent aussi dans **Réglages → Notifications**, avec **Pause**, **Reprendre** et **Supprimer**.
+
+Limites :
+
+- Un nom de fichier simple du dossier de travail, sans chemin. 16 surveillances maximum. Créer ou reprendre exige les notifications activées.
+- AlbertBot lit seulement les métadonnées (date de création, date d’écriture, taille) toutes les 5 secondes, pas le contenu. Il doit tourner pour détecter un changement.
+- Les événements intermédiaires ne sont pas garantis : plusieurs changements entre deux lectures donnent une seule alerte. Si le fichier existe déjà, seule la prochaine arrivée est signalée.
+- Une pause ignore les changements survenus pendant la pause. Si le dossier de travail change, la surveillance se met en pause ; recréez-la.
+- Suspendre ou supprimer agit seulement sur le suivi. Le fichier est conservé. Aucune action n’est lancée par une alerte.
+- Les surveillances et leurs alertes sont enregistrées dans `logs/notifications.json`, indépendamment de l’historique. Le chemin du dossier n’y est pas écrit, seulement une empreinte.
+
+**EN.** Quick test: turn notifications on, ask to watch for `report.pdf`, then restart AlbertBot. Create the file in the working folder. After a few seconds, tap the talk key: Albert reports that `report.pdf` arrived. **Settings → Notifications** also lists watches with **Pause**, **Resume** and **Delete**.
+
+Limits:
+
+- A simple file name in the working folder, no path. Up to 16 watches. Creating or resuming requires notifications on.
+- AlbertBot reads only metadata (creation time, write time, size) every 5 seconds, never the content. It must be running to detect a change.
+- Intermediate events are not guaranteed: several changes between two checks give one alert. If the file already exists, only the next arrival is reported.
+- Changes made during a pause are ignored. If the working folder changes, the watch pauses; create a new one.
+- Pause and delete affect only the watch. The file is kept. An alert never starts an action.
+- Watches and their alerts are saved in `logs/notifications.json`, separate from history. The folder path is not stored, only a hash.
+
 ## Mémoire et confidentialité / Memory and privacy
 
 **Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, **Conserver l’historique** est activé, y compris pour une configuration sans ce réglage ; les captures restent désactivées. Une valeur `keep_history = false` déjà enregistrée est respectée. Désactiver ne supprime pas les anciens fichiers. Changer de mode réinitialise la conversation en mémoire. Sans conservation, une mission ne peut être reprise que tant qu’AlbertBot reste ouvert.

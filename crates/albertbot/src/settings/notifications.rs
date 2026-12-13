@@ -138,6 +138,71 @@ fn inbox(cx: &mut Context<Settings>) -> Div {
         .when(more > 0, |d| d.child(ui::help(crate::tr_fmt!("Et {more} de plus, lues ensuite dans l'ordre.", "And {more} more, read next in order."))))
 }
 
+/// Libellé d'une surveillance : numéro, fichier, condition et état.
+fn watch_line(w: &crate::inbox::watch::Info) -> String {
+    let (id, file) = (w.id, &w.file);
+    let what = if w.change { tr("modification", "change") } else { tr("arrivée", "arrival") };
+    let line = crate::tr_fmt!("N° {id} · {file} · {what}", "No. {id} · {file} · {what}");
+    if w.paused { line + tr(" · en pause", " · paused") } else { line }
+}
+
+/// Surveillances de fichiers : lecture de l'état en mémoire, sans I/O.
+/// Pause, Reprendre et Supprimer agissent tout de suite, sans « Appliquer ».
+fn watches(cx: &mut Context<Settings>) -> Div {
+    use crate::inbox::watch::{self, Command};
+    let list = watch::snapshot();
+    let act = |cmd: Command| move |this: &mut Settings, e: &ClickEvent, _: &mut Window, cx: &mut Context<Settings>| {
+        if e.click_count() != 1 { return; }
+        this.note = watch::apply(cmd.clone());
+        cx.notify();
+    };
+    ui::section(
+        tr("Surveillances de fichiers", "File watches"),
+        Some(tr(
+            "« Préviens-moi quand le fichier rapport.pdf arrive », ou « change ». Dossier de travail seulement ; seules les métadonnées du fichier sont lues. Créer ou reprendre exige les notifications activées.",
+            "\"Notify me when the file report.pdf arrives\", or \"changes\". Working folder only; only the file's metadata is read. Creating or resuming requires notifications on.",
+        )),
+    )
+        .when(list.is_empty(), |d| d.child(ui::help(tr("Aucune surveillance.", "No watches."))))
+        .when(!list.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .children(list.iter().enumerate().map(|(i, w)| {
+                        let id = w.id;
+                        let (label, cmd) = if w.paused {
+                            (tr("Reprendre", "Resume"), Command::Resume(id))
+                        } else {
+                            (tr("Pause", "Pause"), Command::Pause(id))
+                        };
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .when(i > 0, |d| d.border_t_1().border_color(c(LINE_SOFT)))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(TEXT_META))
+                                    .line_height(px(17.))
+                                    .text_color(c(if w.paused { MUTED } else { TEXT }))
+                                    .child(watch_line(w)),
+                            )
+                            .child(ui::button(("w-toggle", id), label, Kind::Secondary).on_click(cx.listener(act(cmd))))
+                            .child(ui::button(("w-remove", id), tr("Supprimer", "Remove"), Kind::Danger).on_click(cx.listener(act(Command::Remove(id)))))
+                    })),
+            )
+        })
+}
+
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let n = &s.cfg.notifications;
     let off = !n.enabled;
@@ -212,6 +277,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             })),
         ))
         .when(live, |d| d.child(inbox(cx)))
+        .child(watches(cx))
         .when(!live && n.enabled, |d| {
             d.child(div().pt(px(14.)).border_t_1().border_color(c(LINE)).child(ui::status(AMBER, tr("Appliquer pour activer les notifications", "Apply to turn on notifications"))))
         })

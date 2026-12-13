@@ -1,5 +1,6 @@
 //! Réception privée. Une seule réservation avant l'affichage Windows ; la
 //! consultation vocale est une action locale distincte, jamais un tour du modèle.
+pub(crate) mod watch;
 use crate::config::{self, Notifications};
 use crate::i18n::{language, Language};
 use crate::mission_report::{Brief, Mode, Requires, safe_line};
@@ -60,6 +61,10 @@ impl Alert {
     /// Données de lecture, pas de commande. Le numéro d'exécution désigne
     /// précisément le bilan entendu même si la mission a été reprise depuis.
     fn detail(&self, t: i64, lang: Language) -> String {
+        // Ne jamais injecter le nom du fichier dans les outils du modèle.
+        if self.key.starts_with("watch:") {
+            return watch::reference(self, lang);
+        }
         let Some((id, run)) = self.mission_ref() else { return self.label(t, lang) };
         serde_json::json!({"id":id, "run":run.to_string(), "state":self.kind,
             "brief":self.brief.as_deref()}).to_string()
@@ -76,6 +81,7 @@ impl Alert {
                 else if en { format!("Appointment in {} minutes", (left + 59) / 60) }
                 else { format!("Rendez-vous dans {} minutes", (left + 59) / 60) }
             }
+            Kind::Reminder if self.key.starts_with("watch:") => watch::label(self, lang),
             Kind::Reminder if self.message.is_empty() => tl(lang, "C’est l’heure de ton rappel", "Time for your reminder").into(),
             // Le texte du rappel appartient à l'utilisateur : jamais traduit.
             Kind::Reminder if en => format!("Reminder: {}", self.message),
@@ -97,6 +103,10 @@ struct Queue {
     #[serde(skip)]
     write_blocked: bool,
     alerts: Vec<Alert>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    watches: Vec<watch::Watch>,
+    #[serde(default)]
+    last_watch_id: u64,
     paused_until: i64,
     last_sound: i64,
     #[serde(skip)]
@@ -440,7 +450,9 @@ pub fn configure(cfg: &Notifications) {
     COUNT.store(0, Ordering::Relaxed);
     let reset = !cfg.enabled && q.paused_until != 0;
     if reset { q.paused_until = 0; }
-    if q.clean(now(), cfg) || reset { save(&q); }
+    let paused = !cfg.enabled && q.watches.iter().any(|w| !w.info.paused);
+    if paused { for w in &mut q.watches { w.info.paused = true; } }
+    if q.clean(now(), cfg) || reset || paused { save(&q); }
     for a in &mut q.alerts { if a.kind == Kind::Agenda { a.confirmed = false; } }
     // Amorcer le cache une seule fois après restauration, jamais au moment
     // d'un appui. Ne pas retenir le verrou pendant la lecture du journal.

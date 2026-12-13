@@ -880,6 +880,7 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
     let _ = INJECT.set(Injection { tx: inject_tx, faults: deps.voice.faults.clone() });
     crate::inbox::configure(&config::get().notifications);
+    let watches = tokio::spawn(crate::inbox::watch::run());
     let mut alerts = tokio::time::interval(Duration::from_millis(500));
     alerts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -938,6 +939,7 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
             downloads = false;
         }
     }
+    watches.abort();
     if let Some(job) = orch.agenda.take() { job.abort(); }
     orch.dictation_stop.store(true, Ordering::Release);
     orch.mute.update(None);

@@ -1,6 +1,6 @@
 [package]
 name = "albertbot"
-version = "0.8.0-dev"
+version = "0.9.0-dev"
 edition = "2024"
 
 [features]

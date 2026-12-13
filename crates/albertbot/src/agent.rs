@@ -4,6 +4,7 @@
 mod look;
 mod methods;
 mod projects;
+mod watches;
 pub(crate) const PROJECTS_FILE: &str = "projects.json";
 pub(crate) use look::Target as LookTarget;
 use serde_json::{json, Value};
@@ -526,7 +527,13 @@ impl Agent {
         }
         let ctx = Ctx::new(cancel, self.confirm.clone());
         // Avant le journal et le modèle, y compris si la commande est incomplète.
-        let local = match projects::answer(&text, &ctx, &self.lat) {
+        let direct = if let Some(cmd) = watches::command(&text) {
+            if ctx.stopped() || !self.confirm.available() { return; }
+            Some(crate::inbox::watch::apply(cmd))
+        } else {
+            projects::answer(&text, &ctx, &self.lat)
+        };
+        let local = match direct {
             Some(reply) => Some(methods::Response::Say(reply)),
             None => methods::answer(self, &text, &ctx).await,
         };
