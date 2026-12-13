@@ -209,7 +209,7 @@ struct Turn {
     cancel: Arc<AtomicBool>,
     reading: Arc<Mutex<Option<crate::inbox::Reading>>>,
     // Propre au tour : aucun résultat tardif ne peut relancer une autre écoute.
-    question: Option<tokio::sync::oneshot::Receiver<()>>,
+    reply: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 /// Durées depuis le même repère. Une absence n'est jamais un zéro mesuré.
@@ -333,7 +333,7 @@ impl Orchestrator {
     /// repos, car pendant un tour le micro a pu capter la voix de l'assistant.
     fn start_recording(&mut self, pressed: Instant) {
         self.drop_listener();
-        if let Some(turn) = &mut self.turn { turn.question = None; }
+        if let Some(turn) = &mut self.turn { turn.reply = None; }
         let keep_preroll = self.state == State::Ready && !self.deps.voice.playing();
         self.deps.voice.stop_preview();
         self.pressed = pressed;
@@ -500,9 +500,9 @@ impl Orchestrator {
         let turn_cancel = cancel.clone();
         let reading = Arc::new(Mutex::new(None));
         let receipt = reading.clone();
-        let (asked, question) = tokio::sync::oneshot::channel();
-        let question = (matches!(input, Input::HandsFree(_) | Input::Speech(..))
-            && !self.free_paused && hands_free::enabled(&config::get())).then_some(question);
+        let (replied, reply) = tokio::sync::oneshot::channel();
+        let reply = (matches!(input, Input::HandsFree(_) | Input::Speech(..))
+            && !self.free_paused && hands_free::enabled(&config::get())).then_some(reply);
         let look = self.look_target.take().filter(|_| ptt);
         let desktop = self.deps.desktop.clone();
         let voice = self.deps.voice.clone();
@@ -553,10 +553,10 @@ impl Orchestrator {
             }
             hud.status(hud::State::Thinking, &format!("« {text} »"));
             if !agent.look(&text, look, desktop, turn_cancel.clone()).await && agent.turn(text, turn_cancel).await {
-                let _ = asked.send(());
+                let _ = replied.send(());
             }
         });
-        self.turn = Some(Turn { started: t0, ptt, task, cancel, reading, question });
+        self.turn = Some(Turn { started: t0, ptt, task, cancel, reading, reply });
     }
 
     fn start_agenda(&mut self) {
@@ -643,9 +643,9 @@ impl Orchestrator {
     /// à synthétiser ni à jouer).
     fn follow_turn(&mut self, speaking: bool) {
         if let Some(turn) = &mut self.turn {
-            if turn.question.is_some() && (self.dictating.is_some() || self.deps.confirm.is_pending()
+            if turn.reply.is_some() && (self.dictating.is_some() || self.deps.confirm.is_pending()
                 || !self.deps.confirm.available() || self.deps.hud.state() == hud::State::Error) {
-                turn.question = None;
+                turn.reply = None;
             }
         }
         let playing = self.deps.voice.playing();
@@ -665,7 +665,7 @@ impl Orchestrator {
                     if let Some(batch) = turn.reading.lock().expect("notification").take() {
                         crate::inbox::finish(batch);
                     } else if !turn.cancel.load(Ordering::Acquire)
-                        && turn.question.as_mut().is_some_and(|q| q.try_recv().is_ok()) {
+                        && turn.reply.as_mut().is_some_and(|q| q.try_recv().is_ok()) {
                         // Laisser passer l'écho, jamais une relance différée après une pause.
                         self.follow_up_until = Some(Instant::now() + Duration::from_secs(2));
                     }
@@ -715,6 +715,7 @@ impl Orchestrator {
             if let Some(chord) = keys::active_chord(&config::get().keys.agent, &self.down) {
                 self.hold_chord(&chord, false);
                 self.cancel_press = true;
+                if let Some(s) = &self.listener { s.trace(&self.deps, received, "hf_cancel"); }
                 self.drop_listener();
                 self.deps.audio_state.lock().expect("audio").preroll.clear();
                 self.set_ready(tr("Écoute annulée", "Listening cancelled"));
@@ -1043,7 +1044,7 @@ mod tests {
             orch.state = State::Working { speaking: true };
             orch.turn = Some(Turn {
                 started: Instant::now(), ptt: true, cancel: cancel.clone(),
-                task: tokio::spawn(std::future::pending()), reading: Arc::default(), question: None,
+                task: tokio::spawn(std::future::pending()), reading: Arc::default(), reply: None,
             });
             orch.dictating = Some(42);
             orch.pending_reload = Some((*config::get()).clone());

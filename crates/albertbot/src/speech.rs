@@ -146,23 +146,37 @@ fn frame_levels(samples: &[f32], rate: u32) -> Vec<f32> {
 /// « oui » en remplit bien plus.
 const MIN_SPEECH_FRAMES: usize = 3;
 
-/// Vrai si l'enregistrement contient autre chose que du silence ou un bruit
-/// bref (clic, choc), qui ferait halluciner la transcription.
-pub fn has_speech(samples: &[f32], rate: u32) -> bool {
-    frame_levels(samples, rate).into_iter().filter(|&l| l > NOISE_FLOOR).count() >= MIN_SPEECH_FRAMES
+/// Durée des trames audibles, sans compter le silence du pré-roll.
+pub(crate) fn voiced_ms(samples: &[f32], rate: u32) -> usize {
+    frame_levels(samples, rate).into_iter().filter(|&l| l > NOISE_FLOOR).count() * FRAME_MS
 }
 
-/// Vrai si l'enregistrement finit par au moins `silence_ms` de silence : la
-/// phrase en cours est terminée. Le seuil suit le niveau de la voix (12 % de
-/// la trame la plus forte), donc il ne dépend pas du gain du micro.
+/// Le seuil anti-clic du mode manuel et du mot de réveil reste inchangé.
+pub fn has_speech(samples: &[f32], rate: u32) -> bool {
+    voiced_ms(samples, rate) >= MIN_SPEECH_FRAMES * FRAME_MS
+}
+
+/// Dictée et mot de réveil : seuil habituel à 12 % du pic.
 pub fn phrase_ended(samples: &[f32], rate: u32, silence_ms: u64) -> bool {
+    quiet_tail(samples, rate, silence_ms, 0.12)
+}
+
+/// En mains libres un début fort ne doit pas masquer la suite dite plus bas.
+/// Garder une dynamique de 28 dB (4 % du pic) et mesurer la durée complète
+/// depuis la fin du bloc, même si sa taille n’est pas un multiple de 20 ms.
+pub(crate) fn request_ended(samples: &[f32], rate: u32, silence_ms: u64) -> bool {
+    let needed = rate as usize * silence_ms as usize / 1000;
+    if samples.len() < needed { return false; }
+    let frame = (rate as usize * FRAME_MS / 1000).max(1);
+    quiet_tail(&samples[samples.len() % frame..], rate, silence_ms, 0.04)
+}
+
+fn quiet_tail(samples: &[f32], rate: u32, silence_ms: u64, ratio: f32) -> bool {
     let levels = frame_levels(samples, rate);
     let needed = (silence_ms as usize / FRAME_MS).max(1);
-    if levels.len() < needed {
-        return false;
-    }
+    if levels.len() < needed { return false; }
     let peak = levels.iter().copied().fold(0.0f32, f32::max);
-    let quiet = NOISE_FLOOR.max(peak * 0.12);
+    let quiet = NOISE_FLOOR.max(peak * ratio);
     levels[levels.len() - needed..].iter().all(|&l| l < quiet)
 }
 

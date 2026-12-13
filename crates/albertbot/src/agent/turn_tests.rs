@@ -177,15 +177,15 @@ impl Case {
 }
 
 #[tokio::test]
-async fn only_a_final_spoken_question_invites_a_reply() {
+async fn a_final_spoken_reply_invites_a_follow_up_without_a_question_mark() {
     bilingual(async |case| {
-        for (text, expected) in [("Une question ? C’est fini.", false), ("**Tu veux continuer ?**  ", true),
-            ("Oui. Quel projet ?", true), ("C’est noté.", false)] {
-            let (question, _) = tokio::join!(
+        for (text, expected) in [("Une question ? C’est fini.", true), ("**Tu veux continuer ?**  ", true),
+            ("Oui. Quel projet ?", true), ("C’est noté.", true), ("***", false)] {
+            let (spoken, _) = tokio::join!(
                 case.agent.turn(tr("Un exemple.", "An example.").into(), Arc::default()),
                 case.send(json!({"content":text})),
             );
-            assert_eq!(question, expected, "{text}");
+            assert_eq!(spoken, expected, "{text}");
         }
     }).await;
 }

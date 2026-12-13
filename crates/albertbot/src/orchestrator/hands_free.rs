@@ -1,4 +1,4 @@
-//! « Albert » seul ou question finale jouée, bip, une seule phrase puis bip de fin.
+//! « Albert » seul ou réponse finale jouée, bip, une seule phrase puis bip de fin.
 //! La veille ne transmet jamais le texte ambiant au modèle.
 use super::{Deps, Input, Orchestrator, config, hud, stt, utterance::{Kind, Segment, Utterance}};
 use crate::i18n::Language;
@@ -62,6 +62,19 @@ impl Session {
         self.awake() || self.utterance.active() || self.decoding.is_some()
     }
 
+    // Seulement après activation. Aucun texte, échantillon ni événement ambiant.
+    pub(super) fn trace(&self, d: &Deps, now: Instant, code: &'static str) {
+        if self.awake() {
+            let ms = now.saturating_duration_since(self.listening.unwrap_or(self.issued)).as_millis();
+            d.lat.event("hands_free", serde_json::json!({"code":code, "ms":ms}));
+        }
+    }
+
+    fn reset(&self, d: &Deps, now: Instant, code: &'static str) -> Action {
+        self.trace(d, now, code);
+        Action::Reset
+    }
+
     fn decoded(&mut self, text: &str, hud: &hud::Handle, now: Instant) -> Action {
         match self.phase {
             Phase::Wake if words(text) == "albert" => {
@@ -81,6 +94,7 @@ impl Session {
     fn begin_decode(&mut self, d: &Deps, now: Instant) -> oneshot::Sender<Option<String>> {
         // Couper dès la fin de phrase, sans prendre la suite ni le bip dans le tampon.
         d.audio_state.lock().expect("audio").hands_free = None;
+        self.trace(d, now, "hf_captured");
         self.listening = None;
         self.issued = now;
         self.utterance = Utterance::default();
@@ -97,18 +111,20 @@ impl Session {
     fn tick(&mut self, d: &Deps, now: Instant) -> Action {
         if let Some(rx) = &mut self.decoding {
             let expected = if self.phase == Phase::Request { hud::State::Thinking } else { hud::State::Listening };
-            if d.hud.state() != expected || !self.shown.load(Ordering::Acquire) { return Action::Reset; }
+            if d.hud.state() != expected || !self.shown.load(Ordering::Acquire) { return self.reset(d, now, "hf_hud"); }
             let result = match rx.try_recv() {
                 Ok(Some(text)) => text,
                 Err(oneshot::error::TryRecvError::Empty) if now.duration_since(self.issued) < Duration::from_secs(15) => return Action::Wait,
                 _ => return Action::Error,
             };
             self.decoding = None;
-            return self.decoded(&result, &d.hud, now);
+            let action = self.decoded(&result, &d.hud, now);
+            if action == Action::Reset { self.trace(d, now, "hf_rejected"); }
+            return action;
         }
-        if d.hud.state() != hud::State::Listening { return Action::Reset; }
+        if d.hud.state() != hud::State::Listening { return self.reset(d, now, "hf_hud"); }
         if !self.shown.load(Ordering::Acquire) {
-            if self.listening.is_some() || now.duration_since(self.issued) > Duration::from_secs(2) { return Action::Reset; }
+            if self.listening.is_some() || now.duration_since(self.issued) > Duration::from_secs(2) { return self.reset(d, now, "hf_hud"); }
             return Action::Wait;
         }
         if self.phase == Phase::Cue {
@@ -118,31 +134,38 @@ impl Session {
         let cap = d.native_rate as usize / 2;
         let Some(started) = self.listening else {
             if d.voice.wake_pending() {
-                return if now.duration_since(self.issued) > Duration::from_secs(2) { Action::Reset } else { Action::Wait };
+                return if now.duration_since(self.issued) > Duration::from_secs(2) { self.reset(d, now, "hf_output") } else { Action::Wait };
             }
             // Commencer à neuf, sans le pré-roll de la touche ni le mot « Albert ».
+            self.trace(d, now, if self.follow_up { "hf_follow_up" } else { "hf_request" });
             self.listening = Some(now);
             self.last_audio = now;
             d.audio_state.lock().expect("audio").hands_free = Some(Vec::with_capacity(cap));
             return Action::Wait;
         };
-        if now.duration_since(self.last_audio) > GAP { return Action::Reset; }
         self.samples.clear();
         {
             let mut audio = d.audio_state.lock().expect("audio");
-            let Some(buf) = &mut audio.hands_free else { return Action::Reset };
-            if buf.len() >= cap { return Action::Reset; }
-            if buf.is_empty() { return Action::Wait; }
-            std::mem::swap(&mut self.samples, buf);
+            if let Some(buf) = &mut audio.hands_free {
+                std::mem::swap(&mut self.samples, buf);
+            } else {
+                drop(audio);
+                return self.reset(d, now, "hf_audio_gap");
+            }
         }
+        if self.samples.len() >= cap { return self.reset(d, now, "hf_overflow"); }
+        // Un tick retardé n'est pas une panne du micro si les échantillons sont là.
+        let pending = Duration::from_secs_f64(self.samples.len() as f64 / d.native_rate as f64);
+        if now.duration_since(self.last_audio) > GAP + pending { return self.reset(d, now, "hf_audio_gap"); }
+        if self.samples.is_empty() { return Action::Wait; }
         self.last_audio = now;
         let wake = self.phase == Phase::Wake;
         let kind = if wake { Kind::Wake } else if self.follow_up { Kind::Reply } else { Kind::Request };
         match self.utterance.feed(&self.samples, d.native_rate, kind) {
-            Segment::Waiting if !wake && !self.utterance.active() && now.duration_since(started) >= START_LIMIT => Action::Reset,
+            Segment::Waiting if !wake && !self.utterance.active() && now.duration_since(started) >= START_LIMIT => self.reset(d, now, "hf_timeout"),
             Segment::Waiting => Action::Wait,
             Segment::Discard if wake => Action::Wait,
-            Segment::Discard => Action::Reset,
+            Segment::Discard => self.reset(d, now, "hf_discard"),
             Segment::Speech(samples) => {
                 let tx = self.begin_decode(d, now);
                 tokio::task::spawn_blocking(move || {
@@ -180,6 +203,7 @@ impl Orchestrator {
     pub(super) fn listen_idle(&mut self) {
         if self.free_paused || self.cancel_press || !enabled(&config::get()) || !self.agent_ready || !self.idle()
             || self.deps.confirm.is_pending() || stt::loaded().is_none() || !self.deps.confirm.available() {
+            if let Some(s) = &self.listener { s.trace(&self.deps, Instant::now(), "hf_guard"); }
             self.drop_listener();
             return;
         }
@@ -201,6 +225,7 @@ impl Orchestrator {
             return;
         }
         if !self.deps.voice.quiet_for_listening(captured) {
+            if let Some(s) = &self.listener { s.trace(&self.deps, now, "hf_output"); }
             self.drop_listener();
             return;
         }
@@ -210,6 +235,7 @@ impl Orchestrator {
             Action::Reset => self.drop_listener(),
             Action::Suspend => self.suspend_listener(),
             Action::Error => {
+                session.trace(&self.deps, now, "hf_stt_error");
                 self.suspend_listener();
                 self.deps.hud.status(hud::State::Error, stt::load_error());
             }
@@ -323,6 +349,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delayed_tick_with_audio_keeps_listening_but_a_real_gap_and_overflow_stop_it() {
+        Deps::simulated(async |d, _, _| {
+            let start = Instant::now();
+            let mut s = ready(&d, start);
+            s.phase = Phase::Request;
+            for _ in 0..9 { mic(&d, 0.3); }
+            let later = start + Duration::from_millis(460);
+            assert_eq!(s.tick(&d, later), Action::Wait);
+            assert!(s.utterance.active());
+            assert_eq!(s.tick(&d, later + GAP + Duration::from_millis(1)), Action::Reset);
+            let mut s = ready(&d, start);
+            s.phase = Phase::Request;
+            for _ in 0..10 { mic(&d, 0.3); }
+            assert_eq!(s.tick(&d, later), Action::Reset);
+            let log = std::fs::read_to_string(d.lat.path()).unwrap();
+            assert!(log.contains("hf_audio_gap") && log.contains("hf_overflow"));
+        }).await;
+    }
+
+    #[tokio::test]
     async fn quiet_setting_no_tone_timeout_only_before_speech_and_lost_overlay_cancels() {
         Deps::simulated(async |d, _, _| {
             let start = Instant::now();
@@ -349,21 +395,21 @@ mod tests {
         }).await;
     }
 
-    async fn finished_turn(orch: &mut Orchestrator, question: bool) {
-        let (asked, rx) = oneshot::channel();
-        if question { asked.send(()).unwrap(); }
+    async fn finished_turn(orch: &mut Orchestrator, reply: bool) {
+        let (replied, rx) = oneshot::channel();
+        if reply { replied.send(()).unwrap(); }
         let task = tokio::spawn(async {});
         while !task.is_finished() { tokio::task::yield_now().await; }
         orch.state = super::super::State::Working { speaking: false };
         orch.deps.hud.status(hud::State::Thinking, "");
         orch.turn = Some(super::super::Turn {
             started: Instant::now(), ptt: false, task, cancel: Arc::default(),
-            reading: Arc::default(), question: Some(rx),
+            reading: Arc::default(), reply: Some(rx),
         });
     }
 
     #[tokio::test]
-    async fn only_delivered_questions_reopen_once_after_echo_and_accept_conversational_yes_no() {
+    async fn only_delivered_replies_reopen_once_after_echo_and_accept_conversational_yes_no() {
         Deps::simulated(async |d, queue, _| {
             let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
             let mut cfg = (*config::get()).clone();
@@ -371,17 +417,17 @@ mod tests {
             cfg.audio.hands_free = true;
             cfg.audio.cues = true;
             config::TEST_CONFIG.scope(cfg.into(), async {
-                for (asked, audible, success) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
+                for (replied, audible, success) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
                     orch.deps.voice.begin_turn();
                     orch.deps.voice.simulated_delivery(success);
-                    finished_turn(&mut orch, asked).await;
+                    finished_turn(&mut orch, replied).await;
                     queue.lock().unwrap().push(0, vec![if audible { 0.2 } else { 0. }].into());
                     orch.follow_turn(false);
                     assert!(orch.turn.is_some() && orch.follow_up_until.is_none());
                     queue.lock().unwrap().render(&mut [0.; 16], 1);
                     orch.follow_turn(true);
                     assert!(orch.idle());
-                    assert_eq!(orch.follow_up_until.is_some(), asked && audible && success);
+                    assert_eq!(orch.follow_up_until.is_some(), replied && audible && success);
                 }
                 let now = Instant::now();
                 orch.listen_at(now);
@@ -400,7 +446,7 @@ mod tests {
                 orch.listen_at(now);
                 assert!(orch.deps.audio_state.lock().unwrap().hands_free.is_some());
                 let s = orch.listener.as_mut().unwrap();
-                for text in ["Oui !", "Non."] {
+                for text in ["Oui !", "Non.", "Je préfère demain matin."] {
                     assert_eq!(s.decoded(text, &orch.deps.hud, now), Action::Send(text.into()));
                 }
                 let tx = s.begin_decode(&orch.deps, now);

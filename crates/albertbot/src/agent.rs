@@ -515,8 +515,8 @@ impl Agent {
         }
     }
 
-    /// Vrai uniquement pour une réponse finale destinée à la voix qui finit par
-    /// une question. L'orchestrateur vérifie séparément sa lecture effective.
+    /// Vrai si une réponse finale de conversation est partie vers la voix,
+    /// quelle que soit sa ponctuation. L'orchestrateur vérifie sa lecture effective.
     pub async fn turn(&self, text: String, cancel: Arc<AtomicBool>) -> bool {
         let t0 = Instant::now();
         let requested = chrono::Utc::now().timestamp();
@@ -542,7 +542,7 @@ impl Agent {
                 if !ctx.cancelled() && self.confirm.available() {
                     self.hud.status(hud::State::Thinking, &reply);
                     self.voice.say(&reply);
-                    return !ctx.blocked() && reply.trim_end().ends_with('?');
+                    return !ctx.blocked() && !reply.trim().is_empty();
                 }
                 return false;
             }
@@ -575,9 +575,10 @@ impl Agent {
             };
             if let Some(log) = &mut tape { log.messages.push(json!({"role":"assistant", "content":answer})); }
             self.voice.say(answer);
-            if !result.starts_with("erreur :") { self.conversation.settle_effects(); }
+            let ok = !result.starts_with("erreur :");
+            if ok { self.conversation.settle_effects(); }
             self.conversation.record(text, answer.into(), self.llm.clone());
-            return false;
+            return ok && !ctx.stopped();
         }
         let mut messages;
         let context = if let Some(target) = method {
@@ -720,9 +721,8 @@ impl Agent {
         if !answer.trim().is_empty() && !ctx.cancelled() {
             if !ctx.blocked() { self.conversation.settle_effects(); }
             if let Some(log) = &mut tape { log.messages.push(json!({ "role": "assistant", "content": answer })); }
-            let question = spoke && !ctx.blocked() && clean_for_tts(&answer).ends_with('?');
             self.conversation.record(text, answer, self.llm.clone());
-            return question;
+            return spoke && !ctx.stopped();
         }
         false
     }

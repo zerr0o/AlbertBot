@@ -138,15 +138,15 @@ fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictatio
     ui::section(title, None).child(div().flex().flex_col().children(rows)).child(div().pt(px(8.)).flex().child(action))
 }
 
-/// Mains libres : « Albert » seul, bip d'appui, une demande, bip de fin ; relance sans « Albert » si la réponse finit par une question ; français seulement. Pris en compte par Appliquer.
+/// Mains libres : « Albert » seul, bip d'appui, une demande, bip de fin ; après chaque réponse vocale jouée, bip puis réponse directe sans « Albert » ; français seulement. Pris en compte par Appliquer.
 /// En anglais, l'interrupteur reste utilisable pour désactiver, jamais pour activer.
 fn hands_free(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let on = s.cfg.audio.hands_free;
     let french = s.cfg.language == Language::Fr;
     let about = if french {
         tr(
-            "Désactivé par défaut. Au repos, bandeau vert : dites « Albert » seul, attendez le bip d'appui, puis dites une seule demande. Après 0,5 s de silence, bip de fin : elle part avec les droits de l'agent. Si la réponse vocale finit par une question, bip puis relance : répondez sans redire « Albert » ; « oui » ou « non » suffit. Sans parole sous 5 s : retour en veille. Touche de parole ou « Annule » : annulation. Bips si Sons d'appui est actif, sinon suivez le bandeau. Toute voix audible peut déclencher une demande. Reconnaissance locale. Échap suspend le mode jusqu'à Appliquer ou redémarrage. Confirmations sensibles : touche seulement, jamais « oui » ou « non ».",
-            "Off by default. At rest, green banner: say « Albert » alone, wait for the press beep, then say one request. After 0.5 s of silence, end beep: it runs with the agent's rights. If the spoken reply ends with a question, beep then follow-up: answer without saying « Albert » again; « oui » or « non » is enough. No speech within 5 s: back to standby. Talk key or « Annule »: cancel. Beeps if Press sounds is on, otherwise watch the banner. Any audible voice can trigger a request. Local recognition. Esc suspends the mode until Apply or restart. Sensitive confirmations: key only, never « oui » or « non ».",
+            "Désactivé par défaut. Au repos, bandeau vert : dites « Albert » seul, attendez le bip d'appui, puis dites une seule demande. Après 0,5 s de silence, bip de fin : elle part avec les droits de l'agent. Après chaque réponse vocale jouée, bip : répondez sans redire « Albert » ; « oui » ou « non » suffit. Sans parole sous 5 s : retour en veille, « Albert » requis. Touche de parole ou « Annule » : annulation. Bips si Sons d'appui est actif, sinon attendez le bandeau. Toute voix audible peut déclencher une demande. Reconnaissance locale. Échap suspend le mode jusqu'à Appliquer ou redémarrage. Pas de réponse directe après erreur, interruption ou notification. Confirmations sensibles : touche seulement, jamais « oui » ou « non ».",
+            "Off by default. At rest, green banner: say « Albert » alone, wait for the press beep, then say one request. After 0.5 s of silence, end beep: it runs with the agent's rights. After each spoken reply played, beep: answer without saying « Albert » again; « oui » or « non » is enough. No speech within 5 s: back to standby, « Albert » needed. Talk key or « Annule »: cancel. Beeps if Press sounds is on, otherwise wait for the banner. Any audible voice can trigger a request. Local recognition. Esc suspends the mode until Apply or restart. No direct reply after an error, interruption or notification. Sensitive confirmations: key only, never « oui » or « non ».",
         )
     } else {
         tr(

@@ -3,7 +3,7 @@
 //! 500 ms de silence (240 ms pour le mot de réveil seul).
 
 use crate::audio::resample;
-use crate::speech::{has_speech, phrase_ended};
+use crate::speech::{has_speech, phrase_ended, request_ended, voiced_ms};
 use std::collections::VecDeque;
 
 const END_SILENCE_MS: u64 = 500;
@@ -14,6 +14,9 @@ const KEEP_TAIL_MS: usize = 200;
 const PREROLL_MS: usize = 300;
 /// En dessous, ce n'était qu'un bruit (clavier, choc) : rien à transcrire.
 const MIN_VOICE_MS: usize = 250;
+/// Le bip de 90 ms touche au plus 6 trames de 20 ms, même à cheval sur
+/// deux blocs. Exiger 7 trames audibles, sans jeter le début d’un « oui ».
+const MIN_AUDIBLE_MS: usize = 140;
 const MAX_MS: usize = 12_000;
 /// Fenêtre glissante pour attendre le retour du silence après un dépassement.
 const SKIP_WINDOW_MS: usize = 2_000;
@@ -67,13 +70,16 @@ impl Utterance {
         }
         if self.speaking {
             self.buf.extend_from_slice(samples);
-            if self.buf.len() >= ms(rate, silence as usize) && phrase_ended(&self.buf, rate, silence) {
+            let ended = if wake { phrase_ended } else { request_ended };
+            if self.buf.len() >= ms(rate, silence as usize) && ended(&self.buf, rate, silence) {
                 self.speaking = false;
                 let mut buf = std::mem::take(&mut self.buf);
                 let voice = buf.len().saturating_sub(ms(rate, silence as usize));
                 // Un « oui » immédiat, sans pré-roll, peut durer moins de 250 ms.
                 let min_voice = if kind == Kind::Reply { 150 } else { MIN_VOICE_MS };
-                if voice < ms(rate, min_voice) || !has_speech(&buf[..voice], rate) {
+                let speech = &buf[..voice];
+                let audible = if wake { has_speech(speech, rate) } else { voiced_ms(speech, rate) >= MIN_AUDIBLE_MS };
+                if voice < ms(rate, min_voice) || !audible {
                     return Segment::Waiting;
                 }
                 buf.truncate(voice + ms(rate, KEEP_TAIL_MS));
@@ -162,6 +168,38 @@ mod tests {
         assert!(matches!(u.feed(&silence(50), RATE, Kind::Reply), Segment::Speech(_)));
         assert!(matches!(u.feed(&voice(10), RATE, Kind::Reply), Segment::Waiting));
         assert!(matches!(u.feed(&silence(500), RATE, Kind::Reply), Segment::Waiting));
+    }
+
+    #[tokio::test]
+    async fn delayed_wake_beep_alone_is_not_the_request_even_with_preroll() {
+        let queue = crate::audio::PlaybackQueue::default();
+        let speaker = crate::voice::Voice::new(queue.clone(), RATE, tokio::runtime::Handle::current());
+        speaker.wake_cue();
+        let mut echo = silence(950);
+        queue.lock().unwrap().render(&mut echo[ms(RATE, 200)..], 1);
+        assert!(has_speech(&echo, RATE)); // le seul test anti-clic ne suffit pas
+        for kind in [Kind::Request, Kind::Reply] {
+            let mut u = Utterance::default();
+            for block in echo.chunks(ms(RATE, 50)) {
+                assert!(matches!(u.feed(block, RATE, kind), Segment::Waiting), "bip pris pour une phrase");
+            }
+            assert!(!u.active());
+            let mut real = voice(400);
+            real.extend(silence(500));
+            assert!(matches!(&run(&mut u, &real)[..], [Segment::Speech(_)]));
+        }
+    }
+
+    #[test]
+    fn softer_continuous_speech_after_a_loud_onset_is_not_silence() {
+        let mut u = Utterance::default();
+        let mut phrase = voice(400);
+        let softer: Vec<_> = voice(800).into_iter().map(|s| s / 15.).collect();
+        assert!(has_speech(&softer, RATE));
+        phrase.extend(softer);
+        assert!(run(&mut u, &phrase).is_empty(), "coupure au changement de niveau");
+        assert!(run(&mut u, &silence(450)).is_empty());
+        assert!(matches!(run(&mut u, &silence(50)).as_slice(), [Segment::Speech(_)]));
     }
 
     #[test]

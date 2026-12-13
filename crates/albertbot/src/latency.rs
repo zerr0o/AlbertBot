@@ -20,7 +20,9 @@ fn code(s: &str) -> &str {
         "context_length_exceeded" | "max_output_tokens" | "content_filter" | "quota" | "rate_limit"
         | "auth" | "not_configured" | "timeout" | "network" | "server_error" | "stream_interrupted" | "incomplete"
         | "model_not_found" | "invalid_request" | "provider_error" | "missing_provider" | "model_init"
-        | "stt_loaded" | "stt_slow" | "stt_init" | "stt_run" => s,
+        | "stt_loaded" | "stt_slow" | "stt_init" | "stt_run"
+        | "hf_request" | "hf_follow_up" | "hf_captured" | "hf_timeout" | "hf_audio_gap" | "hf_overflow"
+        | "hf_hud" | "hf_guard" | "hf_output" | "hf_discard" | "hf_rejected" | "hf_stt_error" | "hf_cancel" => s,
         _ => "unknown",
     }
 }
@@ -32,7 +34,7 @@ fn event_name(s: &str) -> &str {
         | "dictation" | "confirm_answer" | "barge_in" | "escape_stop" | "audio_stop" | "notification_interrompue" | "orch_stop"
         | "llm_request" | "llm_first_token" | "llm_first_clause" | "llm_end" | "llm_retry" | "llm_error"
         | "tool_start" | "tool_exec" | "repeat_guard" | "loop_stopped" | "forced_response" | "narration_killed"
-        | "turn_done" | "subagent_start" | "subagent_end" | "subagent_tool"
+        | "hands_free" | "turn_done" | "subagent_start" | "subagent_end" | "subagent_tool"
         | "subagent_compact" | "subagent_recovery" => s,
         _ => "note",
     }
@@ -171,6 +173,8 @@ mod tests {
         log.event("turn_done", json!({"ptt":false, "queued_ms":"private-marker", "callback_ms":null}));
         log.event("escape_stop", json!({"clear_ms":3, "stop_ms":5}));
         log.event("barge_in", json!({"clear_ms":null}));
+        log.event("hands_free", json!({"code":"hf_audio_gap", "ms":480, "text":"private-marker"}));
+        log.event("hands_free", json!({"code":"private-marker"}));
         drop(log);
         let text = std::fs::read_to_string(path).unwrap();
         assert!(!text.contains("private-marker") && !text.contains("audible_ms") && !text.contains("stop_ms"));
@@ -181,6 +185,10 @@ mod tests {
         assert!(rows[1].get("queued_ms").is_none() && rows[1].get("callback_ms").is_none());
         assert_eq!(rows[2]["clear_ms"], 3);
         assert!(rows[3].get("clear_ms").is_none());
+        assert_eq!(rows[4]["event"], "hands_free");
+        assert_eq!(rows[4]["code"], "hf_audio_gap");
+        assert_eq!(rows[4]["ms"], 480);
+        assert_eq!(rows[5]["code"], "unknown");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

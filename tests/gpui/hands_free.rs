@@ -75,13 +75,19 @@ pub fn check(test: &mut TestAppContext) -> usize {
                     tr("Échap", "Esc"), tr("Appliquer", "Apply"), tr("touche", "key")] {
                     assert!(about.contains(word), "help lacks {word:?}");
                 }
-                // Bip de fin, relance sans « Albert », confirmations sensibles à la touche.
-                for word in [tr("bip de fin", "end beep"), tr("relance", "follow-up"), tr("sans redire « Albert »", "without saying « Albert » again"),
+                // Bip de fin, réponse directe après toute réponse jouée (même affirmation), retour au mot après silence,
+                // protections : pas après erreur, interruption ou notification ; confirmations sensibles à la touche.
+                for word in [tr("bip de fin", "end beep"), tr("Après chaque réponse vocale jouée", "After each spoken reply played"),
+                    tr("sans redire « Albert »", "without saying « Albert » again"), tr("« oui » ou « non »", "« oui » or « non »"),
+                    tr("veille, « Albert » requis", "standby, « Albert » needed"), tr("attendez le bandeau", "wait for the banner"),
+                    tr("erreur, interruption ou notification", "error, interruption or notification"),
                     tr("Confirmations sensibles : touche seulement", "Sensitive confirmations: key only")] {
                     assert!(about.contains(word), "help lacks {word:?}");
                 }
-                // Ancien aperçu retiré : ni « Corrige », ni délai de 2 s, ni « Albert, … », ni « relance » au sens de redémarrage.
-                for old in ["Corrige", "2 s", "« Albert, … »", tr("Appliquer ou relance", "Confirmations: key only")] {
+                // Ancien aperçu retiré : ni « Corrige », ni délai de 2 s, ni « Albert, … », ni « relance » au sens de redémarrage,
+                // ni question finale obligatoire.
+                for old in ["Corrige", "2 s", "« Albert, … »", tr("Appliquer ou relance", "Confirmations: key only"),
+                    tr("question", "question"), tr("relance", "follow-up")] {
                     assert!(!about.contains(old), "help keeps obsolete {old:?}");
                 }
                 // Français : activer puis désactiver le brouillon.
