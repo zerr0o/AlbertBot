@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-use crate::audio::{resample, PlaybackQueue, SpeechTiming, CUE, PREVIEW};
+use crate::audio::{resample, PlaybackQueue, SpeechTiming, CUE, PREVIEW, WAKE_CUE};
 use crate::config::VoiceCfg;
 use crate::tts::Local;
 
@@ -227,14 +227,27 @@ impl Voice {
     /// De la parole est en file de lecture (les sons d'appui ne comptent pas).
     pub fn playing(&self) -> bool {
         if self.faults.failed() { return false; }
-        self.queue.lock().expect("file de lecture").chunks.iter().any(|(id, _)| *id != CUE)
+        self.queue.lock().expect("file de lecture").chunks.iter().any(|(id, _)| !matches!(*id, CUE | WAKE_CUE))
     }
 
     /// Écarter la sortie d'Albert et sa réverbération avant toute écoute sans touche.
     pub(crate) fn quiet_for_listening(&self) -> bool {
         if self.faults.failed() || self.synthesizing() || !matches!(self.preview_status(), Ok(None)) { return false; }
         let queue = self.queue.lock().expect("file de lecture");
-        queue.chunks.is_empty() && queue.last_output.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(650))
+        queue.chunks.iter().all(|(id, _)| *id == WAKE_CUE) && queue.last_output.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(650))
+    }
+
+    pub(crate) fn wake_cue(&self) {
+        let samples = cue_samples(true, self.device_rate);
+        self.queue.lock().expect("audio").push(WAKE_CUE, samples.into());
+    }
+
+    pub(crate) fn wake_pending(&self) -> bool {
+        self.queue.lock().expect("audio").chunks.iter().any(|(id, _)| *id == WAKE_CUE)
+    }
+
+    pub(crate) fn stop_wake_cue(&self) {
+        self.queue.lock().expect("audio").chunks.retain(|(id, _)| *id != WAKE_CUE);
     }
 
     /// La voix locale reçoit des phrases courtes ; l'API garde une seule requête.

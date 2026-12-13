@@ -248,6 +248,7 @@ struct Orchestrator {
     audio_stopped: bool,
     listener: Option<hands_free::Session>,
     free_paused: bool,
+    cancel_press: bool,
 }
 
 fn ready_hint(cfg: &Config) -> String {
@@ -292,6 +293,7 @@ impl Orchestrator {
             audio_stopped: false,
             listener: None,
             free_paused: false,
+            cancel_press: false,
         }
     }
 
@@ -678,9 +680,28 @@ impl Orchestrator {
             }
             return;
         }
+        // Un appui après le bip est une annulation, pas une capture PTT :
+        // consommer aussi répétitions et relâchement, même pour un clic très bref.
+        if self.cancel_press {
+            if !keys::active(&config::get().keys.agent, &self.down) {
+                self.cancel_press = false;
+                crate::keyblock::clear();
+            }
+            return;
+        }
         // La fenêtre de réglages enregistre une combinaison : rien ne se déclenche.
         if !changed || keys::capture_feed(&self.down) || self.audio_lost() {
             return;
+        }
+        if down && self.listener.as_ref().is_some_and(hands_free::Session::awake) {
+            if let Some(chord) = keys::active_chord(&config::get().keys.agent, &self.down) {
+                self.hold_chord(&chord, false);
+                self.cancel_press = true;
+                self.drop_listener();
+                self.deps.audio_state.lock().expect("audio").preroll.clear();
+                self.set_ready(tr("Écoute annulée", "Listening cancelled"));
+                return;
+            }
         }
         // Au repos, écarte une touche dont le relâchement n'a pas été vu. Pas
         // pendant un enregistrement : les touches de la combinaison sont alors
@@ -730,6 +751,7 @@ impl Orchestrator {
 
     /// Échap reste disponible pour la capture d’une combinaison, même sans audio.
     fn escape(&mut self, key_at: Option<Instant>) {
+        self.cancel_press = false;
         let pause = key_at.is_some() && hands_free::enabled(&config::get());
         if pause { self.suspend_listener(); } else { self.drop_listener(); }
         keys::capture_cancel();
@@ -920,6 +942,12 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
 
     loop {
         tokio::select! {
+            // Une touche déjà en file prime sur une transcription terminée au même tick.
+            biased;
+            ev = ptt_rx.recv() => match ev {
+                Some((ev, received)) => orch.on_ptt(ev, received),
+                None => break,
+            },
             _ = tick.tick() => orch.tick(),
             Some(request) = inject_rx.recv(), if orch.idle() => orch.start_turn(request),
             _ = alerts.tick() => orch.check_alerts(),
@@ -948,10 +976,6 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
                     downloads = false;
                     orch.reload(cfg).await;
                 }
-            },
-            ev = ptt_rx.recv() => match ev {
-                Some((ev, received)) => orch.on_ptt(ev, received),
-                None => break,
             },
         }
         orch.audio_lost();

@@ -65,10 +65,11 @@ Require `OK Auto`. Compare the reported `albertbot.exe` hash with the same exter
 Essai privé, sans action sensible. Déconnecter les outils non nécessaires. Noter les écarts, jamais les paroles privées. / Private test, no sensitive actions. Disconnect unnecessary tools. Record discrepancies, not private speech.
 
 1. Profil neuf : vérifier que la touche fonctionne et que l’option est éteinte. Passer en français, activer **Touches → Mains libres (français)** et appliquer. / On a fresh profile verify push-to-talk and the default off state. Switch to French, enable hands-free in Shortcuts and apply.
-2. Attendre « Micro actif ». Tester 30 s de silence, clavier, bruit ambiant, parole sans « Albert ». Aucune demande. / Wait for the microphone indicator. Try 30 s of silence, typing, ambient noise and unrelated speech. No request should run.
-3. Dire « Albert, quelle heure est-il ? ». Vérifier le texte complet puis dire « Corrige, quelle est la date ? » sous 2 s. Seule la date doit être demandée. Refaire avec « Annule » à la fin des 2 s, puis en reparlant pendant la transcription : aucune action. / Check replacement, late cancellation and speech during transcription in French. Only the corrected question should run.
-4. Pendant une réponse au haut-parleur : pas d’auto-déclenchement. Couper avec la touche et poser une autre question. Refaire avec Échap pendant l’aperçu puis pendant la réponse. Vérifier la suspension et le retour à la touche. / Check speaker feedback, push-to-talk interruption, Esc during preview and playback, suspension and manual fallback.
-5. Réappliquer. Verrouiller Windows pendant l’aperçu, déverrouiller : aucune reprise de la demande. Passer en anglais puis désactiver et appliquer ; retour en français sans réactivation. / Apply again, lock Windows during preview and unlock: no replay. Switch to English, turn off and apply. Switching back to French must not re-enable listening.
+2. Attendre « Micro actif ». Tester 30 s de silence, clavier, bruit ambiant, parole sans « Albert », phrase commençant par « Albert » : aucun bip ni demande, sauf pour « Albert » dit seul. / Wait for the microphone indicator. Try 30 s of silence, typing, ambient noise, unrelated speech and a sentence starting with “Albert”: no beep or request, only “Albert” alone wakes it.
+3. Dire « Albert » seul. Vérifier le bip habituel (Sons d’appui activés), puis refaire sons coupés : bandeau seul. Dire « Quelle heure est-il ? » : départ après 0,5 s de silence, sans aperçu ni délai de 2 s. Une seule demande. / Say “Albert” alone. Check the usual beep, then the banner with press sounds off. Ask the time: it runs after 0.5 s of silence, no preview or 2 s delay, one request only.
+4. Dire « Albert » puis rester muet 5 s : retour en veille, aucune action. Dire « Albert » puis « Annule » : aucune action. Dire « Albert » puis appuyer sur la touche avant la parole, puis pendant la transcription : annulation, pas de lecture des notifications ni nouvelle demande. / Check 5 s timeout, “Annule” alone and talk-key cancel before speech and during transcription: no action, no notification readout, no new request.
+5. Pendant une réponse au haut-parleur : pas d’auto-déclenchement. Couper avec la touche et poser une autre question : comportement habituel. Échap après le bip puis pendant la réponse : suspension, retour à la touche. Confirmation demandée : inchangée. / Check speaker feedback, normal push-to-talk interruption, Esc after the beep and during playback, and unchanged confirmations.
+6. Réappliquer. Verrouiller Windows après le bip, déverrouiller : aucune reprise. Passer en anglais : pas de réveil. Désactiver et appliquer ; retour en français sans réactivation. / Apply again, lock Windows after the beep and unlock: no replay. English: no wake. Turn off and apply; switching back to French must not re-enable listening.
 
 ## Fiche à remplir séparément / Record separately
 
@@ -91,7 +92,7 @@ Démarrage / Startup : ____
 Installation et voix / Installation and voice preview : ____
 Modèle actif + touche de parole / Active model + talk key : ____
 Première réponse audible FR / First audible FR answer : ____
-Mains libres FR : activation, bruit, correction, arrêt, verrouillage / Hands-free: wake, noise, correction, stop, lock : ____
+Mains libres FR : « Albert » seul, bip, 0,5 s, 5 s, annulation, arrêt, verrouillage / Hands-free: “Albert” alone, beep, 0.5 s, 5 s, cancel, stop, lock : ____
 Première réponse audible EN / First audible EN answer : ____
 Interruption + demande suivante FR / Interrupt + next request FR : ____
 Interruption + demande suivante EN / Interrupt + next request EN : ____

@@ -138,15 +138,15 @@ fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictatio
     ui::section(title, None).child(div().flex().flex_col().children(rows)).child(div().pt(px(8.)).flex().child(action))
 }
 
-/// Mains libres : écoute locale de « Albert, … », en français seulement. Pris en compte par Appliquer.
+/// Mains libres : « Albert » seul, bip d'appui, puis une demande ; français seulement. Pris en compte par Appliquer.
 /// En anglais, l'interrupteur reste utilisable pour désactiver, jamais pour activer.
 fn hands_free(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let on = s.cfg.audio.hands_free;
     let french = s.cfg.language == Language::Fr;
     let about = if french {
         tr(
-            "Au repos, bandeau vert : dites « Albert, … » en une phrase. Vous avez 2 s pour dire « Corrige, … » ou « Annule », sinon la demande part avec les droits de l'agent. Toute voix peut en déclencher une. Analyse locale. Échap suspend le mode jusqu'à Appliquer ou relance. Confirmations : touche seulement.",
-            "At rest, green banner: say « Albert, … » in one sentence. You have 2 s to say « Corrige, … » or « Annule », otherwise the request runs with the agent's rights. Any voice can trigger one. Local analysis. Esc suspends the mode until Apply or restart. Confirmations: key only.",
+            "Désactivé par défaut. Au repos, bandeau vert : dites « Albert » seul, attendez le bip d'appui (ou le bandeau si Sons d'appui est coupé), puis dites une seule demande. Elle part après 0,5 s de silence, avec les droits de l'agent. Sans parole sous 5 s : retour en veille. Touche de parole ou « Annule » : annulation. Toute voix audible peut en déclencher une. Reconnaissance locale. Échap suspend le mode jusqu'à Appliquer ou relance. Confirmations : touche seulement.",
+            "Off by default. At rest, green banner: say « Albert » alone, wait for the press beep (or the banner if Press sounds is off), then say one request. It runs after 0.5 s of silence, with the agent's rights. No speech within 5 s: back to standby. Talk key or « Annule »: cancel. Any audible voice can trigger one. Local recognition. Esc suspends the mode until Apply or restart. Confirmations: key only.",
         )
     } else {
         tr(

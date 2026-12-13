@@ -1,12 +1,13 @@
 //! Segmentation locale d'énoncés pour le mode mains libres : reçoit des blocs
 //! mono f32 natifs (~50 ms) et rend une phrase complète en 16 kHz après
-//! ~650 ms de silence. Mot-clé, STT, états et UI vivent dans l'orchestrateur.
+//! 500 ms de silence (240 ms pour le mot de réveil seul).
 
 use crate::audio::resample;
 use crate::speech::{has_speech, phrase_ended};
 use std::collections::VecDeque;
 
-const END_SILENCE_MS: u64 = 650;
+const END_SILENCE_MS: u64 = 500;
+const WAKE_SILENCE_MS: u64 = 240;
 /// Silence gardé en fin de segment (le reste du silence final est coupé).
 const KEEP_TAIL_MS: usize = 200;
 /// Pré-roll : sert aussi de fenêtre de détection du début de parole.
@@ -47,13 +48,8 @@ impl Utterance {
         self.speaking
     }
 
-    /// Ne pas valider une demande sur les premières trames d'une correction,
-    /// avant que le seuil de détection de la voix soit atteint.
-    pub(super) fn quiet(&mut self) -> bool {
-        !self.speaking && !self.skipping && phrase_ended(self.window.make_contiguous(), self.rate, 120)
-    }
-
-    pub(super) fn feed(&mut self, samples: &[f32], rate: u32) -> Segment {
+    pub(super) fn feed(&mut self, samples: &[f32], rate: u32, wake: bool) -> Segment {
+        let silence = if wake { WAKE_SILENCE_MS } else { END_SILENCE_MS };
         if rate == 0 || samples.iter().any(|s| !s.is_finite()) {
             *self = Self::default();
             return Segment::Discard;
@@ -67,17 +63,17 @@ impl Utterance {
         }
         if self.speaking {
             self.buf.extend_from_slice(samples);
-            if self.buf.len() >= ms(rate, PREROLL_MS + MIN_VOICE_MS) && phrase_ended(&self.buf, rate, END_SILENCE_MS) {
+            if self.buf.len() >= ms(rate, silence as usize) && phrase_ended(&self.buf, rate, silence) {
                 self.speaking = false;
                 let mut buf = std::mem::take(&mut self.buf);
-                let voice = buf.len().saturating_sub(ms(rate, END_SILENCE_MS as usize));
+                let voice = buf.len().saturating_sub(ms(rate, silence as usize));
                 if voice < ms(rate, MIN_VOICE_MS) || !has_speech(&buf[..voice], rate) {
                     return Segment::Waiting;
                 }
                 buf.truncate(voice + ms(rate, KEEP_TAIL_MS));
                 return Segment::Speech(resample(&buf, rate, 16_000));
             }
-            if self.buf.len() > ms(rate, MAX_MS) {
+            if self.buf.len() > ms(rate, if wake { 2_000 } else { MAX_MS }) {
                 self.speaking = false;
                 self.skipping = true;
                 self.buf = Vec::new();
@@ -120,7 +116,7 @@ mod tests {
 
     /// Envoie le signal par blocs de 50 ms et collecte les résultats non vides.
     fn run(u: &mut Utterance, signal: &[f32]) -> Vec<Segment> {
-        signal.chunks(ms(RATE, 50)).map(|b| u.feed(b, RATE)).filter(|s| !matches!(s, Segment::Waiting)).collect()
+        signal.chunks(ms(RATE, 50)).map(|b| u.feed(b, RATE, false)).filter(|s| !matches!(s, Segment::Waiting)).collect()
     }
 
     #[test]
@@ -135,6 +131,19 @@ mod tests {
         let [Segment::Speech(s)] = &out[..] else { panic!("une seule phrase attendue") };
         // ~1 s de voix + pré-roll + 200 ms de fin, en 16 kHz.
         assert!((16_000..=16_000 * 3 / 2).contains(&s.len()), "{}", s.len());
+    }
+
+    #[test]
+    fn wake_is_short_and_request_stops_at_half_a_second_not_before() {
+        let mut u = Utterance::default();
+        for chunk in voice(500).chunks(ms(RATE, 50)) {
+            assert!(matches!(u.feed(chunk, RATE, true), Segment::Waiting));
+        }
+        assert!(matches!(u.feed(&silence(200), RATE, true), Segment::Waiting));
+        assert!(matches!(u.feed(&silence(50), RATE, true), Segment::Speech(_)));
+        assert!(run(&mut u, &voice(600)).is_empty());
+        assert!(run(&mut u, &silence(450)).is_empty());
+        assert!(matches!(run(&mut u, &silence(50)).as_slice(), [Segment::Speech(_)]));
     }
 
     #[test]
@@ -167,10 +176,10 @@ mod tests {
         let mut u = Utterance::default();
         run(&mut u, &voice(500));
         assert!(u.active());
-        assert!(matches!(u.feed(&[f32::NAN], RATE), Segment::Discard));
+        assert!(matches!(u.feed(&[f32::NAN], RATE, false), Segment::Discard));
         assert!(!u.active());
-        assert!(matches!(u.feed(&[0.0; 10], 0), Segment::Discard));
+        assert!(matches!(u.feed(&[0.0; 10], 0, false), Segment::Discard));
         run(&mut u, &voice(500));
-        assert!(matches!(u.feed(&voice(50), 16_000), Segment::Discard));
+        assert!(matches!(u.feed(&voice(50), 16_000, false), Segment::Discard));
     }
 }

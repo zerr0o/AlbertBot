@@ -1,4 +1,4 @@
-//! Vraie option « Mains libres » de la page Touches, sur un brouillon factice.
+//! Vraie option « Mains libres » de la page Touches (mot « Albert » seul puis une demande), sur un brouillon factice.
 //! Ni configuration, ni micro, ni reconnaissance : seul l'interrupteur du brouillon change.
 use super::{begin_frame, frame, painted, theme::*, tr, ui, Language};
 use gpui::{prelude::*, *};
@@ -68,9 +68,16 @@ pub fn check(test: &mut TestAppContext) -> usize {
             let (about, b) = help[0];
             readable(&scene, *b, about, control.left());
             if lang == Language::Fr {
-                for word in ["« Albert, … »", "2 s", "« Corrige, … »", "« Annule »", tr("droits de l'agent", "agent's rights"),
-                    tr("Toute voix", "Any voice"), tr("Analyse locale", "Local analysis"), tr("Échap", "Esc"), tr("Appliquer", "Apply"), tr("touche", "key")] {
+                for word in ["« Albert »", tr("bip d'appui", "press beep"), tr("Sons d'appui", "Press sounds"), tr("une seule demande", "one request"),
+                    tr("0,5 s de silence", "0.5 s of silence"), tr("sous 5 s", "within 5 s"), tr("veille", "standby"), tr("Touche de parole", "Talk key"),
+                    "« Annule »", tr("droits de l'agent", "agent's rights"), tr("Toute voix audible", "Any audible voice"),
+                    tr("Reconnaissance locale", "Local recognition"), tr("Désactivé par défaut", "Off by default"),
+                    tr("Échap", "Esc"), tr("Appliquer", "Apply"), tr("touche", "key")] {
                     assert!(about.contains(word), "help lacks {word:?}");
+                }
+                // Ancien aperçu retiré : ni « Corrige », ni délai de 2 s, ni « Albert, … ».
+                for old in ["Corrige", "2 s", "« Albert, … »"] {
+                    assert!(!about.contains(old), "help keeps obsolete {old:?}");
                 }
                 // Français : activer puis désactiver le brouillon.
                 assert!(click(cx, &view) && !click(cx, &view), "French switch must follow clicks");

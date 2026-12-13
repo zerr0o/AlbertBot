@@ -12,6 +12,8 @@ use std::time::Instant;
 
 pub(crate) const CUE: u64 = u64::MAX;
 pub(crate) const PREVIEW: u64 = u64::MAX - 1;
+/// Même bip que l'appui PTT, mais ne retarde pas l'écoute de 650 ms après sa fin.
+pub(crate) const WAKE_CUE: u64 = u64::MAX - 2;
 
 pub(crate) enum Stream { Input = 1, Output = 2 }
 
@@ -64,7 +66,7 @@ pub type PlaybackQueue = Arc<Mutex<Playback>>;
 impl Playback {
     pub(crate) fn push(&mut self, id: u64, samples: VecDeque<f32>) {
         if self.faults.failed() || samples.is_empty() { return; }
-        if !matches!(id, CUE | PREVIEW) {
+        if !matches!(id, CUE | PREVIEW | WAKE_CUE) {
             self.timing.queued.get_or_insert_with(Instant::now);
         }
         self.chunks.push_back((id, samples));
@@ -72,14 +74,14 @@ impl Playback {
 
     /// Premier échantillon de voix à au moins -60 dBFS copié vers CPAL.
     /// Exclure les bips, les aperçus et les silences en tête de phrase.
-    fn render(&mut self, data: &mut [f32], channels: usize) {
+    pub(crate) fn render(&mut self, data: &mut [f32], channels: usize) {
         if self.faults.failed() { data.fill(0.); return; }
-        if !self.chunks.is_empty() { self.last_output = Some(Instant::now()); }
+        if self.chunks.iter().any(|(id, _)| *id != WAKE_CUE) { self.last_output = Some(Instant::now()); }
         for frame in data.chunks_mut(channels) {
             let sample = loop {
                 let Some((id, samples)) = self.chunks.front_mut() else { break 0.0 };
                 if let Some(value) = samples.pop_front() {
-                    if self.timing.callback.is_none() && !matches!(*id, CUE | PREVIEW)
+                    if self.timing.callback.is_none() && !matches!(*id, CUE | PREVIEW | WAKE_CUE)
                         && value.is_finite() && value.abs() >= 0.001
                     {
                         self.timing.callback = Some(Instant::now());
