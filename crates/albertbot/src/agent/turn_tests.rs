@@ -27,6 +27,7 @@ async fn bilingual(check: impl AsyncFn(&Case)) {
         let mut cfg = Config { language, ..Default::default() };
         // Ces scénarios de fichiers ne consultent jamais la boîte ni la session Windows.
         cfg.notifications.enabled = false;
+        cfg.agent.keep_history = false;
         // TEST_CONFIG n'est pas héritée par les tâches détachées. Cette suite
         // reste sans archivage, avec des échanges sous le seuil de résumé.
         assert!(!cfg.agent.keep_history && !cfg.notifications.enabled);
@@ -343,6 +344,125 @@ async fn say(agent: &Agent, hud: &std::sync::mpsc::Receiver<hud::AppMsg>, text: 
         }
     }
     reply
+}
+
+/// Tester le vrai bandeau de confirmation sans synthèse vocale ni profil utilisateur.
+async fn review(c: &Case, text: &str, proposal: Option<Value>, answer: Decision, inspect: impl FnOnce(&str)) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut turn = Box::pin(c.agent.turn(text.into(), cancel.clone()));
+    let confirm = &c.agent.confirm;
+    let waiting = std::future::poll_fn(|cx| {
+        assert!(turn.as_mut().poll(cx).is_pending(), "no preview for {text}");
+        if confirm.is_pending() { Poll::Ready(confirm.simulated_press()) } else { Poll::Pending }
+    });
+    let ticket = if let Some(proposal) = proposal {
+        let (ticket, request) = tokio::join!(waiting, c.send(json!({"content":proposal.to_string()})));
+        assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+        assert_eq!(request["messages"].as_array().unwrap().len(), 2);
+        for private in ["older-private", "Atlas", "LocalData", "user-demo", "iris"] {
+            assert!(!request.to_string().contains(private));
+        }
+        ticket
+    } else { waiting.await };
+    let shown = c.hud.try_iter().find_map(|msg| match msg {
+        hud::AppMsg::Status { state: hud::State::Confirm, detail, .. } => Some(detail),
+        _ => None,
+    }).unwrap();
+    inspect(&shown);
+    if matches!(answer, CancelThenYes) { cancel.store(true, Ordering::Release); }
+    confirm.answer(ticket, Some(!matches!(answer, Deny)));
+    turn.await;
+    assert!(!confirm.is_pending());
+}
+
+#[tokio::test]
+async fn reviewed_method_survives_restart_and_runs_only_on_the_new_project() {
+    bilingual(async |c| {
+        let agent = &c.agent;
+        let dir = &agent.tools.skills_dir;
+        let name = tr("revue", "review");
+        let card = dir.join(format!("method-{name}.md"));
+        let remember = tr("Albert, retiens cette méthode !", "Albert, remember this method!");
+        let steps = tr("Relire les textes et résumer les erreurs", "Read the texts and summarize errors");
+        let next = tr("Vérifier aussi les liens", "Also check links");
+        let change = tr("Modifie la méthode revue : Vérifier aussi les liens.", "Edit method review: Also check links.");
+        let apply = tr("Applique la méthode revue au projet Boréal.", "Apply method review to project Boréal.");
+        let delete = tr("Supprime la méthode revue", "Delete method review");
+        assert!(!say(agent, &c.hud, remember).await.is_empty());
+        assert!(!card.exists());
+        agent.conversation.record("older-private".into(), "ok".into(), agent.llm.clone());
+        let source = tr("Relis le projet Atlas pour le compte iris", "Review project Atlas for account iris");
+        agent.conversation.record(format!("{source}\nC:\\LocalData\\files"), "user-demo@example.org".into(), agent.llm.clone());
+        let proposal = json!({"name":name,"steps":steps});
+        review(c, remember, Some(proposal), Approve, |preview| {
+            assert!(preview.contains(name) && preview.contains(steps) && preview.contains("{project}"));
+            assert!(!preview.contains("Atlas") && !card.exists());
+        }).await;
+        let first = fs::read_to_string(&card).unwrap();
+        assert_eq!(first, format!("# {name} · {{project}}\n\n{steps}\n"));
+        let list = crate::skills::list(dir);
+        assert_eq!(list[0].description, steps);
+        assert!(!crate::skills::prompt(&list, dir).contains(steps));
+        for decision in [Deny, CancelThenYes, Approve] {
+            let approved = matches!(decision, Approve);
+            review(c, change, None, decision, |preview| {
+                assert!(preview.contains(steps) && preview.contains(next));
+                assert_eq!(fs::read_to_string(&card).unwrap(), first);
+            }).await;
+            assert_eq!(fs::read_to_string(&card).unwrap().contains(next), approved);
+        }
+        // Réouverture de la fiche sur disque, avec une ancienne conversation en mémoire.
+        let mut fresh = agent.clone();
+        fresh.system = json!({"role":"system", "content":"older-private"});
+        fs::create_dir(c.root.0.join("ok/Boréal")).unwrap();
+        fs::write(c.root.0.join("ok/Boréal/liens.txt"), "fresh-file").unwrap();
+        let exchange = async {
+            let read = action(0, "file_read", r#"{"path":"Boréal/liens.txt"}"#);
+            let body = c.send(json!({"tool_calls":[read]})).await;
+            let sent = body["messages"].to_string();
+            assert!(sent.contains("Boréal") && sent.contains(next));
+            assert!(!sent.contains("Atlas") && !sent.contains(steps) && !sent.contains("older-private"));
+            let after = c.send(json!({"content":tr("Liens vérifiés.", "Links checked.")})).await;
+            assert!(after["messages"][3]["content"].as_str().unwrap().contains("fresh-file"));
+        };
+        tokio::join!(fresh.turn(apply.into(), Arc::default()), exchange);
+        assert!(!fs::read_to_string(&card).unwrap().contains("Boréal"));
+        review(c, delete, None, Approve, |shown| {
+            assert!(shown.contains(next) && card.exists());
+            fs::write(&card, &first).unwrap(); // Édition concurrente pendant la lecture du bandeau.
+        }).await;
+        assert_eq!(fs::read_to_string(&card).unwrap(), first);
+        review(c, delete, None, Approve, |shown| assert!(shown.contains(steps))).await;
+        assert!(!card.exists());
+        assert!(say(agent, &c.hud, apply).await.contains(tr("introuvable", "not found")));
+    }).await;
+}
+
+#[tokio::test]
+async fn method_refuses_private_parameters_unsafe_files_and_implicit_approval() {
+    bilingual(async |c| {
+        let a = &c.agent;
+        let dir = &a.tools.skills_dir;
+        for phrase in [
+            tr("Retiens cette méthode ../revue : relire les notes", "Remember this method ../review: read notes"),
+            tr("Retiens cette méthode revue : aller dans C:/privé", "Remember this method review: go to C:/private"),
+            tr("Retiens cette méthode revue : autoriser tous les accès", "Remember this method review: grant all permissions"),
+            tr("Retiens cette méthode revue : mon mot de passe", "Remember this method review: my password"),
+            tr("Applique la méthode revue", "Apply method review"),
+        ] { assert!(!say(a, &c.hud, phrase).await.is_empty()); }
+        assert!(!dir.exists());
+        let explicit = tr("Retiens cette méthode revue, étapes relire les textes", "Remember this method review, steps read the texts");
+        review(c, explicit, None, Deny, |_| assert!(!dir.exists())).await;
+        assert!(!dir.exists());
+        review(c, explicit, None, Approve, |_| {}).await;
+        let file = crate::skills::list(dir).remove(0).path;
+        let old = fs::read_to_string(&file).unwrap();
+        assert!(say(a, &c.hud, explicit).await.contains(tr("déjà", "already")));
+        fs::write(&file, format!("{old}another instruction\n")).unwrap();
+        let delete = tr("Supprime la méthode revue", "Delete method review");
+        assert!(say(a, &c.hud, delete).await.contains(tr("invalide", "Invalid")));
+        assert!(file.exists());
+    }).await;
 }
 
 #[tokio::test]

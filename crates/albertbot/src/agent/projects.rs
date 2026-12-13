@@ -33,7 +33,7 @@ impl Note {
     }
 }
 
-fn safe(text: &str) -> bool {
+pub(super) fn safe(text: &str) -> bool {
     let lower = text.to_lowercase();
     confirm::safe_text(text) && !["data:image/", "password", "mot de passe", "api key", "clé api", "api_key",
         "bearer ", "computer_use", "allowed_dirs", "always allow", "toujours autoriser"]
@@ -64,7 +64,7 @@ use Action::*;
 fn separator(c: char) -> bool { c.is_whitespace() || ",.;:!?…".contains(c) }
 
 // Ne normaliser que les mots de commande, pas les valeurs dictées.
-fn after<'a>(s: &'a str, phrase: &str) -> Option<&'a str> {
+pub(super) fn after<'a>(s: &'a str, phrase: &str) -> Option<&'a str> {
     let mut rest = s;
     for word in phrase.split_whitespace() {
         let (head, tail) = rest.split_once(separator).unwrap_or((rest, ""));
@@ -74,18 +74,22 @@ fn after<'a>(s: &'a str, phrase: &str) -> Option<&'a str> {
     Some(rest)
 }
 
-fn split<'a>(s: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+pub(super) fn split<'a>(s: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     s.match_indices(separator).find_map(|(i, sep)| {
         let tail = after(&s[i + sep.len()..], tag)?;
         Some((s[..i].trim_end_matches(separator), tail))
     })
 }
 
-fn command(text: &str) -> Option<(Action, &str)> {
+pub(super) fn request(text: &str) -> &str {
     let s = text.trim().trim_end_matches(separator);
     let s = after(s, "hey").or_else(|| after(s, "euh")).unwrap_or(s);
     let s = after(s, "albert").unwrap_or(s);
-    let s = after(s, "please").unwrap_or(s);
+    after(s, "please").unwrap_or(s)
+}
+
+fn command(text: &str) -> Option<(Action, &str)> {
+    let s = request(text);
     for (action, phrase) in [
         (Save, tr("retiens le projet", "remember project")),
         (Change, tr("corrige le projet", "correct project")),

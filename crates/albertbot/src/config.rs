@@ -206,9 +206,10 @@ pub struct Agent {
     pub focus_settle_ms: u64,
     /// Pause après chaque caractère tapé.
     pub type_delay_ms: u64,
-    /// Conservation locale facultative. Jamais de texte brut dans les mesures techniques.
+    /// Conservation locale (conversation, tours, missions), active par défaut et
+    /// si la clé manque ; `false` explicite respecté. Jamais de texte brut dans les mesures.
     pub keep_history: bool,
-    /// Nécessite aussi keep_history. Inclut les exports de diagnostic explicitement configurés.
+    /// Désactivé par défaut. Nécessite aussi keep_history. Inclut les exports de diagnostic explicitement configurés.
     pub keep_images: bool,
     /// Dossier où sauver chaque capture (diagnostic) ; vide = désactivé.
     pub dump_frames: String,
@@ -276,7 +277,7 @@ impl Default for Agent {
             action_gap_ms: 150,
             focus_settle_ms: 350,
             type_delay_ms: 8,
-            keep_history: false,
+            keep_history: true,
             keep_images: false,
             dump_frames: String::new(),
         }
@@ -401,7 +402,7 @@ pub(crate) fn save_language(path: &Path, lang: Language, new_profile: bool) -> a
         // Une disparition ne doit pas transformer un profil existant en un
         // TOML réduit à la langue, y compris si on vient de rouvrir les réglages.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && new_profile && !path.is_symlink()
-            && *get() == Config::parse("")? => String::new(),
+            && *get() == fallback() => String::new(),
         Err(e) => return Err(e.into()),
     };
     // Ne jamais réécrire un fichier invalide ni reproduire son contenu dans l'erreur.
@@ -480,7 +481,17 @@ pub fn get() -> Arc<Config> {
     if let Some(cfg) = CFG.read().expect("config").as_ref() {
         return cfg.clone();
     }
-    Arc::new(Config::parse("").expect("config par défaut"))
+    Arc::new(fallback())
+}
+
+/// Défauts avant `init`. En test hors TEST_CONFIG (tâches détachées), sans
+/// historique : jamais de lecture ni d'écriture sous `root()/logs`.
+fn fallback() -> Config {
+    #[allow(unused_mut)]
+    let mut cfg = Config::parse("").expect("config par défaut");
+    #[cfg(test)]
+    { cfg.agent.keep_history = false; }
+    cfg
 }
 
 #[cfg(test)]
@@ -732,6 +743,20 @@ mod tests {
         let saved = toml::to_string(&cfg).unwrap();
         assert!(saved.contains("agenda_opt_in = true"));
         assert_eq!(Config::parse(&saved).unwrap(), cfg);
+    }
+
+    #[test]
+    fn history_is_kept_by_default_but_never_images_and_false_is_respected() {
+        for text in ["", "[agent]", "[agent]\nmax_tool_iters = 24"] {
+            let agent = Config::parse(text).unwrap().agent;
+            assert!(agent.keep_history && !agent.keep_images, "{text:?}");
+        }
+        assert!(Config::default().agent.keep_history);
+        let off = Config::parse("[agent]\nkeep_history = false").unwrap();
+        assert!(!off.agent.keep_history && !off.agent.keep_images);
+        assert_eq!(Config::parse(&toml::to_string(&off).unwrap()).unwrap(), off);
+        // Repli des tests sans TEST_CONFIG : aucun historique sur disque.
+        assert!(!get().agent.keep_history);
     }
 
     #[test]

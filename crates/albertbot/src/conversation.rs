@@ -144,6 +144,11 @@ impl Conversation {
         self.lock().effects.clear();
     }
 
+    /// Uniquement le dernier échange terminé, sans résumé, journal, capture ni appel d’outil.
+    pub(crate) fn last_exchange(&self) -> Option<(String, String)> {
+        self.lock().state.turns.last().map(|t| (t.user.clone(), t.answer.clone()))
+    }
+
     /// Historique à placer après le message système : un éventuel résumé
     /// étiqueté comme données, puis les paires récentes mot pour mot.
     /// Rôles `user`/`assistant` alternés uniquement, aucun outil, aucune image.

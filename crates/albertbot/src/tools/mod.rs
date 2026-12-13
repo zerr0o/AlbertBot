@@ -87,6 +87,8 @@ pub struct Registry {
     /// Absent quand le pilotage de l’écran est désactivé.
     desktop: Option<Arc<Desktop>>,
     files: files::Files,
+    /// Chemin original pour détecter les redirections avant de toucher une fiche.
+    pub(crate) skills_dir: std::path::PathBuf,
     mcp: mcp::Hub,
     log_path: std::path::PathBuf,
     /// Réveil des rappels d'agenda après une écriture réussie du modèle.
@@ -111,7 +113,7 @@ impl Registry {
         let (mcp, errors) = mcp::Hub::connect(&cfg.mcp).await;
         let files = files::Files::new(&cfg.files, &log_path.with_file_name(crate::agent::PROJECTS_FILE));
         let desktop = cfg.agent.computer_use.then_some(desktop);
-        (Self { desktop, files, mcp, log_path, agenda_wake: Arc::default() }, errors)
+        (Self { desktop, files, skills_dir: crate::config::skills_dir(), mcp, log_path, agenda_wake: Arc::default() }, errors)
     }
 
     /// Vrai registre sans bureau ni MCP : seul `root/ok` (créé par l’appelant)
@@ -120,7 +122,7 @@ impl Registry {
     pub(crate) fn simulated(root: &std::path::Path) -> Self {
         Self {
             desktop: None, files: files::Files::simulated(&root.join("ok"), &root.join(crate::agent::PROJECTS_FILE)), mcp: mcp::Hub::default(),
-            log_path: root.join("latency.jsonl"), agenda_wake: Arc::default(),
+            skills_dir: root.join("ok/skills"), log_path: root.join("latency.jsonl"), agenda_wake: Arc::default(),
         }
     }
 

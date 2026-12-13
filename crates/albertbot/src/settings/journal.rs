@@ -214,8 +214,8 @@ fn privacy(s: &Settings, cx: &mut Context<Settings>) -> Div {
         "Diagnostics exclude text and arguments. Metrics: current session. Model errors: last 32.")))
         .child(ui::mono(folder.display().to_string()))
         .child(ui::setting_row(tr("Conserver l’historique", "Keep history"), tr(
-            "Après Appliquer : conversation, 50 derniers tours et missions jusqu’à effacement. Désactiver masque les archives sans les supprimer et vide la conversation en mémoire.",
-            "After Apply: conversation, last 50 turns and missions until cleared. Turning this off hides existing archives without deleting them and resets the in-memory conversation."),
+            "Activé par défaut : conversation, 50 derniers tours et missions jusqu’à effacement. Désactiver puis Appliquer masque les archives sans les supprimer et vide la conversation en mémoire.",
+            "On by default: conversation, last 50 turns and missions until cleared. Turning this off and applying hides existing archives without deleting them and resets the in-memory conversation."),
             ui::toggle("keep-history", keep, false, cx.listener(|s, on: &bool, _, cx| {
                 s.cfg.agent.keep_history = *on;
                 if !*on { s.cfg.agent.keep_images = false; }
@@ -223,8 +223,8 @@ fn privacy(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 cx.notify();
             }))))
         .when(keep, |section| section.child(ui::setting_row(tr("Conserver les captures", "Keep screenshots"), tr(
-            "Les images peuvent contenir des données privées. Les exports configurés dans Comportement ne sont ni limités ni effacés ici.",
-            "Images may contain private data. Exports configured under Behavior are not limited or cleared here."),
+            "Désactivé par défaut. Les images peuvent contenir des données privées. Les exports configurés dans Comportement ne sont ni limités ni effacés ici.",
+            "Off by default. Images may contain private data. Exports configured under Behavior are not limited or cleared here."),
             ui::toggle("keep-images", s.cfg.agent.keep_images, false, cx.listener(|s, on: &bool, _, cx| {
                 s.cfg.agent.keep_images = *on;
                 s.journal.confirm = None;

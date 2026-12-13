@@ -143,6 +143,10 @@ function Prepare-Form {
         (Slice $missions '/// Libellé affiché' 'pub fn render(') + (Slice $missions 'fn render_list(' '#[cfg(test)]')
     Save-Probe 'activity_view.rs' (Replace-One $view 'crate::orchestrator::resume_mission' 'orchestrator::resume_mission')
     Save-Probe 'activity.rs' (Read-Source (Join-Path $PSScriptRoot 'activity.rs'))
+    # Vraie fiche de méthode (nom court, description, exemple vocal), sans dossier skills.
+    $skills = Read-Source (Join-Path $src 'settings/skills.rs')
+    Save-Probe 'method_view.rs' (Slice $skills 'fn method_name(' 'pub fn render(')
+    Save-Probe 'skills.rs' (Read-Source (Join-Path $PSScriptRoot 'skills.rs'))
     Save-Probe 'samples.rs' ("fn failure() -> (u32, &'static str) { $failure }`n" +
         "fn mission() -> Div { div().flex().items_center().h(px(ROW_H))$badge }")
     Save-Probe 'main.rs' (Read-Source (Join-Path $PSScriptRoot 'main.rs'))

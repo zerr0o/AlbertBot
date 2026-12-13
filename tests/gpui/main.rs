@@ -7,6 +7,7 @@ use std::{cell::{Cell, RefCell}, collections::BTreeMap};
 mod activity;
 mod hud;
 mod install;
+mod skills;
 mod cuda { pub fn available() -> bool { cfg!(feature = "cuda") } }
 use install::{catalog as models, keys, stt, tts};
 mod transcription {
@@ -364,6 +365,7 @@ fn main() {
         messages(&mut test);
         hud::check(&mut test);
         let activity = activity::check(&mut test);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks OK");
+        let methods = skills::check(&mut test);
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards OK");
     }
 }

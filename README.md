@@ -38,7 +38,7 @@
 | **Agir** | Fichiers, PowerShell, pilotage de l'écran, serveurs MCP |
 | **Déléguer** | Des missions de fond avancent en arrière-plan ; suivi dans **Activité** |
 | **Dicter** | Votre voix tapée au clavier, sans passer par un modèle |
-| **Apprendre** | Des skills : de simples fiches Markdown dans un dossier |
+| **Apprendre** | « Retiens cette méthode » propose une fiche Markdown à relire dans **Skills** |
 
 ## Votre modèle, votre choix
 
@@ -142,7 +142,7 @@ Up to 256 local, unencrypted notes, separate from preferences and history. Clear
 3. Maintenez la touche agent et dites « **Termine et vérifie s1** », ou cliquez sur **Reprendre**. La phrase doit ouvrir la demande ; « Albert, » est accepté. Sans identifiant, AlbertBot reprend la seule mission possible. S’il y en a plusieurs, il demande laquelle.
 4. Dans **Activité**, suivez l’en-tête « en cours · à décider ». Dépliez la ligne pour lire le **Bilan**. « À décider » indique qui doit intervenir.
 
-AlbertBot reprend la même mission et ne répète pas les opérations de fichiers reconnues. Il compare le contenu des fichiers modifiés et vérifie les dossiers concernés par un déplacement ou une suppression. Si une opération reste incertaine, le bilan indique un blocage. Cette protection ne couvre pas les actions externes. Pour reprendre après fermeture, activez **Conserver l’historique** avant de lancer la mission. Sans cette option, la reprise reste possible pendant la session seulement.
+AlbertBot reprend la même mission et ne répète pas les opérations de fichiers reconnues. Il compare le contenu des fichiers modifiés et vérifie les dossiers concernés par un déplacement ou une suppression. Si une opération reste incertaine, le bilan indique un blocage. Cette protection ne couvre pas les actions externes. La reprise après fermeture nécessite **Conserver l’historique** (activé par défaut) au lancement de la mission. Sans cette option, la reprise reste possible pendant la session seulement.
 
 **EN.** Quick test:
 
@@ -151,11 +151,28 @@ AlbertBot reprend la même mission et ne répète pas les opérations de fichier
 3. Hold the talk key and say “**Finish and verify s1**”, or click **Resume**. The phrase must start the request; “Albert,” is accepted. Without an ID, AlbertBot resumes the only eligible mission. If several are eligible, it asks which one.
 4. In **Activity**, follow the “running · to decide” header. Expand the row to read the **Outcome**. “To decide” shows who must act.
 
-AlbertBot resumes the same mission without repeating recognized file operations. It compares changed file contents and checks the folders involved in a move or deletion. If an operation remains uncertain, the outcome shows a blocker. This protection does not cover external actions. To resume after closing AlbertBot, enable **Keep history** before starting the mission. Otherwise, you can only resume during the current session.
+AlbertBot resumes the same mission without repeating recognized file operations. It compares changed file contents and checks the folders involved in a move or deletion. If an operation remains uncertain, the outcome shows a blocker. This protection does not cover external actions. Resuming after closing AlbertBot requires **Keep history** (on by default) when the mission starts. Otherwise, you can only resume during the current session.
+
+## Retiens cette méthode / Remember this method · 0.8
+
+Après un échange, dites **« Retiens cette méthode »**. Le modèle configuré reçoit une version filtrée de la dernière demande et de sa réponse, sans outils ni captures. Vérifiez le nom et les étapes sur le bandeau. Dites « oui » pour enregistrer ou « non » pour annuler. Si le brouillon est trop long ou inadapté, dictez directement les étapes.
+
+After an exchange, say **“Remember this method”**. The configured model receives a filtered version of the last request and reply, without tools or screenshots. Review the name and steps on the banner. Say “yes” to save or “no” to cancel. You can also dictate your own steps.
+
+| Action | Français | English |
+|---|---|---|
+| Dicter / Dictate | Retiens cette méthode revue, étapes relire les textes et résumer les erreurs. | Remember this method review, steps read the texts and summarize errors. |
+| Réutiliser / Reuse | Applique la méthode revue au projet Boréal. | Apply method review to project Boreal. |
+| Modifier / Edit | Modifie la méthode revue, étapes vérifier les liens. | Edit method review, steps check the links. |
+| Supprimer / Delete | Supprime la méthode revue. | Delete method review. |
+
+**Réglages → Skills → Actualiser** affiche les fiches locales `skills/method-<nom>.md`. Nom : 20 caractères maximum ; étapes : 56. Utilisez des mots simples sans nom propre, secret, chemin ni autorisation. `{project}` est remplacé à chaque demande, sans reprendre la conversation d’origine. La création, la modification et la suppression exigent un accord. Les fiches sont indépendantes de l’historique.
+
+**Settings → Skills → Refresh** shows the local Markdown sheets. Use a short name (20 characters) and steps (56 characters), without proper names, secrets, paths or permissions. Each use supplies a new `{project}` without the old conversation. Creating, editing and deleting require approval. Clearing history does not remove methods.
 
 ## Mémoire et confidentialité / Memory and privacy
 
-**Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, la conversation et les missions restent en mémoire pendant la session. Les configurations sans les nouveaux réglages utilisent aussi ce mode minimal. Les anciens fichiers ne sont pas supprimés. Changer de mode réinitialise la conversation en mémoire. Sans conservation, une mission ne peut être reprise que tant qu’AlbertBot reste ouvert.
+**Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, **Conserver l’historique** est activé, y compris pour une configuration sans ce réglage ; les captures restent désactivées. Une valeur `keep_history = false` déjà enregistrée est respectée. Désactiver ne supprime pas les anciens fichiers. Changer de mode réinitialise la conversation en mémoire. Sans conservation, une mission ne peut être reprise que tant qu’AlbertBot reste ouvert.
 
 - **Diagnostics** : `logs/albertbot-latency.jsonl` est remplacé au lancement. Seuls des mesures, indicateurs et codes prédéfinis sont conservés, sans requêtes, dictées, réponses ni arguments d’outils. `logs/model-errors.json` garde les 32 derniers diagnostics du modèle.
 - **Conserver l’historique** : `logs/conversation.json` enregistre les échanges et résumés ; `logs/turns/` les 50 derniers tours détaillés ; `logs/subagents/` les missions et résultats jusqu’à effacement. Les 30 missions les plus récentes sont chargées au démarrage si cette option est activée.
@@ -168,7 +185,7 @@ Le texte des rappels demandés est enregistré même sans historique. Un nouveau
 
 Les fichiers locaux ne sont **pas chiffrés**. Le masquage des secrets évidents est partiel ; les images peuvent contenir des informations privées. Désactiver l’historique ne désactive pas les services choisis. Le modèle reçoit le contexte nécessaire. Un effacement local ne retire pas les données déjà envoyées à un fournisseur.
 
-**English.** Choose what to keep under **Settings → History**, then **Apply**. By default, conversation and missions stay in memory for the session, including when you upgrade from a configuration without these options. Existing files are not deleted. Changing modes resets the in-memory conversation. With history off, a mission can resume only while AlbertBot stays open.
+**English.** Choose what to keep under **Settings → History**, then **Apply**. **Keep history** is on by default, including for configurations without this setting; screenshots stay off. A saved `keep_history = false` is respected. Turning it off does not delete existing files. Changing modes resets the in-memory conversation. With history off, a mission can resume only while AlbertBot stays open.
 
 - **Diagnostics**: `logs/albertbot-latency.jsonl` starts fresh on launch. It contains measurements, flags and predefined codes, not requests, dictation, answers or tool arguments. `logs/model-errors.json` keeps the last 32 model diagnostics.
 - **Keep history** stores exchanges and summaries in `logs/conversation.json`, the last 50 detailed turns in `logs/turns/` and missions in `logs/subagents/` until cleared. With this setting on, the last 30 missions load at startup.

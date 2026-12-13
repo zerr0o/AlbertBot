@@ -1273,8 +1273,6 @@ mod tests {
         for bad in ["s.jsonl", "S1.jsonl", "s1.jsonl.tmp", "s1.json", "x1.jsonl", "s1a.jsonl", "../s1.jsonl", "notes.txt"] {
             assert!(!is_mission_file(bad), "{bad}");
         }
-        // Réglage par défaut des tests : historique coupé.
-        assert!(!crate::config::Config::default().agent.keep_history);
         let folder = std::env::temp_dir().join(format!("albert-private-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
         let sub = load(&json!({ "kind": "meta", "id": "s987654321", "task": "t" }).to_string()).unwrap();
         record_at(&sub, json!({ "kind": "message", "message": { "role": "user", "content": "privé" } }), &folder, false).unwrap();

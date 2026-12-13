@@ -65,8 +65,10 @@ pub fn prompt(skills: &[Skill], dir: &Path) -> String {
     if skills.is_empty() {
         return format!("\nSkills : aucun. Dossier des skills : {} (une fiche = <nom>/SKILL.md).", dir.display());
     }
-    let lines: Vec<String> =
-        skills.iter().map(|s| format!("- {} : {} [{}]", s.name, s.description, s.path.display())).collect();
+    // Une méthode exige un nouveau projet explicite. Ni copie périmée dans le
+    // prompt système, ni activation implicite comme un skill ordinaire.
+    let lines: Vec<String> = skills.iter().filter(|s| !s.name.to_lowercase().starts_with("method-"))
+        .map(|s| format!("- {} : {} [{}]", s.name, s.description, s.path.display())).collect();
     format!(
         "\nSkills (dossier {}) : fiches de savoir-faire. Quand une demande correspond à un skill, lis d'abord sa fiche avec file_read, puis suis-la.\n{}",
         dir.display(),
