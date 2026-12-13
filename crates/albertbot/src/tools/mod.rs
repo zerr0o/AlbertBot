@@ -2,6 +2,7 @@
 //! figée au démarrage : un préfixe de prompt stable garde le cache chaud.
 mod computer;
 mod files;
+pub(crate) use files::{Evidence, Expected};
 mod heure;
 pub mod mcp;
 mod shell;
@@ -123,6 +124,15 @@ impl Registry {
         }
     }
 
+    pub(crate) async fn file_operation(&self, name: &str, args: &Value, ctx: &Ctx, before_change: impl FnOnce() -> Result<()>) -> Result<(String, Evidence)> {
+        self.files.execute(name, args, ctx, before_change).await
+    }
+
+    /// Même résolution Windows que les outils ; aucune lecture du contenu ici.
+    pub(crate) fn file_identity(&self, raw: &str) -> String {
+        files::show(&crate::access::resolve(raw, &self.files.work_dir)).to_lowercase()
+    }
+
     /// Reconstruire les libellés dans la langue active sans rouvrir les serveurs.
     pub fn schemas(&self) -> Vec<Value> {
         let mut schemas = vec![schema(
@@ -208,7 +218,7 @@ impl Registry {
                 };
                 computer::dispatch(desktop.clone(), n, args, ctx).await
             }
-            n if n.starts_with("file_") => self.files.execute(name, &args, ctx).await.map(Output::Text),
+            n if n.starts_with("file_") => self.file_operation(name, &args, ctx, || Ok(())).await.map(|(text, _)| Output::Text(text)),
             "shell" => shell::execute(&self.files, &args, ctx).await.map(Output::Text),
             n if self.mcp.has(n) => {
                 // Garde horaire : un décalage incohérent est refusé avant
@@ -216,7 +226,7 @@ impl Registry {
                 if heure::guarded(n) {
                     heure::check_agenda(&args).map_err(anyhow::Error::msg)?;
                 }
-                self.mcp.authorize(n, &args, ctx).await?;
+                self.mcp.authorize(n, &args, ctx)?;
                 let result = self.mcp.call(n, args).await;
                 after_mcp_call(&self.mcp, &self.agenda_wake, n, result.is_ok());
                 result.map(Output::Text)

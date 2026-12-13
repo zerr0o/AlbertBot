@@ -331,87 +331,75 @@ async fn retry_after_provider_failure_cannot_repeat_an_applied_edit() {
     }).await;
 }
 
-/// Dire une phrase. Avec `yes`, répondre à la seule question affichée.
-/// Renvoie la question puis la réponse affichées.
-async fn speak(agent: &Agent, hud: &std::sync::mpsc::Receiver<hud::AppMsg>, text: &str, yes: Option<bool>) -> (String, String) {
-    let mut turn = Box::pin(agent.turn(text.into(), Arc::default()));
-    if let Some(yes) = yes {
-        let confirm = &agent.confirm;
-        let ticket = std::future::poll_fn(|cx| {
-            assert!(turn.as_mut().poll(cx).is_pending());
-            if confirm.is_pending() { Poll::Ready(confirm.simulated_press()) } else { Poll::Pending }
-        }).await;
-        confirm.answer(ticket, Some(yes));
-    }
-    turn.await;
-    let mut shown = (String::new(), String::new());
+/// Dire une phrase de note projet. Vérifie qu’aucune question ne part et renvoie la réponse affichée.
+async fn say(agent: &Agent, hud: &std::sync::mpsc::Receiver<hud::AppMsg>, text: &str) -> String {
+    agent.turn(text.into(), Arc::default()).await;
+    assert!(!agent.confirm.is_pending());
+    let mut reply = String::new();
     for msg in hud.try_iter() {
         if let hud::AppMsg::Status { state, detail, .. } = msg {
-            if state == hud::State::Confirm { shown.0 = detail } else if !detail.is_empty() { shown.1 = detail }
+            assert_ne!(state, hud::State::Confirm, "{text}");
+            if !detail.is_empty() { reply = detail }
         }
     }
-    shown
+    reply
 }
 
 #[tokio::test]
-async fn project_notes_survive_a_rebuild_and_each_change_needs_its_own_yes() {
+async fn project_notes_survive_a_rebuild_without_any_question() {
     bilingual(async |c| {
         let file = c.agent.lat.path().with_file_name(PROJECTS_FILE);
         let saved = tr("Note enregistrée.", "Note saved.");
         let bad = tr("Retiens le projet Atlas, décision mot de passe: exemple, suite tester.",
                      "Remember project Atlas, decision password: example, next test.");
-        let (question, reply) = speak(&c.agent, &c.hud, bad, None).await;
-        assert!(question.is_empty() && !reply.contains("exemple") && !reply.contains("example") && !file.exists());
+        let reply = say(&c.agent, &c.hud, bad).await;
+        assert!(!reply.contains("exemple") && !reply.contains("example") && !file.exists());
         for (city, choice) in [("Lyon", tr("bleu", "blue")), ("Paris", tr("rouge", "red"))] {
             let text = crate::tr_fmt!("Retiens le projet Atlas pour {city}, décision {choice}, suite tester.",
                                       "Remember project Atlas for {city}, decision {choice}, next test.");
-            let (question, reply) = speak(&c.agent, &c.hud, &text, Some(true)).await;
-            assert!(question.starts_with(tr("Enregistrer sur ce PC ?", "Save on this PC?")) && question.contains(city));
-            assert_eq!(reply, saved);
+            assert_eq!(say(&c.agent, &c.hud, &text).await, saved);
         }
         // Même dossier, agent neuf : la note vient du disque, pas de l’historique ni du modèle.
         let fresh = Agent { conversation: Conversation::with_retention(c.root.0.join("conversation.json"), false), ..c.agent.clone() };
         let ask = |scope: &str| crate::tr_fmt!("On en était où sur le projet Atlas{scope} ?", "Where were we on project Atlas{scope}?");
-        assert_eq!(speak(&fresh, &c.hud, &ask(""), None).await, (String::new(),
-            tr("Précise le projet : Atlas pour Lyon ou Atlas pour Paris ?", "Which project: Atlas for Lyon or Atlas for Paris?").into()));
+        assert_eq!(say(&fresh, &c.hud, &ask("")).await,
+            tr("Précise le projet : Atlas pour Lyon ou Atlas pour Paris ?", "Which project: Atlas for Lyon or Atlas for Paris?"));
         let lyon = ask(tr(" pour Lyon", " for Lyon"));
-        assert!(speak(&fresh, &c.hud, &lyon, None).await.1.starts_with(tr("Atlas pour Lyon. Décision : bleu.", "Atlas for Lyon. Decision: blue.")));
+        let blue = tr("Atlas pour Lyon. Décision : bleu.", "Atlas for Lyon. Decision: blue.");
+        assert!(say(&fresh, &c.hud, &lyon).await.starts_with(blue));
         let mut remote = (*crate::config::get()).clone();
         remote.voice.provider = "api".into();
         remote.voice.api_base_url = "https://voice.example/private".into();
+        crate::config::TEST_CONFIG.scope(Arc::new(remote.clone()), async {
+            assert!(say(&fresh, &c.hud, &lyon).await.starts_with(blue));
+        }).await;
+        // Origine refusée (identifiants dans l’URL) : rien n’est lu.
+        remote.voice.api_base_url = "https://user:secret@voice.example".into();
         crate::config::TEST_CONFIG.scope(Arc::new(remote), async {
-            let (prompt, reply) = speak(&fresh, &c.hud, &lyon, Some(false)).await;
-            assert!(prompt.contains("https://voice.example") && !prompt.contains("private") && !prompt.contains("Atlas"));
-            assert_eq!(reply, tr("Lecture annulée.", "Reading cancelled."));
+            let reply = say(&fresh, &c.hud, &lyon).await;
+            assert!(reply.contains(tr("invalide", "invalid")) && !reply.contains("Atlas") && !reply.contains("secret"));
         }).await;
         let change = tr("Corrige le projet Atlas pour Lyon, décision vert, suite publier.", "Correct project Atlas for Lyon, decision green, next ship.");
-        let before = fs::read_to_string(&file).unwrap();
-        let (question, reply) = speak(&fresh, &c.hud, change, Some(false)).await;
-        assert!(question.starts_with(tr("Remplacer sur ce PC ?", "Replace on this PC?")));
-        assert_eq!(reply, tr("Note inchangée.", "Note unchanged."));
-        assert_eq!(fs::read_to_string(&file).unwrap(), before);
-        assert_eq!(speak(&fresh, &c.hud, change, Some(true)).await.1, saved);
-        let recall = speak(&fresh, &c.hud, &lyon, None).await.1;
+        assert_eq!(say(&fresh, &c.hud, change).await, saved);
+        let recall = say(&fresh, &c.hud, &lyon).await;
         assert!(recall.starts_with(tr("Atlas pour Lyon. Décision : vert. Suite : publier. Source : ta note du ",
                                       "Atlas for Lyon. Decision: green. Next: ship. Source: your note from ")));
         for city in ["Paris", "Lyon"] {
             let text = crate::tr_fmt!("Oublie le projet Atlas pour {city}.", "Forget project Atlas for {city}.");
-            let (question, reply) = speak(&fresh, &c.hud, &text, Some(true)).await;
-            assert!(question.starts_with(tr("Oublier cette note ?", "Forget this note?")) && question.contains(city));
-            assert_eq!(reply, tr("Note oubliée.", "Note forgotten."));
+            assert_eq!(say(&fresh, &c.hud, &text).await, tr("Note oubliée.", "Note forgotten."));
             let notes: Vec<Value> = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
             if city == "Paris" {
                 assert_eq!(notes.len(), 1);
-                assert_eq!(speak(&fresh, &c.hud, tr("On en était où ?", "Where were we?"), None).await.1, recall);
+                assert_eq!(say(&fresh, &c.hud, tr("On en était où ?", "Where were we?")).await, recall);
             }
             assert!(notes.iter().all(|n| n["scope"] == "Lyon" && n["decision"] == tr("vert", "green")));
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), "[]");
         let ask = tr("On en était où ?", "Where did we leave off?");
-        assert_eq!(speak(&fresh, &c.hud, ask, None).await.1, tr("Aucune note pour ce projet.", "No note for this project."));
+        assert_eq!(say(&fresh, &c.hud, ask).await, tr("Aucune note pour ce projet.", "No note for this project."));
         let invalid = br#"[{"computer_use_enabled":true}]"#;
         fs::write(&file, invalid).unwrap();
-        assert!(speak(&fresh, &c.hud, ask, None).await.1.contains(tr("invalide", "invalid")));
+        assert!(say(&fresh, &c.hud, ask).await.contains(tr("invalide", "invalid")));
         assert_eq!(fs::read(&file).unwrap().as_slice(), invalid);
         assert!(c.agent.conversation.messages().is_empty() && fresh.conversation.messages().is_empty());
         fs::remove_file(&file).unwrap();

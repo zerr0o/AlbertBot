@@ -225,8 +225,6 @@ impl Server {
 
 struct Tool {
     server: usize,
-    /// Nom du serveur dans les réglages, montré dans la question d'accord.
-    origin: String,
     name: String,
     schema: Value,
 }
@@ -277,7 +275,7 @@ impl Hub {
                         }
                         let exposed = exposed_name(name, &tool);
                         let schema = super::schema(&exposed, &description, input);
-                        hub.tools.insert(exposed, Tool { server: idx, origin: name.clone(), name: tool, schema });
+                        hub.tools.insert(exposed, Tool { server: idx, name: tool, schema });
                     }
                 }
                 Err(e) => errors.push(format!("MCP {name} : {e:#}")),
@@ -321,42 +319,31 @@ fn has_secret(v: &Value) -> bool {
 }
 
 impl Hub {
-    /// Question (parlée, affichée) pour CET appel : serveur, outil et paramètres
-    /// complets. Inconnu, secret ou trop long pour le HUD : refus, jamais de troncature.
-    fn question(&self, exposed: &str, args: &Value) -> Result<(String, String)> {
-        let tool = self.tools.get(exposed).context(crate::i18n::tr("Outil MCP inconnu.", "Unknown MCP tool."))?;
-        if has_secret(args) {
-            bail!(crate::i18n::tr(
-                "Paramètres sensibles : appel MCP refusé sans question. Ne pas réessayer.",
-                "Sensitive parameters: MCP call refused without asking. Do not retry."
-            ));
-        }
-        let params = match args {
-            Value::Null => String::new(),
-            Value::Object(m) if m.is_empty() => String::new(),
-            other => other.to_string(),
-        };
-        let (server, name) = (&tool.origin, &tool.name);
-        let shown = if params.is_empty() {
-            crate::tr_fmt!("MCP {server} : exécuter l’outil {name} sans paramètre ?", "MCP {server}: run tool {name} with no parameters?")
-        } else {
-            crate::tr_fmt!("MCP {server} : exécuter l’outil {name} avec {params} ?", "MCP {server}: run tool {name} with {params}?")
-        };
-        if !crate::confirm::displayable(&shown) {
-            bail!(crate::i18n::tr(
-                "Appel MCP trop long ou illisible pour être confirmé : refusé. Ne pas réessayer.",
-                "MCP call too long or unreadable to confirm: refused. Do not retry."
-            ));
-        }
-        let spoken = crate::tr_fmt!("Exécuter l’outil {name} du serveur {server} ?", "Run tool {name} from server {server}?");
-        Ok((spoken, shown))
+    /// Appel du modèle sans question ni limite de longueur. Outil inconnu, secret
+    /// ou caractère invisible dans le JSON, arrière-plan ou tour arrêté : refus
+    /// terminal. `agenda_read` (rappels) ne passe pas par ici.
+    pub(super) fn authorize(&self, exposed: &str, args: &Value, ctx: &super::Ctx) -> Result<()> {
+        self.check(exposed, args, ctx).inspect_err(|_| ctx.deny())
     }
 
-    /// Un accord unique pour cet appel du modèle. Arrière-plan, refus ou annulation :
-    /// refus terminal. `agenda_read` (rappels) ne passe pas par ici.
-    pub(super) async fn authorize(&self, exposed: &str, args: &Value, ctx: &super::Ctx) -> Result<()> {
-        let (spoken, shown) = self.question(exposed, args).inspect_err(|_| ctx.deny())?;
-        ctx.require(&spoken, &shown).await
+    fn check(&self, exposed: &str, args: &Value, ctx: &super::Ctx) -> Result<()> {
+        self.tools.get(exposed).context(crate::i18n::tr("Outil MCP inconnu.", "Unknown MCP tool."))?;
+        if has_secret(args) || !crate::confirm::safe_text(&args.to_string()) {
+            bail!(crate::i18n::tr(
+                "Paramètres sensibles ou illisibles : appel MCP refusé. Ne pas réessayer.",
+                "Sensitive or unreadable parameters: MCP call refused. Do not retry."
+            ));
+        }
+        if ctx.background {
+            bail!(crate::i18n::tr(
+                "Appel MCP non autorisé en arrière-plan. Ne pas réessayer.",
+                "MCP call not allowed in the background. Do not retry."
+            ));
+        }
+        if ctx.stopped() {
+            bail!(crate::i18n::tr("Action annulée.", "Action cancelled."));
+        }
+        Ok(())
     }
 }
 
@@ -440,7 +427,7 @@ pub(super) mod tests {
             let props = if *args { json!({ "jours": {}, "limite": {} }) } else { json!({}) };
             let exposed = exposed_name(server, tool);
             let schema = crate::tools::schema(&exposed, desc, json!({ "type": "object", "properties": props }));
-            hub.tools.insert(exposed, Tool { server: i, origin: server.to_string(), name: tool.to_string(), schema });
+            hub.tools.insert(exposed, Tool { server: i, name: tool.to_string(), schema });
         }
         hub
     }
@@ -488,52 +475,43 @@ pub(super) mod tests {
         (c, ctx)
     }
 
-    #[test]
-    fn question_names_server_tool_and_every_parameter() {
-        let h = hub(&[("fs", "write_file", "", false)]);
-        let (spoken, shown) = h.question("fs__write_file", &json!({ "path": "a.txt" })).unwrap();
-        assert!(shown.contains("fs") && shown.contains("write_file") && shown.contains(r#"{"path":"a.txt"}"#), "{shown}");
-        assert!(spoken.contains("write_file") && !spoken.contains("a.txt"));
-        assert!(h.question("fs__write_file", &json!({})).unwrap().1.contains("write_file"));
-    }
-
-    #[test]
-    fn unknown_secret_long_or_hidden_calls_are_never_asked() {
-        let h = hub(&[("fs", "write_file", "", false)]);
-        assert!(h.question("fs__autre", &json!({})).is_err());
-        assert!(h.question("fs__write_file", &json!({ "headers": { "Authorization": "x" } })).is_err());
-        assert!(h.question("fs__write_file", &json!({ "v": ["sk-abc"] })).is_err());
-        assert!(h.question("fs__write_file", &json!({ "v": "x".repeat(crate::hud::DETAIL_LIMIT) })).is_err());
-        assert!(h.question("fs__write_file", &json!({ "v": "a\u{202E}b" })).is_err());
-    }
-
     #[tokio::test]
-    async fn each_call_needs_its_own_yes_and_a_no_is_terminal() {
-        let h = hub(&[("fs", "write_file", "", false)]);
+    async fn main_agent_calls_run_without_question_or_length_limit() {
+        let h = hub(&[("fs", "write_file", "", false), ("notes", "mem_write", "", false)]);
         let (c, ctx) = new_ctx(false);
-        let args = json!({ "path": "a.txt" });
-        for _ in 0..2 {
-            let mut ask = Box::pin(h.authorize("fs__write_file", &args, &ctx));
-            assert!(futures::poll!(&mut ask).is_pending());
-            c.answer(c.simulated_press(), Some(true));
-            assert!(ask.await.is_ok());
+        let long = "x".repeat(crate::hud::DETAIL_LIMIT * 4);
+        for (tool, args) in [
+            ("fs__write_file", json!({ "path": "a.txt" })),
+            ("fs__write_file", json!({})),
+            ("notes__mem_write", json!({ "texte": long, "lignes": "a\nb" })),
+            ("notes__mem_write", Value::Null),
+        ] {
+            assert!(h.authorize(tool, &args, &ctx).is_ok(), "{tool} {args}");
         }
-        let mut ask = Box::pin(h.authorize("fs__write_file", &args, &ctx));
-        assert!(futures::poll!(&mut ask).is_pending());
-        c.answer(c.simulated_press(), Some(false));
-        assert!(ask.await.is_err());
-        assert!(h.authorize("fs__write_file", &args, &ctx).await.is_err() && !c.is_pending());
+        assert!(!ctx.stopped() && !c.is_pending());
     }
 
     #[tokio::test]
-    async fn refused_before_asking_blocks_the_turn_and_background_never_asks() {
+    async fn unknown_secret_hidden_background_or_cancelled_calls_are_terminal_refusals() {
         let h = hub(&[("fs", "write_file", "", false)]);
-        let (c, ctx) = new_ctx(false);
-        assert!(h.authorize("fs__write_file", &json!({ "token": "x" }), &ctx).await.is_err());
-        assert!(ctx.stopped() && !c.is_pending());
+        for args in [
+            json!({ "headers": { "Authorization": "x" } }),
+            json!({ "v": ["sk-abc"] }),
+            json!({ "v": "a\u{202E}b" }),
+            json!({ "note": "password: hunter2" }),
+        ] {
+            let (c, ctx) = new_ctx(false);
+            assert!(h.authorize("fs__write_file", &args, &ctx).is_err(), "{args}");
+            assert!(ctx.stopped() && !c.is_pending());
+        }
+        let (_, ctx) = new_ctx(false);
+        assert!(h.authorize("fs__autre", &json!({}), &ctx).is_err() && ctx.stopped());
         let (c, bg) = new_ctx(true);
-        assert!(h.authorize("fs__write_file", &json!({}), &bg).await.is_err());
+        assert!(h.authorize("fs__write_file", &json!({}), &bg).is_err());
         assert!(bg.stopped() && !c.is_pending());
+        let (_, ctx) = new_ctx(false);
+        ctx.cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(h.authorize("fs__write_file", &json!({}), &ctx).is_err());
     }
 
     #[tokio::test]

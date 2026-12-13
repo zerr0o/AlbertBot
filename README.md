@@ -36,7 +36,7 @@
 | **Écouter** | Parakeet sur CPU ; Whisper Medium, Large-v3, Large-v3 Q5 et Large-v3 Turbo Q5 sur CPU ou avec détection automatique de CUDA |
 | **Répondre** | Trois voix locales : Piper, Kokoro, Supertonic 3 |
 | **Agir** | Fichiers, PowerShell, pilotage de l'écran, serveurs MCP |
-| **Déléguer** | Des sous-agents développent en arrière-plan et rendent compte |
+| **Déléguer** | Des missions de fond avancent en arrière-plan ; suivi dans **Activité** |
 | **Dicter** | Votre voix tapée au clavier, sans passer par un modèle |
 | **Apprendre** | Des skills : de simples fiches Markdown dans un dossier |
 
@@ -73,7 +73,7 @@ With **Computer use** on, select text in another app and hold the talk key. Say 
 
 **Après une interruption.** Si une action locale a réussi avant la coupure de la réponse, vérifiez son résultat avant de la redemander. Pendant la reprise, AlbertBot bloque les appels locaux identiques déjà réussis (fichiers, rappels, missions de l’agent principal). Il compare en mémoire des empreintes du nom de l’outil et des arguments, indépendamment de l’ordre des champs JSON. Ces empreintes ne donnent aucun droit. Elles survivent à un changement de conservation et disparaissent à la prochaine réponse complète sans refus, à l’effacement de l’historique ou à la fermeture. Des arguments différents, une autre façon de désigner le même fichier ou une opération externe peuvent produire un doublon. Vérifiez aussi l’état du service concerné.
 
-Les dossiers autorisés, y compris le dossier de travail, donnent aux **outils de fichiers** un accès direct, suppression comprise. Désactiver la confirmation hors de ces dossiers étend cet accès. Les outils de fichiers ne peuvent pas lire ni modifier le fichier des réglages. Modifier les skills exige un accord. Les dossiers ne sont pas un bac à sable : chaque commande PowerShell et chaque appel MCP de l’agent demande son propre accord. En arrière-plan, ces demandes sont bloquées sans question. La lecture d’agenda activée séparément pour les notifications ne permet pas de modifier l’agenda.
+Les dossiers autorisés, y compris le dossier de travail, donnent aux **outils de fichiers** un accès direct, suppression comprise. Désactiver la confirmation hors de ces dossiers étend cet accès. Les outils de fichiers ne peuvent pas lire ni modifier le fichier des réglages. Modifier les skills exige un accord. Les dossiers ne sont pas un bac à sable : chaque commande PowerShell exige un accord. L’agent principal utilise les **outils MCP activés sans confirmation**, même en écriture. Dans **Serveurs MCP**, une liste vide autorise tous les outils du serveur. Désactivez le serveur ou limitez ses outils, puis appliquez. Les sous-agents ne peuvent appeler ni PowerShell ni les MCP. La lecture d’agenda activée séparément pour les notifications ne permet pas de modifier l’agenda.
 
 **English.** Read the action and target in the overlay before answering with the talk key. A “yes” applies **once**, to the displayed operation. A move shows both paths. Reading a file never approves deleting it. “No”, an unclear answer, silence or expiry (45 s) stops the rest of the request. `Esc` cancels the turn. A late answer cannot approve another question. Completed actions are not undone.
 
@@ -81,7 +81,7 @@ Les dossiers autorisés, y compris le dossier de travail, donnent aux **outils d
 
 **After an interruption.** If a local action succeeded before the reply was interrupted, check its result before requesting it again. During recovery, AlbertBot blocks identical local calls already completed by the main agent (files, reminders and missions). It compares in-memory fingerprints of tool names and arguments regardless of JSON field order. These grant no permissions. They survive retention changes and are removed after the next complete reply without a refusal, when clearing history or when closing the app. Different arguments, an alternative file path or a call to an external service can still lead to duplicates. Check the service’s actual state too.
 
-Allowed folders, including the working folder, give **file tools** direct access, including deletion. Turning off confirmation outside these folders extends that access. File tools cannot read or change the settings file. Changes to skills require approval. Folders are not a sandbox: each PowerShell command and agent-initiated MCP call needs its own approval. Background tasks stop instead of asking for permission. The optional calendar check for notifications can only read the calendar.
+Allowed folders, including the working folder, give **file tools** direct access, including deletion. Turning off confirmation outside these folders extends that access. File tools cannot read or change the settings file. Changes to skills require approval. Folders are not a sandbox: each PowerShell command requires approval. The main agent uses **enabled MCP tools without confirmation**, including writes. An empty allowlist enables all tools on that server. Disable or restrict the server in **MCP servers**, then apply. Background subagents cannot use PowerShell or MCP. The optional calendar check for notifications can only read the calendar.
 
 ## Transcription et réactivité
 
@@ -125,17 +125,37 @@ L’agenda nécessite le serveur MCP proposant `agenda_lire`. Tant qu’AlbertBo
 | Corriger / Correct | Corrige le projet Atlas pour Lyon, décision vert, suite publier. | Correct project Atlas for Lyon, decision green, next ship. |
 | Oublier / Forget | Oublie le projet Atlas pour Lyon. | Forget project Atlas for Lyon. |
 
-**FR.** Vérifiez la note affichée et confirmez chaque modification avec la touche de parole. Redémarrez puis demandez « On en était où ? » : AlbertBot indique la dernière décision, la suite et la date de votre note. « Pour Lyon » est facultatif. Pour deux projets Atlas, ajoutez par exemple « pour Paris » à l’autre note. En cas d’ambiguïté, répétez la commande complète avec le contexte.
+**FR.** Les commandes de création, de correction et d’oubli prennent effet sans confirmation. Redémarrez puis demandez « On en était où ? » : AlbertBot indique la dernière décision, la suite et la date de votre note. « Pour Lyon » est facultatif. Pour deux projets Atlas, ajoutez par exemple « pour Paris » à l’autre note. En cas d’ambiguïté, répétez la commande complète avec le contexte.
 
-**EN.** Review the note on screen and confirm each change with the talk key. Restart and ask “Where did we leave off?” to hear the decision, next step and date of your note. “For Lyon” is optional. For another Atlas, add “for Paris”. If asked to clarify, repeat the full command with the context.
+**EN.** Save, correct and forget commands take effect without confirmation. Restart and ask “Where did we leave off?” to hear the decision, next step and date of your note. “For Lyon” is optional. For another Atlas, add “for Paris”. If asked to clarify, repeat the full command with the context.
 
-**Confidentialité / Privacy.** `logs/projects.json` : 256 notes locales maximum, non chiffrées, indépendantes de l’historique et des préférences. Effacer l’historique ne les supprime pas. Seules les commandes explicites créent des notes. Aucune note n’accorde de droit. Ne dictez pas de secrets. La lecture par une voix distante demande votre accord.
+**Confidentialité / Privacy.** `logs/projects.json` : 256 notes locales maximum, non chiffrées, indépendantes de l’historique et des préférences. Effacer l’historique ne les supprime pas. Seules les commandes explicites créent des notes. Aucune note n’accorde de droit. Ne dictez pas de secrets. Si vous avez choisi une voix distante, elle reçoit le texte lu sans autre confirmation.
 
-Up to 256 local, unencrypted notes, separate from preferences and history. Clearing history does not remove them. Only explicit commands create notes. Notes grant no permissions. Never dictate secrets. Reading notes through a remote voice requires approval.
+Up to 256 local, unencrypted notes, separate from preferences and history. Clearing history does not remove them. Only explicit commands create notes. Notes grant no permissions. Never dictate secrets. If you selected a remote voice, it receives the text read aloud without further confirmation.
+
+## Termine et vérifie / Finish and verify · 0.7
+
+**FR.** Mini-essai :
+
+1. Lancez une mission, puis ouvrez **Réglages → Activité**. Notez son identifiant, par exemple `s1`.
+2. Cliquez sur **Arrêter**. La mission passe à « arrêté ». Les effets déjà produits restent.
+3. Maintenez la touche agent et dites « **Termine et vérifie s1** », ou cliquez sur **Reprendre**. La phrase doit ouvrir la demande ; « Albert, » est accepté. Sans identifiant, AlbertBot reprend la seule mission possible. S’il y en a plusieurs, il demande laquelle.
+4. Dans **Activité**, suivez l’en-tête « en cours · à décider ». Dépliez la ligne pour lire le **Bilan**. « À décider » indique qui doit intervenir.
+
+AlbertBot reprend la même mission et ne répète pas les opérations de fichiers reconnues. Il compare le contenu des fichiers modifiés et vérifie les dossiers concernés par un déplacement ou une suppression. Si une opération reste incertaine, le bilan indique un blocage. Cette protection ne couvre pas les actions externes. Pour reprendre après fermeture, activez **Conserver l’historique** avant de lancer la mission. Sans cette option, la reprise reste possible pendant la session seulement.
+
+**EN.** Quick test:
+
+1. Start a mission, then open **Settings → Activity**. Note its ID, for example `s1`.
+2. Click **Stop**. The mission shows “stopped”. Completed effects remain.
+3. Hold the talk key and say “**Finish and verify s1**”, or click **Resume**. The phrase must start the request; “Albert,” is accepted. Without an ID, AlbertBot resumes the only eligible mission. If several are eligible, it asks which one.
+4. In **Activity**, follow the “running · to decide” header. Expand the row to read the **Outcome**. “To decide” shows who must act.
+
+AlbertBot resumes the same mission without repeating recognized file operations. It compares changed file contents and checks the folders involved in a move or deletion. If an operation remains uncertain, the outcome shows a blocker. This protection does not cover external actions. To resume after closing AlbertBot, enable **Keep history** before starting the mission. Otherwise, you can only resume during the current session.
 
 ## Mémoire et confidentialité / Memory and privacy
 
-**Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, la conversation et les missions restent en mémoire pendant la session. Les configurations sans les nouveaux réglages utilisent aussi ce mode minimal. Les anciens fichiers ne sont pas supprimés. Changer de mode réinitialise la conversation en mémoire. Les missions qui n’ont pas été enregistrées ne peuvent pas être reprises après leur arrêt.
+**Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, la conversation et les missions restent en mémoire pendant la session. Les configurations sans les nouveaux réglages utilisent aussi ce mode minimal. Les anciens fichiers ne sont pas supprimés. Changer de mode réinitialise la conversation en mémoire. Sans conservation, une mission ne peut être reprise que tant qu’AlbertBot reste ouvert.
 
 - **Diagnostics** : `logs/albertbot-latency.jsonl` est remplacé au lancement. Seuls des mesures, indicateurs et codes prédéfinis sont conservés, sans requêtes, dictées, réponses ni arguments d’outils. `logs/model-errors.json` garde les 32 derniers diagnostics du modèle.
 - **Conserver l’historique** : `logs/conversation.json` enregistre les échanges et résumés ; `logs/turns/` les 50 derniers tours détaillés ; `logs/subagents/` les missions et résultats jusqu’à effacement. Les 30 missions les plus récentes sont chargées au démarrage si cette option est activée.
@@ -148,7 +168,7 @@ Le texte des rappels demandés est enregistré même sans historique. Un nouveau
 
 Les fichiers locaux ne sont **pas chiffrés**. Le masquage des secrets évidents est partiel ; les images peuvent contenir des informations privées. Désactiver l’historique ne désactive pas les services choisis. Le modèle reçoit le contexte nécessaire. Un effacement local ne retire pas les données déjà envoyées à un fournisseur.
 
-**English.** Choose what to keep under **Settings → History**, then **Apply**. By default, conversation and missions stay in memory for the session, including when you upgrade from a configuration without these options. Existing files are not deleted. Changing modes resets the in-memory conversation. Missions without saved history cannot resume after they stop.
+**English.** Choose what to keep under **Settings → History**, then **Apply**. By default, conversation and missions stay in memory for the session, including when you upgrade from a configuration without these options. Existing files are not deleted. Changing modes resets the in-memory conversation. With history off, a mission can resume only while AlbertBot stays open.
 
 - **Diagnostics**: `logs/albertbot-latency.jsonl` starts fresh on launch. It contains measurements, flags and predefined codes, not requests, dictation, answers or tool arguments. `logs/model-errors.json` keeps the last 32 model diagnostics.
 - **Keep history** stores exchanges and summaries in `logs/conversation.json`, the last 50 detailed turns in `logs/turns/` and missions in `logs/subagents/` until cleared. With this setting on, the last 30 missions load at startup.

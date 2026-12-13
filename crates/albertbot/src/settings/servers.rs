@@ -285,7 +285,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     };
 
     div()
-        .child(ui::page_title(tr("Serveurs MCP", "MCP servers"), tr("Outils externes · stdio ou HTTP · liste blanche", "External tools · stdio or HTTP · allowlist")))
+        .child(ui::page_title(tr("Serveurs MCP", "MCP servers"), tr("Les outils activés s’exécutent sans confirmation, y compris en écriture.", "Enabled tools run without confirmation, including writes.")))
         .child(
             div()
                 .flex()

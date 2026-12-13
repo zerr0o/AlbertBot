@@ -47,7 +47,7 @@ const PAGES: [(Page, &str, &str); 12] = [
     (Page::Install, "Installation", "Installation"),
     (Page::Transcription, "Transcription", "Transcription"),
     (Page::Model, "Modèle", "Model"),
-    (Page::Subagents, "Sous-agents", "Subagents"),
+    (Page::Subagents, "Activité", "Activity"),
     (Page::Voice, "Voix", "Voice"),
     (Page::Notifications, "Notifications", "Notifications"),
     (Page::Keys, "Touches", "Shortcuts"),

@@ -105,15 +105,15 @@ fn command(text: &str) -> Option<(Action, &str)> {
     None
 }
 
-pub(super) async fn answer(text: &str, ctx: &Ctx, lat: &LatencyLog) -> Option<String> {
+pub(super) fn answer(text: &str, ctx: &Ctx, lat: &LatencyLog) -> Option<String> {
     let (action, query) = command(text)?;
     let path = lat.path().with_file_name(PROJECTS_FILE);
-    Some(run(action, query, ctx, &path).await.unwrap_or_else(|_| tr(
+    Some(run(action, query, ctx, &path).unwrap_or_else(|_| tr(
         "Mémoire projet inaccessible ou invalide. Aucune modification.",
         "Project memory is unavailable or invalid. Nothing changed.").into()))
 }
 
-async fn run(action: Action, query: &str, ctx: &Ctx, path: &Path) -> Result<String> {
+fn run(action: Action, query: &str, ctx: &Ctx, path: &Path) -> Result<String> {
     let help = tr("Dicte une note courte sans secret : Retiens le projet Atlas, décision bleu, suite tester.",
                   "Use a short note without secrets: Remember project Atlas, decision blue, next test.");
     if query.len() > 1024 || !safe(query) { return Ok(help.into()); }
@@ -124,7 +124,7 @@ async fn run(action: Action, query: &str, ctx: &Ctx, path: &Path) -> Result<Stri
     } else { (query, "", "") };
     let (project, scope) = split(label, tr("pour", "for")).map_or((label, None), |(p, s)| (p, Some(s)));
     if (action != Recall && project.is_empty()) || scope == Some("") { return Ok(help.into()); }
-    let notes = load(path)?;
+    let mut notes = load(path)?;
     let key = project.to_lowercase();
     let area = scope.map(str::to_lowercase);
     let mut found = notes.iter().enumerate().filter(|(_, n)| {
@@ -136,8 +136,7 @@ async fn run(action: Action, query: &str, ctx: &Ctx, path: &Path) -> Result<Stri
             return Ok(tr("Plusieurs projets correspondent. Répète la commande avec le nom et le contexte.",
                          "Several projects match. Repeat the command with the name and context.").into());
         }
-        let options = tr_fmt!("Précise le projet : {} ou {} ?", "Which project: {} or {}?", a.label(), b.label());
-        return speak_note(options, ctx).await;
+        return voiced(tr_fmt!("Précise le projet : {} ou {} ?", "Which project: {} or {}?", a.label(), b.label()));
     }
     if action != Save && first.is_none() {
         return Ok(tr("Aucune note pour ce projet.", "No note for this project.").into());
@@ -146,12 +145,11 @@ async fn run(action: Action, query: &str, ctx: &Ctx, path: &Path) -> Result<Stri
         let (_, note) = first.unwrap();
         let date = chrono::DateTime::from_timestamp(note.saved_at, 0).unwrap().with_timezone(&chrono::Local);
         let when = date.format(tr("%d/%m/%Y à %H:%M", "%Y-%m-%d at %H:%M"));
-        return speak_note(tr_fmt!("{} Source : ta note du {when}.", "{} Source: your note from {when}.", note.summary()), ctx).await;
+        return voiced(tr_fmt!("{} Source : ta note du {when}.", "{} Source: your note from {when}.", note.summary()));
     }
-    let mut updated = notes.clone();
-    let (question, answer) = if action == Forget {
-        let old = updated.remove(first.unwrap().0);
-        (tr_fmt!("Oublier cette note ? {}", "Forget this note? {}", old.summary()), tr("Note oubliée.", "Note forgotten."))
+    let answer = if action == Forget {
+        notes.remove(first.unwrap().0);
+        tr("Note oubliée.", "Note forgotten.")
     } else {
         if action == Save && first.is_some() {
             return Ok(tr("Note existante. Dis « Corrige le projet » pour la remplacer.", "Note already saved. Say “Correct project” to replace it.").into());
@@ -162,33 +160,22 @@ async fn run(action: Action, query: &str, ctx: &Ctx, path: &Path) -> Result<Stri
         };
         let note = Note { project: name, scope, decision: decision.into(), next: next.into(), saved_at: chrono::Utc::now().timestamp() };
         if !note.valid() { return Ok(help.into()); }
-        let prompt = if action == Save { tr("Enregistrer sur ce PC ?", "Save on this PC?") } else { tr("Remplacer sur ce PC ?", "Replace on this PC?") };
-        let question = format!("{prompt} {}", note.summary());
-        if let Some((i, _)) = first { updated[i] = note; } else {
+        if let Some((i, _)) = first { notes[i] = note; } else {
             if notes.len() == 256 {
                 return Ok(tr("Mémoire pleine. Oublie un projet avant de réessayer.", "Memory full. Forget a project before trying again.").into());
             }
-            updated.push(note);
+            notes.push(note);
         }
-        (question, tr("Note enregistrée.", "Note saved."))
+        tr("Note enregistrée.", "Note saved.")
     };
-    if !ctx.confirm(tr("Confirme la modification affichée.", "Confirm the change on screen."), &question).await {
-        return Ok(tr("Note inchangée.", "Note unchanged.").into());
-    }
-    // La question a pu rester ouverte 45 secondes. Ne pas écraser une édition plus récente.
-    ensure!(notes == load(path)? && !ctx.stopped());
-    storage::save(path, &updated)?;
+    ensure!(!ctx.stopped());
+    storage::save(path, &notes)?;
     Ok(answer.into())
 }
 
-async fn speak_note(text: String, ctx: &Ctx) -> Result<String> {
+/// Voix distante : n'envoyer le texte, déjà filtré par `safe`, qu'à une origine valide sans identifiants.
+fn voiced(text: String) -> Result<String> {
     let cfg = crate::config::get();
-    if cfg.voice.provider == "api" {
-        let origin = super::llm::origin(cfg.voice.api_base_url.trim()).ok_or_else(|| anyhow::anyhow!("voice"))?;
-        let shown = tr_fmt!("Envoyer le texte du projet à la voix {origin} ?", "Send project text to the voice service at {origin}?");
-        if !ctx.confirm(tr("Lecture par la voix distante ?", "Read using the remote voice?"), &shown).await {
-            return Ok(tr("Lecture annulée.", "Reading cancelled.").into());
-        }
-    }
+    ensure!(cfg.voice.provider != "api" || super::llm::origin(cfg.voice.api_base_url.trim()).is_some());
     Ok(text)
 }

@@ -1,0 +1,289 @@
+//! Reprise d’une mission : les traces d’effets survivent au compactage du dialogue.
+use super::*;
+use crate::tools::{Evidence, Expected};
+use std::collections::{HashMap, HashSet};
+
+type Key = [u8; 32];
+
+// Ne pas mémoriser le contenu d’un fichier dans l’empreinte de récupération.
+fn effect(name: &str, args: &Value, tools: &Registry) -> Option<Key> {
+    let path = |key: &str| args[key].as_str().map(|p| tools.file_identity(p));
+    let fields = match name {
+        "file_write" => json!([path("path")?, args["content"]]),
+        "file_edit" => json!([path("path")?, args["old"], args["new"]]),
+        "file_move" => json!([path("from")?, path("to")?]),
+        "file_delete" => json!([path("path")?]),
+        _ => return None,
+    };
+    Some(crate::agent::signature(&llm::ToolCall {
+        id: String::new(), name: name.into(), arguments: fields.to_string(),
+    }))
+}
+
+#[derive(Default)]
+pub(super) struct Checks {
+    seen: HashSet<Key>,
+    pending: HashSet<Key>,
+    /// Dernier état attendu par cible, et preuve obtenue pendant cette exécution.
+    targets: HashMap<Key, (Expected, bool)>,
+    observed: bool,
+}
+
+impl Checks {
+    pub(super) fn restore(text: &str, tools: &Registry) -> Result<Self> {
+        let mut checks = Self::default();
+        let mut legacy = true;
+        for raw in text.lines() {
+            // Ne pas sauter une ligne illisible : elle pourrait être le seul reçu d’une écriture.
+            let line: Value = serde_json::from_str(raw)?;
+            match line["kind"].as_str() {
+                Some("state") if line["checked"] == true => legacy = false,
+                Some("effect") => {
+                    let key: Key = serde_json::from_value(line["key"].clone())?;
+                    match line["result"].as_str() {
+                        Some("pending") => {
+                            checks.seen.insert(key);
+                            checks.pending.insert(key);
+                        }
+                        Some("verified") => {
+                            let targets: Vec<(Key, Expected)> = serde_json::from_value(line["targets"].clone())?;
+                            ensure!(checks.pending.remove(&key) && !targets.is_empty(), "invalid file receipt");
+                            checks.targets.extend(targets.into_iter().map(|(id, item)| (id, (item, false))));
+                        }
+                        _ => bail!("invalid file receipt"),
+                    }
+                }
+                // Archives antérieures : même un appel sans réponse a pu modifier un fichier.
+                Some("message") if legacy => {
+                    if let Some(calls) = line["message"]["tool_calls"].as_array() {
+                        for c in calls {
+                            let f = &c["function"];
+                            let name = f["name"].as_str().unwrap_or_default();
+                            if matches!(name, "file_write" | "file_edit" | "file_move" | "file_delete") {
+                                let args = serde_json::from_str(f["arguments"].as_str().unwrap_or_default())?;
+                                let key = effect(name, &args, tools).context("invalid file action")?;
+                                checks.seen.insert(key);
+                                // Sans reçu, pas de réexécution ni de succès automatique.
+                                checks.pending.insert(key);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(checks)
+    }
+
+    pub(super) async fn execute(&mut self, sub: &Sub, name: &str, args: &Value, tools: &Registry, ctx: &Ctx) -> Result<String> {
+        ensure!(!ctx.stopped(), tr("Mission arrêtée.", "Mission stopped."));
+        if !name.starts_with("file_") {
+            let (Output::Text(text) | Output::Image(text, _)) = tools.execute(name, args.clone(), ctx).await?;
+            return Ok(text);
+        }
+        let key = effect(name, args, tools);
+        let checkpoint = |key: Key, result: &str, targets: &[(Key, Expected)]| {
+            record_at(sub, json!({"kind":"effect", "key":key, "result":result, "targets":targets}), &dir(), keep())
+        };
+        // Un refus ou un argument incorrect ne doit pas laisser une fausse intention en suspens.
+        let (text, proof) = tools.file_operation(name, args, ctx, || {
+            let key = key.context("invalid file action")?;
+            ensure!(!self.seen.contains(&key), tr("Action déjà demandée, non répétée. Relis le résultat avant de conclure.",
+                "Action already requested, not repeated. Read back the result before concluding."));
+            ensure!(self.ready(), tr("Vérifie les fichiers déjà modifiés avant toute autre action.",
+                "Verify previously changed files before taking another action."));
+            self.seen.insert(key);
+            self.pending.insert(key);
+            checkpoint(key, "pending", &[])
+        }).await?;
+        match (key, proof) {
+            (Some(key), Evidence::Targets(targets)) => {
+                checkpoint(key, "verified", &targets)?;
+                self.pending.remove(&key);
+                self.targets.extend(targets.into_iter().map(|(id, item)| (id, (item, true))));
+            }
+            (None, Evidence::Targets(read)) => {
+                for (id, value) in read {
+                    if let Some((expected, ok)) = self.targets.get_mut(&id) {
+                        *ok = match (expected, value) {
+                            (Expected::Content(hash), Expected::Content(actual)) => *hash == actual,
+                            (Expected::Entry { exists, .. }, _) => *exists,
+                            _ => false,
+                        };
+                    }
+                }
+            }
+            (_, Evidence::Listing(path, entries)) => {
+                for (id, (expected, ok)) in &mut self.targets {
+                    if let Expected::Entry { folder, exists } = expected {
+                        if *folder == path { *ok = entries.contains(id) == *exists; }
+                    }
+                }
+            }
+        }
+        self.observed = true;
+        Ok(text)
+    }
+
+    fn ready(&self) -> bool {
+        self.pending.is_empty() && self.targets.values().all(|(_, ok)| *ok)
+    }
+
+    pub(super) fn verified(&self) -> bool { self.observed && self.ready() }
+}
+
+pub(super) fn unchecked() -> String {
+    json!({
+        "status":"blocked", "requires":"user", "notification":"direct",
+        "headline":tr("Résultat non vérifié.", "Result not verified."),
+        "blocker":tr("La mission n’a pas fourni de preuve vérifiable.", "The mission provided no verifiable evidence."),
+        "next_action":tr("Vérifiez les fichiers concernés avant de poursuivre.", "Check the affected files before continuing.")
+    }).to_string()
+}
+
+/// Une phrase reconnue ne déclenche jamais une nouvelle mission via le modèle.
+pub(super) fn request(text: &str, lang: Language) -> Option<String> {
+    let lower = text.to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    if words.peek() == Some(&"albert") { words.next(); }
+    let phrase = match lang { Language::Fr => ["termine", "et", "vérifie"], Language::En => ["finish", "and", "verify"] };
+    for word in phrase {
+        let heard = words.next()?;
+        if heard != word && !(word == "vérifie" && heard == "verifie") { return None; }
+    }
+    let tail: Vec<_> = words.collect();
+    let tail = tail.strip_prefix(&["la", "mission"]).or_else(|| tail.strip_prefix(&["the", "mission"]))
+        .or_else(|| tail.strip_prefix(&["mission"])).unwrap_or(&tail);
+    let digits = match tail {
+        [] => return Some(String::new()),
+        ["s", n] => *n,
+        [n] => n.strip_prefix('s').unwrap_or(n),
+        _ => return Some("?".into()),
+    };
+    Some(match digits {
+        "un" | "une" | "one" => "s1".into(), "deux" | "two" => "s2".into(), "trois" | "three" => "s3".into(),
+        n if n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() => format!("s{n}"),
+        _ => "?".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restore_skips_even_reordered_edits_after_compaction_and_needs_new_evidence() {
+        let root = std::env::temp_dir().join(format!("ab-recovery-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("ok")).unwrap();
+        let path = root.join("ok/note.txt");
+        std::fs::write(&path, "A").unwrap();
+        let tools = Registry::simulated(&root);
+        let sub = load(r#"{"kind":"meta","id":"s1","task":"test"}"#).unwrap();
+        sub.persist.store(false, Ordering::Release);
+        let ctx = Ctx::background(sub.cancel.clone(), Arc::new(Confirm::simulated()));
+        let mut run = Checks::default();
+        run.execute(&sub, "file_edit", &json!({"path":"note.txt","old":"A","new":"AB"}), &tools, &ctx).await.unwrap();
+        assert!(run.verified());
+        let journal = sub.memo.lock().unwrap().join("\n") + "\n{\"kind\":\"reset\"}";
+        assert!(!journal.contains("note.txt"));
+        let mut resumed = Checks::restore(&journal, &tools).unwrap();
+        let again = json!({"new":"AB","old":"A","path":"./NOTE.txt"});
+        assert!(resumed.execute(&sub, "file_edit", &again, &tools, &ctx).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "AB");
+        assert!(!resumed.verified());
+        let (state, _, brief) = checked_outcome("test", Ok("Done".into()), resumed.verified());
+        assert_eq!(state, State::Blocked);
+        assert_eq!(brief.requires, report::Requires::User);
+        let read = json!({"path":"note.txt"});
+        std::fs::write(root.join("ok/other.txt"), "AB").unwrap();
+        resumed.execute(&sub, "file_read", &json!({"path":"other.txt"}), &tools, &ctx).await.unwrap();
+        assert!(!resumed.verified(), "même contenu mais mauvais fichier");
+        std::fs::write(&path, "A!").unwrap();
+        resumed.execute(&sub, "file_read", &read, &tools, &ctx).await.unwrap();
+        assert!(!resumed.verified(), "le contenu a changé depuis l’arrêt");
+        assert!(resumed.execute(&sub, "file_write", &json!({"path":"note.txt","content":"C"}), &tools, &ctx).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A!");
+        std::fs::write(&path, "AB").unwrap();
+        resumed.execute(&sub, "file_read", &read, &tools, &ctx).await.unwrap();
+        assert!(resumed.verified());
+        let mut uncertain = Checks::restore(journal.lines().next().unwrap(), &tools).unwrap();
+        assert!(uncertain.execute(&sub, "file_edit", &again, &tools, &ctx).await.is_err());
+        uncertain.execute(&sub, "file_read", &read, &tools, &ctx).await.unwrap();
+        assert!(!uncertain.verified());
+        assert!(Checks::restore("{", &tools).is_err());
+        sub.cancel.store(true, Ordering::Release);
+        assert!(resumed.execute(&sub, "file_write", &json!({"path":"note.txt","content":"C"}), &tools, &ctx).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "AB");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_checks_both_ends_of_a_move_and_all_written_files() {
+        let root = std::env::temp_dir().join(format!("ab-move-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        std::fs::create_dir_all(root.join("ok")).unwrap();
+        let tools = Registry::simulated(&root);
+        let meta = json!({"kind":"meta", "id":"s1", "task":"move"});
+        let sub = load(&meta.to_string()).unwrap();
+        let confirm = Arc::new(Confirm::simulated());
+        let ctx = Ctx::background(sub.cancel.clone(), confirm.clone());
+        let mut run = Checks::default();
+        sub.persist.store(false, Ordering::Release);
+        let outside = json!({"path":"../outside.txt", "content":"no"});
+        assert!(run.execute(&sub, "file_write", &outside, &tools, &ctx).await.is_err());
+        assert!(ctx.blocked() && !confirm.is_pending() && sub.memo.lock().unwrap().is_empty());
+        let ctx = Ctx::background(sub.cancel.clone(), confirm);
+        for path in ["a.txt", "b.txt"] {
+            run.execute(&sub, "file_write", &json!({"path":path, "content":"X"}), &tools, &ctx).await.unwrap();
+        }
+        run.execute(&sub, "file_move", &json!({"from":"a.txt","to":"out/new.txt"}), &tools, &ctx).await.unwrap();
+        let archive = load(&meta.to_string()).unwrap();
+        for line in [meta, json!({"kind":"message", "message":{"role":"user", "content":"move"}}),
+                     json!({"kind":"state", "state":"en cours", "checked":true})] {
+            record_at(&archive, line, &root, true).unwrap();
+        }
+        for line in sub.memo.lock().unwrap().iter() {
+            record_at(&archive, serde_json::from_str(line).unwrap(), &root, true).unwrap();
+        }
+        let text = std::fs::read_to_string(root.join("s1.jsonl")).unwrap();
+        assert_eq!(info(&load(&text).unwrap()).state, State::Interrupted);
+        let mut resumed = Checks::restore(&text, &tools).unwrap();
+        for path in [".", "out"] {
+            resumed.execute(&sub, "file_list", &json!({"path":path}), &tools, &ctx).await.unwrap();
+            assert!(!resumed.verified()); // b.txt n’a pas encore été relu.
+        }
+        resumed.execute(&sub, "file_read", &json!({"path":"b.txt"}), &tools, &ctx).await.unwrap();
+        assert!(resumed.verified());
+        std::fs::write(root.join("ok/a.txt"), "recreated").unwrap();
+        resumed.execute(&sub, "file_list", &json!({"path":"."}), &tools, &ctx).await.unwrap();
+        assert!(!resumed.verified());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn commands_select_only_one_resumable_mission_and_share_the_outcome() {
+        let mut candidates = Vec::new();
+        for (n, lang, phrase, named) in [
+            (1, Language::Fr, "Termine et vérifie !", "Albert, termine et vérifie la mission S 1."),
+            (2, Language::En, "Finish and verify.", "Finish and verify mission two"),
+        ] {
+            let id = format!("s{n}");
+            assert_eq!(request(phrase, lang).as_deref(), Some(""));
+            assert_eq!(request(named, lang), Some(id.clone()));
+            assert!(request(&format!("No, {named}"), lang).is_none());
+            let sub = load(&json!({"kind":"meta","id":id,"task":"demo"}).to_string()).unwrap();
+            let mut item = info(&sub);
+            item.resumable = true;
+            candidates.push(item);
+            assert_eq!(choose(&candidates, &id).unwrap(), id);
+            assert_eq!(choose(&candidates, "").is_ok(), n == 1);
+        }
+        let (_, text, brief) = checked_outcome("demo", Ok("Done".into()), false);
+        let disk = format!("{}\n{}", json!({"kind":"meta","id":"s3","task":"demo"}),
+            brief_line(5, Kind::Blocked, &State::Blocked, &brief, &text));
+        let item = info(&load(&disk).unwrap());
+        assert_eq!(item.state, State::Blocked);
+        assert_eq!(item.outcome, brief.spoken());
+        assert!(!item.decision.is_empty());
+    }
+}

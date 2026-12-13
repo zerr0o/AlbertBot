@@ -63,13 +63,13 @@ pub struct Deps {
 }
 
 struct Injection {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<Input>,
     faults: audio::StreamFaults,
 }
 
 impl Injection {
-    fn submit(&self, text: String) -> bool {
-        !self.faults.failed() && self.tx.send(text).is_ok()
+    fn submit(&self, request: Input) -> bool {
+        !self.faults.failed() && self.tx.send(request).is_ok()
     }
 }
 
@@ -84,7 +84,11 @@ pub(crate) fn shortcuts_ready() -> bool {
 /// Soumet une demande écrite, comme si elle avait été dite. Sert au champ
 /// « Envoyer une demande » des réglages.
 pub fn inject(text: String) -> bool {
-    INJECT.get().is_some_and(|input| input.submit(text))
+    INJECT.get().is_some_and(|input| input.submit(Input::Text(text)))
+}
+
+pub(crate) fn resume_mission(id: &str) -> bool {
+    INJECT.get().is_some_and(|input| input.submit(Input::Resume(id.to_owned())))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,6 +193,7 @@ enum State {
 enum Input {
     Speech(Vec<f32>, Instant),
     Text(String),
+    Resume(String),
     Notifications,
 }
 
@@ -486,6 +491,7 @@ impl Orchestrator {
             let tap = matches!(input, Input::Notifications);
             let text = match input {
                 Input::Notifications => String::new(),
+                Input::Resume(id) => return agent.resume_mission(&id, &turn_cancel),
                 Input::Text(text) => {
                     lat.event("inject", json!({ "chars": text.chars().count() }));
                     text
@@ -891,7 +897,7 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
     loop {
         tokio::select! {
             _ = tick.tick() => orch.tick(),
-            Some(text) = inject_rx.recv(), if orch.state != State::Listening && orch.dictating.is_none() => orch.start_turn(Input::Text(text)),
+            Some(request) = inject_rx.recv(), if orch.idle() => orch.start_turn(request),
             _ = alerts.tick() => orch.check_alerts(),
             Some((cfg, mode)) = reload_rx.recv() => match mode {
                 Reload::Erase(kind, reply) => {
@@ -991,10 +997,10 @@ mod tests {
     fn stream_loss_rejects_written_requests_without_closing_shortcuts() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let input = Injection { tx, faults: Default::default() };
-        assert!(input.submit("before".into()));
-        assert_eq!(rx.try_recv().unwrap(), "before");
+        assert!(input.submit(Input::Text("before".into())));
+        assert!(matches!(rx.try_recv(), Ok(Input::Text(s)) if s == "before"));
         input.faults.on_error(audio::Stream::Output, cpal::StreamError::DeviceNotAvailable);
-        assert!(!input.submit("after".into()));
+        assert!(!input.submit(Input::Resume("s1".into())));
         assert!(rx.is_empty() && !input.tx.is_closed());
     }
 

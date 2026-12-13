@@ -109,8 +109,8 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
             ui::section(
                 tr("Dossiers autorisés", "Allowed folders"),
                 Some(tr(
-                    "Les outils de fichiers peuvent lire, écrire, déplacer et supprimer ici sans demander. PowerShell et MCP demandent un accord. Le contrôle du PC se règle dans Comportement.",
-                    "File tools can read, write, move and delete here without asking. PowerShell and MCP require approval. Manage computer use in Behavior.",
+                    "Les outils de fichiers peuvent lire, écrire, déplacer et supprimer ici sans demander. PowerShell demande un accord. Les outils MCP activés sont directs. Le contrôle du PC se règle dans Comportement.",
+                    "File tools can read, write, move and delete here without asking. PowerShell requires approval. Enabled MCP tools run directly. Manage computer use in Behavior.",
                 )),
             )
             .child(

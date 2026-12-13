@@ -4,6 +4,7 @@
 //! La suppression envoie à la corbeille.
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use super::{clip, schema, Ctx};
@@ -50,6 +51,35 @@ pub fn schemas() -> Vec<Value> {
             json!({ "type": "object", "properties": { "path": path }, "required": ["path"] }),
         ),
     ]
+}
+
+/// Preuves des outils, avant troncature du texte transmis au modèle.
+/// Aucun chemin ou contenu en clair dans les reçus de reprise.
+pub(crate) type Key = [u8; 32];
+
+fn key(path: &Path) -> Key {
+    Sha256::digest(show(path).to_lowercase().as_bytes()).into()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum Expected {
+    Content(Key),
+    Entry { folder: Key, exists: bool },
+}
+
+pub(crate) enum Evidence {
+    Targets(Vec<(Key, Expected)>),
+    Listing(Key, std::collections::HashSet<Key>),
+}
+
+impl Evidence {
+    fn content(path: &Path, text: &str) -> Self {
+        Self::Targets(vec![(key(path), Expected::Content(Sha256::digest(text.as_bytes()).into()))])
+    }
+}
+
+fn entry(path: &Path, exists: bool) -> (Key, Expected) {
+    (key(path), Expected::Entry { folder: key(path.parent().unwrap_or(path)), exists })
 }
 
 pub struct Files {
@@ -149,7 +179,21 @@ impl Files {
         Ok(path)
     }
 
-    pub async fn execute(&self, name: &str, args: &Value, ctx: &Ctx) -> Result<String> {
+    /// Ne pas déduire le succès d’une écriture de la taille fournie par le modèle.
+    fn write_checked(path: &Path, content: &str) -> Result<()> {
+        std::fs::write(path, content).with_context(|| crate::tr_fmt!("écriture de {}", "writing {}", show(path)))?;
+        anyhow::ensure!(std::fs::read(path)? == content.as_bytes(), crate::i18n::tr(
+            "Contenu différent à la relecture. Vérifie le fichier.", "Contents changed on readback. Check the file."));
+        Ok(())
+    }
+
+    pub async fn execute(&self, name: &str, args: &Value, ctx: &Ctx, before_change: impl FnOnce() -> Result<()>) -> Result<(String, Evidence)> {
+        // Aucun verrou pendant une autorisation. Sérialiser ensuite la lecture-modification-écriture.
+        static CHANGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let begin = || {
+            if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
+            before_change()
+        };
         match name {
             "file_read" => {
                 let path = self.one(str_arg(args, "path")?, false, ctx, "Lire", "Read").await?;
@@ -158,35 +202,42 @@ impl Files {
                 let limit = args["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
                 let total = text.lines().count();
                 let body: Vec<&str> = text.lines().skip(offset).take(limit).collect();
-                Ok(clip(crate::tr_fmt!("[{} · {total} lignes]\n{}", "[{} · {total} lines]\n{}", show(&path), body.join("\n")), MAX_READ_CHARS))
+                let result = clip(crate::tr_fmt!("[{} · {total} lignes]\n{}", "[{} · {total} lines]\n{}", show(&path), body.join("\n")), MAX_READ_CHARS);
+                Ok((result, Evidence::content(&path, &text)))
             }
             "file_list" => {
                 let path = self.one(str_arg(args, "path")?, false, ctx, "Lister", "List").await?;
-                let mut rows: Vec<String> = std::fs::read_dir(&path)
+                let mut entries = std::collections::HashSet::new();
+                let mut rows = std::fs::read_dir(&path)
                     .with_context(|| crate::tr_fmt!("lecture du dossier {}", "reading folder {}", show(&path)))?
-                    .flatten()
                     .map(|e| {
+                        let e = e?;
+                        if ctx.background { entries.insert(key(&e.path())); }
                         let name = e.file_name().to_string_lossy().to_string();
-                        match e.metadata() {
+                        Ok(match e.metadata() {
                             Ok(m) if m.is_dir() => format!("{name}/"),
                             Ok(m) => crate::tr_fmt!("{name}  {} o", "{name}  {} B", m.len()),
                             Err(_) => name,
-                        }
+                        })
                     })
-                    .collect();
+                    .collect::<std::io::Result<Vec<String>>>()?;
                 rows.sort();
                 let total = rows.len();
                 rows.truncate(MAX_LIST_ENTRIES);
-                Ok(crate::tr_fmt!("[{} · {total} entrées]\n{}", "[{} · {total} entries]\n{}", show(&path), rows.join("\n")))
+                let result = crate::tr_fmt!("[{} · {total} entrées]\n{}", "[{} · {total} entries]\n{}", show(&path), rows.join("\n"));
+                Ok((result, Evidence::Listing(key(&path), entries)))
             }
             "file_write" => {
                 let path = self.one(str_arg(args, "path")?, true, ctx, "Créer ou remplacer", "Create or replace").await?;
+                let _lock = CHANGES.lock().expect("fichiers");
                 let content = str_arg(args, "content")?;
+                begin()?;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&path, content).with_context(|| crate::tr_fmt!("écriture de {}", "writing {}", show(&path)))?;
-                Ok(crate::tr_fmt!("écrit : {} ({} octets)", "written: {} ({} bytes)", show(&path), content.len()))
+                Self::write_checked(&path, content)?;
+                let result = crate::tr_fmt!("écrit : {} ({} octets)", "written: {} ({} bytes)", show(&path), content.len());
+                Ok((result, Evidence::content(&path, content)))
             }
             "file_edit" => {
                 let path = self.one(str_arg(args, "path")?, true, ctx, "Modifier", "Edit").await?;
@@ -194,14 +245,17 @@ impl Files {
                 if old.is_empty() || old == new {
                     bail!(crate::i18n::tr("old doit être non vide et différent de new : aucune modification", "old must be nonempty and different from new: nothing changed"));
                 }
+                let _lock = CHANGES.lock().expect("fichiers");
                 let text = std::fs::read_to_string(&path).with_context(|| crate::tr_fmt!("lecture de {}", "reading {}", show(&path)))?;
                 match text.matches(old).count() {
                     1 => {}
                     0 => bail!(crate::tr_fmt!("old introuvable dans {} : relis le fichier", "old not found in {}: read the file again", show(&path))),
                     n => bail!(crate::tr_fmt!("old apparaît {n} fois dans {} : donne plus de contexte", "old occurs {n} times in {}: provide more context", show(&path))),
                 }
-                std::fs::write(&path, text.replacen(old, new, 1))?;
-                Ok(crate::tr_fmt!("modifié : {}", "edited: {}", show(&path)))
+                let updated = text.replacen(old, new, 1);
+                begin()?;
+                Self::write_checked(&path, &updated)?;
+                Ok((crate::tr_fmt!("modifié : {}", "edited: {}", show(&path)), Evidence::content(&path, &updated)))
             }
             "file_move" => {
                 // Une seule question pour la source et la destination.
@@ -209,22 +263,30 @@ impl Files {
                 let [from, to] = self.checked(raws, true, ctx, |[f, t]| {
                     crate::tr_fmt!("Déplacer {} vers {} ?", "Move {} to {}?", show(f), show(t))
                 }).await?;
+                let _lock = CHANGES.lock().expect("fichiers");
                 if to.exists() {
                     bail!(crate::tr_fmt!("la destination existe déjà : {}", "target already exists: {}", show(&to)));
                 }
+                begin()?;
                 if let Some(parent) = to.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::rename(&from, &to).with_context(|| crate::tr_fmt!("déplacement de {}", "moving {}", show(&from)))?;
-                Ok(crate::tr_fmt!("déplacé : {} -> {}", "moved: {} -> {}", show(&from), show(&to)))
+                anyhow::ensure!(!from.try_exists()? && to.try_exists()?, crate::i18n::tr("Déplacement non vérifié.", "Move not verified."));
+                let result = crate::tr_fmt!("déplacé : {} -> {}", "moved: {} -> {}", show(&from), show(&to));
+                Ok((result, Evidence::Targets(vec![entry(&from, false), entry(&to, true)])))
             }
             "file_delete" => {
                 let path = self.one(str_arg(args, "path")?, true, ctx, "Mettre à la corbeille", "Move to the Recycle Bin").await?;
+                let _lock = CHANGES.lock().expect("fichiers");
                 if !path.exists() {
                     bail!(crate::tr_fmt!("introuvable : {}", "not found: {}", show(&path)));
                 }
+                begin()?;
                 recycle(&path)?;
-                Ok(crate::tr_fmt!("envoyé à la corbeille : {}", "moved to the Recycle Bin: {}", show(&path)))
+                anyhow::ensure!(!path.try_exists()?, crate::i18n::tr("Suppression non vérifiée.", "Deletion not verified."));
+                let result = crate::tr_fmt!("envoyé à la corbeille : {}", "moved to the Recycle Bin: {}", show(&path));
+                Ok((result, Evidence::Targets(vec![entry(&path, false)])))
             }
             other => bail!(crate::tr_fmt!("outil inconnu : {other}", "unknown tool: {other}")),
         }
@@ -288,7 +350,7 @@ mod tests {
         confirm.answer(confirm.simulated_press(), Some(false));
         assert!(again.await.is_err() && ctx.stopped());
         let args = json!({ "from": "a.txt", "to": out });
-        let mut retry = Box::pin(files.execute("file_move", &args, &ctx));
+        let mut retry = Box::pin(files.execute("file_move", &args, &ctx, || Ok(())));
         assert!(matches!(futures::poll!(&mut retry), std::task::Poll::Ready(Err(_))) && !confirm.is_pending());
         std::fs::remove_dir_all(root).ok();
     }

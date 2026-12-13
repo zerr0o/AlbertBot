@@ -138,6 +138,11 @@ function Prepare-Form {
     $label = Replace-One $label 'State::Interrupted => ' ''
     $badge = Slice $missions '.child(ui::status(color(&info.state)' '.child(ui::mono(info.id.'
     $badge = Replace-One $badge 'color(&info.state), state_text(&info.state)' ('AMBER, ' + $label)
+    # Vraie liste « Activité » : arrêt et reprise passent par les bouchons de activity.rs.
+    $view = (Slice $missions '/// Les sous-agents sont listés' '/// Fournisseur retenu') +
+        (Slice $missions '/// Libellé affiché' 'pub fn render(') + (Slice $missions 'fn render_list(' '#[cfg(test)]')
+    Save-Probe 'activity_view.rs' (Replace-One $view 'crate::orchestrator::resume_mission' 'orchestrator::resume_mission')
+    Save-Probe 'activity.rs' (Read-Source (Join-Path $PSScriptRoot 'activity.rs'))
     Save-Probe 'samples.rs' ("fn failure() -> (u32, &'static str) { $failure }`n" +
         "fn mission() -> Div { div().flex().items_center().h(px(ROW_H))$badge }")
     Save-Probe 'main.rs' (Read-Source (Join-Path $PSScriptRoot 'main.rs'))

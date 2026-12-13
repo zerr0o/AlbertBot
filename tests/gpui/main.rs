@@ -4,6 +4,7 @@
 use gpui::{prelude::*, *};
 use gpui_component::{Root, Theme, ThemeMode, input::{Input, InputState, InputEvent}};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap};
+mod activity;
 mod hud;
 mod install;
 mod cuda { pub fn available() -> bool { cfg!(feature = "cuda") } }
@@ -362,6 +363,7 @@ fn main() {
         assert_eq!(clicks, 256);
         messages(&mut test);
         hud::check(&mut test);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages OK");
+        let activity = activity::check(&mut test);
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks OK");
     }
 }

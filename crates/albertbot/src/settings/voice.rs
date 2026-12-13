@@ -288,8 +288,8 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
     ui::section(
         tr("Service en ligne", "Online service"),
         Some(tr(
-            "Tout service compatible avec l'API OpenAI /audio/speech (réponse PCM 16 bits mono). Voix plus naturelles, avec un délai réseau à chaque phrase.",
-            "Any service compatible with the OpenAI /audio/speech API (16-bit mono PCM response). More natural voices, with a network delay for each sentence.",
+            "Tout service compatible avec l'API OpenAI /audio/speech (réponse PCM 16 bits mono). Le service reçoit les phrases à lire, notes de projet comprises, sans confirmation.",
+            "Any service compatible with the OpenAI /audio/speech API (16-bit mono PCM response). The service receives text to read, including project notes, without further approval.",
         )),
     )
     .gap(px(18.))
