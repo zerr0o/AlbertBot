@@ -108,7 +108,7 @@ impl Registry {
     /// les erreurs de connexion : un serveur en panne n'empêche pas le démarrage.
     pub async fn new(cfg: &Config, desktop: Arc<Desktop>, log_path: std::path::PathBuf) -> (Self, Vec<String>) {
         let (mcp, errors) = mcp::Hub::connect(&cfg.mcp).await;
-        let files = files::Files::new(&cfg.files);
+        let files = files::Files::new(&cfg.files, &log_path.with_file_name(crate::agent::PROJECTS_FILE));
         let desktop = cfg.agent.computer_use.then_some(desktop);
         (Self { desktop, files, mcp, log_path, agenda_wake: Arc::default() }, errors)
     }
@@ -118,7 +118,7 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn simulated(root: &std::path::Path) -> Self {
         Self {
-            desktop: None, files: files::Files::simulated(&root.join("ok")), mcp: mcp::Hub::default(),
+            desktop: None, files: files::Files::simulated(&root.join("ok"), &root.join(crate::agent::PROJECTS_FILE)), mcp: mcp::Hub::default(),
             log_path: root.join("latency.jsonl"), agenda_wake: Arc::default(),
         }
     }

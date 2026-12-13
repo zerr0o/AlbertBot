@@ -78,7 +78,7 @@ mod tests {
     #[tokio::test]
     async fn each_command_needs_its_own_answer_and_unsafe_ones_are_never_asked() {
         let dir = std::env::temp_dir().canonicalize().unwrap();
-        let files = Files { allowed_dirs: vec![show(&dir)], ask_outside: false, work_dir: dir.clone(), shell_timeout_s: 1, settings: "unused".into(), skills: "unused".into() };
+        let files = Files { allowed_dirs: vec![show(&dir)], ask_outside: false, work_dir: dir.clone(), shell_timeout_s: 1, settings: "unused".into(), skills: "unused".into(), projects: "unused".into() };
         let confirm = Arc::new(Confirm::simulated());
         let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());
         let args = json!({ "command": "Get-ChildItem" });

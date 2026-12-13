@@ -50,7 +50,7 @@ impl Confirm {
 
     pub(crate) fn audio_failed(&self) -> bool { self.voice.faults.failed() }
 
-    fn available(&self) -> bool { !self.audio_failed() && (self.unlocked)() }
+    pub(crate) fn available(&self) -> bool { !self.audio_failed() && (self.unlocked)() }
 
     /// Une seule question visible. Ne pas solliciter un oui pour un détail tronqué.
     pub async fn ask(&self, spoken: &str, shown: &str) -> bool {

@@ -115,6 +115,24 @@ L’agenda nécessite le serveur MCP proposant `agenda_lire`. Tant qu’AlbertBo
 
 **English.** Local notifications, mission alerts and daytime beeps are on by default. A saved `enabled = false` is preserved. Choose sources in **Settings → Notifications**, then click **Apply**. Calendar checks require a separate opt-in, including after an upgrade. The old preselected calendar setting does not grant `agenda_opt_in`. The active mission count beside “ready” clears when the last mission ends, even if notifications are off. Unread notifications have their own count. Tap the talk key or say “Read my notifications” to listen. Esc stops reading. There is no automatic speech.
 
+## On en était où ? / Where did we leave off? · 0.6
+
+| Action | Français | English |
+|---|---|---|
+| Enregistrer / Save | Retiens le projet Atlas pour Lyon, décision bleu, suite tester. | Remember project Atlas for Lyon, decision blue, next test. |
+| Reprendre / Recall | On en était où ? | Where did we leave off? |
+| Préciser / Specify | On en était où sur Atlas pour Lyon ? | Where were we on Atlas for Lyon? |
+| Corriger / Correct | Corrige le projet Atlas pour Lyon, décision vert, suite publier. | Correct project Atlas for Lyon, decision green, next ship. |
+| Oublier / Forget | Oublie le projet Atlas pour Lyon. | Forget project Atlas for Lyon. |
+
+**FR.** Vérifiez la note affichée et confirmez chaque modification avec la touche de parole. Redémarrez puis demandez « On en était où ? » : AlbertBot indique la dernière décision, la suite et la date de votre note. « Pour Lyon » est facultatif. Pour deux projets Atlas, ajoutez par exemple « pour Paris » à l’autre note. En cas d’ambiguïté, répétez la commande complète avec le contexte.
+
+**EN.** Review the note on screen and confirm each change with the talk key. Restart and ask “Where did we leave off?” to hear the decision, next step and date of your note. “For Lyon” is optional. For another Atlas, add “for Paris”. If asked to clarify, repeat the full command with the context.
+
+**Confidentialité / Privacy.** `logs/projects.json` : 256 notes locales maximum, non chiffrées, indépendantes de l’historique et des préférences. Effacer l’historique ne les supprime pas. Seules les commandes explicites créent des notes. Aucune note n’accorde de droit. Ne dictez pas de secrets. La lecture par une voix distante demande votre accord.
+
+Up to 256 local, unencrypted notes, separate from preferences and history. Clearing history does not remove them. Only explicit commands create notes. Notes grant no permissions. Never dictate secrets. Reading notes through a remote voice requires approval.
+
 ## Mémoire et confidentialité / Memory and privacy
 
 **Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, la conversation et les missions restent en mémoire pendant la session. Les configurations sans les nouveaux réglages utilisent aussi ce mode minimal. Les anciens fichiers ne sont pas supprimés. Changer de mode réinitialise la conversation en mémoire. Les missions qui n’ont pas été enregistrées ne peuvent pas être reprises après leur arrêt.

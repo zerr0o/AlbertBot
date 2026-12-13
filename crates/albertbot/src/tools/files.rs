@@ -60,6 +60,8 @@ pub struct Files {
     pub shell_timeout_s: u64,
     /// Le fichier de réglages peut contenir des clés. Les skills sont lus par le modèle.
     pub settings: PathBuf,
+    /// Notes projets privées, gérées hors des outils `file_*`.
+    pub projects: PathBuf,
     pub skills: PathBuf,
 }
 
@@ -79,7 +81,8 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Files {
-    pub fn new(cfg: &crate::config::Files) -> Self {
+    /// `projects` : `log_path.with_file_name(PROJECTS_FILE)`.
+    pub fn new(cfg: &crate::config::Files, projects: &Path) -> Self {
         // Les dossiers fournis avec AlbertBot existent dès le premier lancement.
         let _ = std::fs::create_dir_all(crate::config::work_dir());
         let _ = std::fs::create_dir_all(crate::config::skills_dir());
@@ -92,16 +95,18 @@ impl Files {
             shell_timeout_s: cfg.shell_timeout_s.unwrap_or(60),
             settings: protected(crate::config::path()),
             skills: protected(crate::config::skills_dir()),
+            projects: protected(projects.to_path_buf()),
         }
     }
 
     /// Seul `ok` (existant) est autorisé ; réglages et skills fictifs dedans.
     #[cfg(test)]
-    pub(super) fn simulated(ok: &Path) -> Self {
+    pub(super) fn simulated(ok: &Path, projects: &Path) -> Self {
         let ok = ok.canonicalize().expect("dossier de test");
         Self {
             allowed_dirs: vec![show(&ok)], ask_outside: true, work_dir: ok.clone(), shell_timeout_s: 1,
             settings: lower(&ok.join("albertbot.toml")), skills: lower(&ok.join("skills")),
+            projects: lower(&access::resolve(&projects.display().to_string(), Path::new(""))),
         }
     }
 
@@ -120,8 +125,9 @@ impl Files {
     ) -> Result<[PathBuf; N]> {
         if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
         let paths = raws.map(|r| access::resolve(r, &self.work_dir));
-        // Ni lecture de clés, ni élévation de droits au prochain démarrage.
-        if paths.iter().map(|p| lower(p)).any(|p| p == self.settings || (write && self.settings.starts_with(p))) {
+        // Ni lecture de clés ou de notes privées, ni élévation de droits au prochain démarrage.
+        let private = [&self.settings, &self.projects];
+        if paths.iter().map(|p| lower(p)).any(|p| private.iter().any(|f| **f == p || (write && f.starts_with(&p)))) {
             ctx.deny();
             bail!(crate::i18n::tr("Fichier protégé. Utilisez les Réglages d’AlbertBot.", "Protected file. Use AlbertBot Settings."));
         }
@@ -258,7 +264,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("albertbot-files-{name}-{}", std::process::id()));
         std::fs::create_dir_all(root.join("ok")).unwrap();
         let root = root.canonicalize().unwrap();
-        let mut files = Files::simulated(&root.join("ok"));
+        let mut files = Files::simulated(&root.join("ok"), &root.join("ok").join(crate::agent::PROJECTS_FILE));
         files.ask_outside = ask_outside;
         (root, files)
     }
@@ -303,6 +309,10 @@ mod tests {
         for write in [false, true] {
             let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());
             assert!(files.one("ALBERTBOT.toml", write, &ctx, "Accès", "Access").await.is_err());
+            assert!(ctx.blocked() && !confirm.is_pending());
+            let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());
+            let projects = crate::agent::PROJECTS_FILE.to_uppercase();
+            assert!(files.one(&projects, write, &ctx, "Accès", "Access").await.is_err(), "notes projets privées, même autorisées");
             assert!(ctx.blocked() && !confirm.is_pending());
         }
         let long = format!("skills/{}.md", "x".repeat(crate::hud::DETAIL_LIMIT));

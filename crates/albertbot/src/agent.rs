@@ -2,6 +2,8 @@
 //! puis une réponse orale. Le texte part vers la voix clause par clause, pendant
 //! que le modèle écrit encore.
 mod look;
+mod projects;
+pub(crate) const PROJECTS_FILE: &str = "projects.json";
 pub(crate) use look::Target as LookTarget;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -507,6 +509,14 @@ impl Agent {
         let requested = chrono::Utc::now().timestamp();
         if cancel.load(Ordering::Acquire) || self.confirm.audio_failed() { return; }
         let ctx = Ctx::new(cancel, self.confirm.clone());
+        // Avant le journal et le modèle, y compris si la commande est incomplète.
+        if let Some(reply) = projects::answer(&text, &ctx, &self.lat).await {
+            if !ctx.cancelled() && self.confirm.available() {
+                self.hud.status(hud::State::Thinking, &reply);
+                self.voice.say(&reply);
+            }
+            return;
+        }
         let policy = crate::config::get();
         let mut tape = policy.agent.keep_history.then(|| TurnLog {
             messages: vec![json!({"role":"user", "content":text})],
