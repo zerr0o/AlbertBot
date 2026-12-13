@@ -8,7 +8,7 @@ pub mod supertonic;
 use anyhow::{bail, Result};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 
@@ -60,6 +60,7 @@ pub struct Local {
     /// Augmente à chaque annulation : les clauses d'une génération passée sont jetées.
     generation: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
+    failed: Arc<AtomicBool>,
 }
 
 impl Local {
@@ -69,7 +70,8 @@ impl Local {
         let (tx, rx) = mpsc::channel::<(u64, String)>();
         let generation = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicUsize::new(0));
-        let (current, left) = (generation.clone(), pending.clone());
+        let failed = Arc::new(AtomicBool::new(false));
+        let (current, left, error) = (generation.clone(), pending.clone(), failed.clone());
         std::thread::Builder::new().name("voix".into()).spawn(move || {
             // Premier appel lent (initialisations) : fait hors conversation.
             let _ = synth.speak("bonjour");
@@ -81,24 +83,43 @@ impl Local {
                             let out = resample(&samples, rate, device_rate);
                             let mut audio = queue.lock().expect("file de lecture");
                             if generation == current.load(Ordering::Acquire) {
-                                audio.push_back((generation, VecDeque::from(out)));
+                                if out.is_empty() { error.store(true, Ordering::Release); }
+                                else { audio.push_back((generation, VecDeque::from(out))); }
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => crate::note!("[voix] synthèse impossible : {e:#}"),
+                        Err(e) => {
+                            if generation == current.load(Ordering::Acquire) { error.store(true, Ordering::Release); }
+                            crate::note!("[voix] synthèse impossible : {e:#}");
+                        }
                     }
                 }
                 left.fetch_sub(1, Ordering::Release);
             }
         })?;
-        Ok(Self { tx, generation, pending })
+        Ok(Self { tx, generation, pending, failed })
     }
 
     pub fn say(&self, text: &str) {
         self.pending.fetch_add(1, Ordering::Relaxed);
         if self.tx.send((self.generation.load(Ordering::Relaxed), text.to_string())).is_err() {
+            self.failed.store(true, Ordering::Release);
             self.pending.fetch_sub(1, Ordering::Release);
         }
+    }
+
+    /// Un seul accusé pour tout le lot, même si plusieurs phrases sont
+    /// nécessaires pour respecter la taille d'entrée des voix locales.
+    pub(crate) fn say_reading(&self, text: &str, natural: bool) {
+        self.failed.store(false, Ordering::Release);
+        let mut chunker = crate::speech::Chunker::new(natural);
+        for clause in chunker.push(text).into_iter().chain(chunker.flush()) {
+            self.say(&clause);
+        }
+    }
+
+    pub(crate) fn delivery_ok(&self) -> bool {
+        !self.failed.load(Ordering::Acquire)
     }
 
     pub fn cancel(&self) {
@@ -108,6 +129,20 @@ impl Local {
     pub fn pending(&self) -> bool {
         self.pending.load(Ordering::Acquire) > 0
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_long_reading_preserves_the_end_and_detects_a_missing_clause() {
+    let (tx, rx) = mpsc::channel();
+    let local = Local { tx, generation: Arc::new(AtomicU64::new(0)), pending: Arc::new(AtomicUsize::new(0)), failed: Arc::new(AtomicBool::new(false)) };
+    let text = format!("{}Je peux prendre le relais.", "Le logiciel a été vérifié. ".repeat(25));
+    local.say_reading(&text, true);
+    let clauses: Vec<_> = rx.try_iter().map(|(_, phrase)| phrase).collect();
+    assert!(clauses.len() > 1 && clauses.join(" ") == text);
+    drop(rx);
+    local.say_reading("Bilan indisponible.", true);
+    assert!(!local.delivery_ok());
 }
 
 /// Contrôle réel d'un moteur, sans oreille : il dit une phrase, la

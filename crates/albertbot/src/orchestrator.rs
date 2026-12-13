@@ -342,7 +342,7 @@ impl Orchestrator {
                 if turn_cancel.load(Ordering::Acquire) { return; }
                 if let Some(batch) = batch {
                     hud.status(hud::State::Thinking, "lecture des notifications");
-                    voice.say(&batch.text);
+                    voice.say_reading(&batch.text);
                     *receipt = Some(batch);
                 } else if !text.is_empty() {
                     voice.say("Aucune notification disponible.");

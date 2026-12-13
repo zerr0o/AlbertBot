@@ -193,11 +193,21 @@ impl Voice {
         self.queue.lock().expect("file de lecture").iter().any(|(id, _)| *id != CUE)
     }
 
-    /// Une réponse vocale distante tronquée ne vaut pas accusé de lecture.
+    /// La voix locale reçoit des phrases courtes ; l'API garde une seule requête.
+    pub(crate) fn say_reading(&self, text: &str) {
+        self.stop_preview();
+        match &*self.engine.read().expect("voix") {
+            Engine::Local(local) => local.say_reading(text, crate::config::get().voice.natural_phrasing),
+            Engine::Api(api) => api.say(text),
+            Engine::None => {}
+        }
+    }
+
+    /// Une réponse vocale tronquée ne vaut pas accusé de lecture.
     pub(crate) fn delivery_ok(&self) -> bool {
         match &*self.engine.read().expect("voix") {
             Engine::Api(api) => !api.failed.load(Ordering::Acquire),
-            Engine::Local(_) => true,
+            Engine::Local(local) => local.delivery_ok(),
             Engine::None => false,
         }
     }

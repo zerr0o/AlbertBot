@@ -16,6 +16,7 @@ pub mod keyblock;
 pub mod keys;
 pub mod latency;
 pub mod llm;
+mod mission_report;
 pub mod models;
 pub mod orchestrator;
 pub mod rawinput;
