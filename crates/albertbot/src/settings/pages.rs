@@ -109,8 +109,8 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
             ui::section(
                 tr("Dossiers autorisés", "Allowed folders"),
                 Some(tr(
-                    "Les outils de fichiers peuvent lire, écrire, déplacer et supprimer ici sans demander. PowerShell demande un accord. Les outils MCP activés sont directs. Le contrôle du PC se règle dans Comportement.",
-                    "File tools can read, write, move and delete here without asking. PowerShell requires approval. Enabled MCP tools run directly. Manage computer use in Behavior.",
+                    "Les outils de fichiers peuvent lire, écrire, déplacer et supprimer ici sans demander. PowerShell se règle plus bas. Les outils MCP activés sont directs. Le contrôle du PC se règle dans Comportement.",
+                    "File tools can read, write, move and delete here without asking. PowerShell is set below. Enabled MCP tools run directly. Manage computer use in Behavior.",
                 )),
             )
             .child(
@@ -164,6 +164,19 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
             ui::toggle("ask-outside", s.cfg.files.ask_outside, false, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.files.ask_outside = *checked;
+                    cx.notify();
+                },
+            )),
+        ))
+        .child(ui::setting_row(
+            tr("Confirmer chaque commande PowerShell", "Confirm each PowerShell command"),
+            tr(
+                "Désactivé : l’agent principal exécute PowerShell sans demander, avec vos droits Windows actuels. Une commande peut modifier ou supprimer des fichiers hors des dossiers autorisés. Activez puis appliquez pour demander un accord à chaque commande. Pas de PowerShell en arrière-plan.",
+                "Off: the main agent runs PowerShell without asking, with your current Windows rights. A command can change or delete files outside the allowed folders. Turn on and apply to approve each command. No PowerShell in the background.",
+            ),
+            ui::toggle("ask-powershell", s.cfg.files.ask_powershell, false, cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.cfg.files.ask_powershell = *checked;
                     cx.notify();
                 },
             )),

@@ -234,6 +234,8 @@ pub struct Files {
     pub allowed_dirs: Vec<String>,
     /// `false` : aucune confirmation, l'agent agit partout comme l'utilisateur.
     pub ask_outside: bool,
+    /// Accord pour chaque commande de l’agent principal (désactivé par défaut).
+    pub ask_powershell: bool,
     /// Délai maximal d'une commande PowerShell.
     pub shell_timeout_s: Option<u64>,
 }
@@ -256,7 +258,7 @@ pub struct McpServer {
 
 impl Default for Files {
     fn default() -> Self {
-        Self { allowed_dirs: Vec::new(), ask_outside: true, shell_timeout_s: None }
+        Self { allowed_dirs: Vec::new(), ask_outside: true, ask_powershell: false, shell_timeout_s: None }
     }
 }
 impl Default for Brain {
@@ -757,6 +759,17 @@ mod tests {
         assert_eq!(Config::parse(&toml::to_string(&off).unwrap()).unwrap(), off);
         // Repli des tests sans TEST_CONFIG : aucun historique sur disque.
         assert!(!get().agent.keep_history);
+    }
+
+    #[test]
+    fn powershell_runs_by_default_and_confirmation_is_a_protected_setting() {
+        for text in ["", "[files]\nshell_timeout_s = 42", "[files]\nask_powershell = false"] {
+            let cfg = Config::parse(text).unwrap();
+            assert!(!cfg.files.ask_powershell && cfg.files.ask_outside && !cfg.agent.computer_use);
+        }
+        let live = Config::parse("[files]\nask_powershell = true").unwrap();
+        assert!(Config::parse(&toml::to_string(&live).unwrap()).unwrap().files.ask_powershell);
+        assert!(!Config::parse("").unwrap().same_protected_settings(&live));
     }
 
     #[test]

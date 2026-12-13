@@ -87,6 +87,7 @@ pub struct Files {
     /// Faux : l'utilisateur a levé la confirmation hors des dossiers autorisés.
     pub ask_outside: bool,
     pub work_dir: PathBuf,
+    pub ask_powershell: bool,
     pub shell_timeout_s: u64,
     /// Le fichier de réglages peut contenir des clés. Les skills sont lus par le modèle.
     pub settings: PathBuf,
@@ -122,6 +123,7 @@ impl Files {
             allowed_dirs,
             ask_outside: cfg.ask_outside,
             work_dir: access::work_dir(&cfg.allowed_dirs),
+            ask_powershell: cfg.ask_powershell,
             shell_timeout_s: cfg.shell_timeout_s.unwrap_or(60),
             settings: protected(crate::config::path()),
             skills: protected(crate::config::skills_dir()),
@@ -134,7 +136,8 @@ impl Files {
     pub(super) fn simulated(ok: &Path, projects: &Path) -> Self {
         let ok = ok.canonicalize().expect("dossier de test");
         Self {
-            allowed_dirs: vec![show(&ok)], ask_outside: true, work_dir: ok.clone(), shell_timeout_s: 1,
+            allowed_dirs: vec![show(&ok)], ask_outside: true, work_dir: ok.clone(),
+            ask_powershell: crate::config::Files::default().ask_powershell, shell_timeout_s: 8,
             settings: lower(&ok.join("albertbot.toml")), skills: lower(&ok.join("skills")),
             projects: lower(&access::resolve(&projects.display().to_string(), Path::new(""))),
         }

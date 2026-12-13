@@ -577,3 +577,30 @@ async fn look_is_explicit_read_only_and_not_remembered() {
         assert!(case.agent.conversation.messages().is_empty());
     }).await;
 }
+
+#[tokio::test]
+async fn weather_request_runs_a_long_shell_command_without_any_question() {
+    bilingual(async |c| {
+        // Objet météo fictif, converti en JSON puis relu. Ni Web, ni profil, ni secret.
+        let command = "$meteo = [pscustomobject]@{ ville = 'Testville'; temperature = 21; ciel = 'clair' } | ConvertTo-Json -Compress; \
+                       $lu = $meteo | ConvertFrom-Json; Write-Output ('meteo-fictive {0} {1}C {2}' -f $lu.ville, $lu.temperature, $lu.ciel)";
+        assert!(command.chars().count() > hud::DETAIL_LIMIT);
+        let answer = tr("Il fait 21 °C et clair à Testville.", "It is 21 °C and clear in Testville.");
+        let exchange = async {
+            let shell = action(0, "shell", &json!({"command":command}).to_string());
+            c.send(json!({"tool_calls":[shell]})).await;
+            let after = c.send(json!({"content":answer})).await;
+            let result = after["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!((&result["role"], &result["tool_call_id"]), (&json!("tool"), &json!("c0")));
+            let text = result["content"].as_str().unwrap();
+            assert!(text.starts_with("[code 0]") && text.contains("meteo-fictive Testville 21C clair"), "{text}");
+            assert!(!text.contains("[stderr]"), "{text}");
+        };
+        tokio::join!(c.agent.turn(tr("Quel temps fait-il à Testville ?", "What's the weather in Testville?").into(), Arc::default()), exchange);
+        assert!(!c.agent.confirm.is_pending());
+        assert_ne!(c.agent.hud.state(), hud::State::Error);
+        assert!(c.hud.try_iter().all(|msg| !matches!(msg, hud::AppMsg::Status { state: hud::State::Confirm, .. })));
+        assert_eq!(c.events("tool_exec"), 1);
+        assert_eq!(c.agent.conversation.messages()[1]["content"], answer);
+    }).await;
+}

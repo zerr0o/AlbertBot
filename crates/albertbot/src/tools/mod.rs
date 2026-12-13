@@ -162,7 +162,7 @@ impl Registry {
             schemas.extend(computer::schemas());
         }
         schemas.extend(files::schemas());
-        schemas.push(shell::spec());
+        schemas.push(shell::spec(self.files.ask_powershell));
         schemas.extend(self.mcp.schemas());
         schemas
     }
