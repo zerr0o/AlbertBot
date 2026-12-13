@@ -44,6 +44,33 @@ pub fn foreground_hwnd() -> Option<i64> {
     }
 }
 
+/// Fenêtre et zone cliente figées à l’appui. Aucun titre ni texte à ce stade.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Focus {
+    pub hwnd: i64,
+    pid: u32,
+    pub client: Rect,
+}
+
+impl Focus {
+    pub fn current() -> Option<Self> {
+        use ::windows::Win32::Foundation::{POINT, RECT};
+        use ::windows::Win32::Graphics::Gdi::ClientToScreen;
+        use ::windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let hwnd = foreground_hwnd()?;
+        let h = HWND(hwnd as *mut _);
+        let (mut pid, mut pos, mut r) = (0, POINT::default(), RECT::default());
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == 0 || pid == std::process::id() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return None; }
+            GetClientRect(h, &mut r).ok()?;
+            ClientToScreen(h, &mut pos).ok().ok()?;
+        }
+        let client = Rect { x: pos.x, y: pos.y, w: r.right, h: r.bottom };
+        (client.w > 0 && client.h > 0).then_some(Self { hwnd, pid, client })
+    }
+}
+
 pub fn window_rect(hwnd: i64) -> Option<Rect> {
     let h = HWND(hwnd as *mut core::ffi::c_void);
     let r = rect_of(h);
@@ -125,16 +152,11 @@ pub fn validate_expected(
         if is_minimized(wid) {
             return Err("WINDOW_MINIMIZED");
         }
-        if let Some(cur) = window_rect(wid) {
-            if let Some(fw) = frame_window_rect {
-                let dx = (cur.x - fw.x).abs();
-                let dy = (cur.y - fw.y).abs();
-                let dw = (cur.w - fw.w).abs();
-                let dh = (cur.h - fw.h).abs();
-                if dx > 2 || dy > 2 || dw > 2 || dh > 2 {
-                    return Err("STALE_FRAME");
-                }
-            }
+        let cur = window_rect(wid).ok_or("STALE_FRAME")?;
+        let fw = frame_window_rect.ok_or("STALE_FRAME")?;
+        if cur.x.abs_diff(fw.x) > 2 || cur.y.abs_diff(fw.y) > 2
+            || cur.w.abs_diff(fw.w) > 2 || cur.h.abs_diff(fw.h) > 2 {
+            return Err("STALE_FRAME");
         }
     }
     if require_foreground {
@@ -162,12 +184,14 @@ pub fn validate_expected(
 /// chemins ; minimized restauré (ShowWindowAsync(9) + polling 10×50 ms) ;
 /// 4 tentatives × 150 ms de settle ; échec -> FOCUS_REFUSED + diagnostic
 /// (cible vs premier plan). Jamais d'elevation bypass.
-pub fn focus_window(hwnd_raw: i64) -> Result<(), String> {
+pub fn focus_window(hwnd_raw: i64, stop: &dyn Fn() -> bool) -> Result<(), String> {
+    if stop() { return Err("STOPPED".into()); }
     let target = HWND(hwnd_raw as *mut core::ffi::c_void);
     unsafe {
         if IsIconic(target).as_bool() {
             let _ = ShowWindowAsync(target, SW_RESTORE);
             for _ in 0..10 {
+                if stop() { return Err("STOPPED".into()); }
                 if !IsIconic(target).as_bool() {
                     break;
                 }
@@ -176,6 +200,7 @@ pub fn focus_window(hwnd_raw: i64) -> Result<(), String> {
         }
         let my_tid = GetCurrentThreadId();
         for attempt in 0..4u32 {
+            if stop() { return Err("STOPPED".into()); }
             let fg = GetForegroundWindow();
             if fg == target {
                 return Ok(());
@@ -192,6 +217,7 @@ pub fn focus_window(hwnd_raw: i64) -> Result<(), String> {
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
         }
+        if !stop() && GetForegroundWindow() == target { return Ok(()); }
         Err(format!(
             "FOCUS_REFUSED : cible {hwnd_raw} != premier plan {}",
             GetForegroundWindow().0 as i64

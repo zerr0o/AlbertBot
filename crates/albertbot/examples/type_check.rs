@@ -7,7 +7,7 @@ use std::time::Duration;
 const TEXT: &str = "https://www.youtube.com/watch?v=aaa&t=11 – wwww éèà";
 
 fn main() -> anyhow::Result<()> {
-    albertbot::config::init();
+    albertbot::config::init()?;
     let file = std::env::temp_dir().join("albertbot-type-check.txt");
     std::fs::write(&file, "")?;
     let mut notepad = std::process::Command::new("notepad.exe").arg(&file).spawn()?;
@@ -22,8 +22,8 @@ fn main() -> anyhow::Result<()> {
     let hwnd = hwnd.ok_or_else(|| anyhow::anyhow!("fenêtre du Bloc-notes introuvable"))?;
     let desktop = Desktop::new();
     std::thread::sleep(Duration::from_millis(500));
-    desktop.focus_window(hwnd)?;
-    let frame = desktop.observe(Some(hwnd))?;
+    desktop.focus_window(hwnd, &|| false)?;
+    let frame = desktop.observe(Some(hwnd), &|| false)?;
     desktop.act(
         &frame.meta.frame_id,
         vec![
@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
         &|| false,
     )?;
     std::thread::sleep(Duration::from_millis(300));
-    if let Ok(after) = desktop.observe(Some(hwnd)) {
+    if let Ok(after) = desktop.observe(Some(hwnd), &|| false) {
         let _ = std::fs::write(std::env::temp_dir().join("albertbot-type-check.jpg"), &after.jpeg);
     }
     let out = std::process::Command::new("powershell.exe")

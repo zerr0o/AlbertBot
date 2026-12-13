@@ -7,11 +7,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::i18n::{language, Language};
 use crate::inbox::Kind;
 use crate::subagents::State;
 
 /// Consigne de fin de mission, à placer dans le prompt système du sous-agent.
-pub(crate) const INSTRUCTIONS: &str = "Fin : quand la mission s'arrête, réponds une seule fois, sans appel d'outil, par un unique objet JSON, sans texte autour :\n\
+/// Les clés et valeurs JSON restent identiques dans les deux langues.
+pub(crate) fn instructions(lang: Language) -> &'static str {
+    match lang {
+        Language::Fr => "Fin : quand la mission s'arrête, réponds une seule fois, sans appel d'outil, par un unique objet JSON, sans texte autour :\n\
 {\"status\":\"done|blocked|failed\",\"headline\":\"…\",\"summary\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"notification\":\"silent|direct|summarize\",\"report\":\"…\"}\n\
 - status : done seulement si l'objectif est atteint et vérifié ; blocked si un obstacle réel empêche de finir ; failed si une erreur empêche le travail. N'invente aucun résultat : ce qui n'est pas fait ou pas vérifié est dit comme tel.\n\
 - headline : une phrase courte en français, lisible à voix haute, qui donne le résultat.\n\
@@ -21,7 +25,20 @@ pub(crate) const INSTRUCTIONS: &str = "Fin : quand la mission s'arrête, répond
 - requires : main_agent si l'assistant principal peut continuer (par exemple une action à l'écran : tu n'as ni écran ni réglages) ; user si une décision ou une autorisation de l'utilisateur est nécessaire ; external si un service ou une personne extérieure doit agir ; none sinon.\n\
 - notification : silent seulement pour un succès que la mission demande explicitement de ne pas annoncer ; direct si la conclusion est claire en deux ou trois phrases ; summarize si elle est complexe.\n\
 - headline, summary, blocker et next_action : phrases simples, sans chemin, commande, identifiant, secret ni markdown.\n\
-- report : le compte rendu complet : ce qui est fait, fichiers créés ou modifiés, vérifications et méthode, résultats, ce qui reste ou n'a pas pu être vérifié. Les détails techniques vont ici.";
+- report : le compte rendu complet : ce qui est fait, fichiers créés ou modifiés, vérifications et méthode, résultats, ce qui reste ou n'a pas pu être vérifié. Les détails techniques vont ici.",
+        Language::En => "End: when the mission stops, reply once, without any tool call, with a single JSON object and no text around it:\n\
+{\"status\":\"done|blocked|failed\",\"headline\":\"…\",\"summary\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"notification\":\"silent|direct|summarize\",\"report\":\"…\"}\n\
+- status: done only if the goal is reached and verified; blocked if a real obstacle prevents finishing; failed if an error prevents the work. Never invent a result: say plainly what is not done or not verified.\n\
+- headline: one short sentence in English, easy to read aloud, that gives the result.\n\
+- summary: one or two simple sentences: what is done and what remains.\n\
+- blocker: the precise cause of the blocker or failure; empty if done.\n\
+- next_action: the next useful action and who can do it; empty if nothing.\n\
+- requires: main_agent if the main assistant can continue (for example an on-screen action: you have no screen and no settings); user if a decision or permission from the user is needed; external if an outside service or person must act; none otherwise.\n\
+- notification: silent only for a success that the mission explicitly asks not to announce; direct if the conclusion is clear in two or three sentences; summarize if it is complex.\n\
+- headline, summary, blocker and next_action: simple sentences, with no path, command, identifier, secret or markdown.\n\
+- report: the full report: what is done, files created or modified, checks and method, results, what remains or could not be verified. Technical details go here.",
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +78,11 @@ impl Brief {
     /// Lecture directe : accroche et résultat, puis ce qui est fait, puis
     /// cause et suite utile. Deux ou trois phrases courtes, sans détail technique.
     pub(crate) fn spoken(&self) -> String {
+        self.spoken_in(language())
+    }
+
+    pub(crate) fn spoken_in(&self, lang: Language) -> String {
+        let sep = t(lang, " ; ", "; ");
         let mut parts = Vec::new();
         let headline = sentence(&first_sentence(&safe_line(&self.headline, 140)));
         if !headline.is_empty() {
@@ -68,21 +90,26 @@ impl Brief {
         }
         // Les deux phrases du résumé peuvent porter des faits distincts.
         // Les garder ensemble, sans tronquer la seconde à la première période.
-        let summary = sentence(&safe_line(&self.summary, FIELD).replace(". ", " ; "));
+        let summary = sentence(&safe_line(&self.summary, FIELD).replace(". ", sep));
         if !summary.is_empty() && !parts.contains(&summary) {
             parts.push(summary);
         }
         let blocker = first_sentence(&safe_line(&self.blocker, 140));
         let next = first_sentence(&safe_line(&self.next_action, 120));
         let next = match self.requires {
-            r if next.is_empty() => default_next(r).to_string(),
-            Requires::MainAgent if !has_any(&norm(&next), &["je ", "j'", "albert", "agent principal", "relais"]) => {
-                format!("Je peux prendre le relais sur demande : {}", lower_first(&next))
+            r if next.is_empty() => default_next(r, lang).to_string(),
+            Requires::MainAgent
+                if !has_any(&norm(&next), &["je ", "j'", "albert", "agent principal", "relais", "i can", "i will", "i'll", "main agent", "take over"]) =>
+            {
+                match lang {
+                    Language::Fr => format!("Je peux prendre le relais sur demande : {}", lower_first(&next)),
+                    Language::En => format!("I can take over on request: {}", lower_first(&next)),
+                }
             }
             _ => next,
         };
         let last = match (blocker.is_empty(), next.is_empty()) {
-            (false, false) => format!("{} ; {}", blocker.trim_end_matches(['.', ';', ' ']), lower_first(&next)),
+            (false, false) => format!("{}{sep}{}", blocker.trim_end_matches(['.', ';', ' ']), lower_first(&next)),
             (false, true) => blocker,
             (true, false) => next,
             (true, true) => String::new(),
@@ -97,34 +124,42 @@ impl Brief {
 
 /// Lit la conclusion d'un sous-agent : état, rapport complet pour la note, brief.
 pub(crate) fn decode(outcome: anyhow::Result<String>, task: &str) -> (State, String, Brief) {
+    decode_in(outcome, task, language())
+}
+
+/// Les mots-clés lus sont reconnus dans les deux langues ; `lang` règle seulement les phrases produites.
+pub(crate) fn decode_in(outcome: anyhow::Result<String>, task: &str, lang: Language) -> (State, String, Brief) {
     let text = match outcome {
         Err(e) => {
-            let report = format!("échec : {e:#}");
+            let report = match lang {
+                Language::Fr => format!("échec : {e:#}"),
+                Language::En => format!("failure: {e:#}"),
+            };
             if has_any(&norm(&report), AUTH) {
-                return (State::Blocked, report.clone(), legacy(Kind::Blocked, task, &report));
+                return (State::Blocked, report.clone(), legacy_in(Kind::Blocked, task, &report, lang));
             }
-            return (State::Failed, report.clone(), legacy(Kind::Failed, task, &report));
+            return (State::Failed, report.clone(), legacy_in(Kind::Failed, task, &report, lang));
         }
         Ok(text) => text,
     };
     if text.trim().is_empty() {
-        let report = "Aucun compte rendu : résultat non vérifié.".to_string();
-        return (State::Failed, report.clone(), legacy(Kind::Failed, task, &report));
+        let report = t(lang, "Aucun compte rendu : résultat non vérifié.", "No report: result not verified.").to_string();
+        return (State::Failed, report.clone(), legacy_in(Kind::Failed, task, &report, lang));
     }
     if let Some(map) = parse_json(&text) {
-        return from_json(&map, task, &text);
+        return from_json(&map, task, &text, lang);
     }
     // Une réponse structurée tronquée ne doit devenir ni « terminé », ni du JSON lu à haute voix.
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with("```json") {
-        let msg = "Compte rendu incomplet : résultat non vérifié.";
-        let mut brief = legacy(Kind::Failed, task, msg);
+        let msg = t(lang, "Compte rendu incomplet : résultat non vérifié.", "Incomplete report: result not verified.");
+        let mut brief = legacy_in(Kind::Failed, task, msg, lang);
         brief.blocker = msg.into();
         return (State::Failed, text, brief);
     }
-    let state = if starts_with_word(&text, "BLOQUÉ") {
+    let state = if starts_with_word(&text, "BLOQUÉ") || starts_with_word(&text, "BLOCKED") {
         State::Blocked
-    } else if starts_with_word(&text, "ÉCHEC") {
+    } else if starts_with_word(&text, "ÉCHEC") || starts_with_word(&text, "FAILED") {
         State::Failed
     } else {
         State::Done
@@ -134,40 +169,50 @@ pub(crate) fn decode(outcome: anyhow::Result<String>, task: &str) -> (State, Str
         State::Failed => Kind::Failed,
         _ => Kind::Done,
     };
-    let brief = legacy(kind, task, &text);
+    let brief = legacy_in(kind, task, &text, lang);
     (state, text, brief)
 }
 
 /// Repli local pour un texte libre : anciens bilans, cas internes, tell_user.
 pub(crate) fn legacy(kind: Kind, task: &str, text: &str) -> Brief {
+    legacy_in(kind, task, text, language())
+}
+
+pub(crate) fn legacy_in(kind: Kind, task: &str, text: &str, lang: Language) -> Brief {
     let lines = plain_lines(text);
     let low = norm(text);
     let short = text.chars().count() <= 300 && lines.len() <= 3;
     let name = safe_line(task, 60);
-    let mission = if name.is_empty() { "La mission".to_string() } else { format!("La mission « {name} »") };
+    let mission = match (lang, name.is_empty()) {
+        (Language::Fr, true) => "La mission".to_string(),
+        (Language::Fr, false) => format!("La mission « {name} »"),
+        (Language::En, true) => "The mission".to_string(),
+        (Language::En, false) => format!("The mission \"{name}\""),
+    };
     match kind {
         Kind::Blocked => {
-            let body = lines.first().map(|l| strip_prefix_word(l, "BLOQUÉ")).unwrap_or_default();
-            let (blocker, next_action, requires) = cause(&norm(&body), &low, &body);
-            let headline = match purpose(&body) {
+            let body = lines.first().map(|l| strip_prefix_word(&strip_prefix_word(l, "BLOQUÉ"), "BLOCKED")).unwrap_or_default();
+            let (blocker, next_action, requires) = cause(&norm(&body), &low, &body, lang);
+            // La tournure « avant de … » n'existe qu'en français.
+            let headline = match purpose(&body).filter(|_| lang == Language::Fr) {
                 Some(goal) => format!("La mission s'arrête avant {goal}."),
-                None => format!("{mission} est bloquée."),
+                None => format!("{mission} {}.", t(lang, "est bloquée", "is blocked")),
             };
             Brief { headline, summary: progress(&lines), blocker, next_action, requires, notification: Mode::Direct }
         }
         Kind::Failed => {
-            let blocker = failure(&low);
+            let blocker = failure(&low, lang);
             Brief {
-                headline: format!("{mission} a échoué."),
+                headline: format!("{mission} {}.", t(lang, "a échoué", "failed")),
                 summary: progress(&lines),
                 blocker,
-                next_action: "Je peux relancer la mission si vous le souhaitez.".into(),
+                next_action: t(lang, "Je peux relancer la mission si vous le souhaitez.", "I can restart the mission if you wish.").into(),
                 requires: Requires::MainAgent,
                 notification: Mode::Direct,
             }
         }
         Kind::Done => Brief {
-            headline: format!("{mission} est terminée."),
+            headline: format!("{mission} {}.", t(lang, "est terminée", "is finished")),
             summary: lines.first().map(|l| safe_line(l, FIELD)).unwrap_or_default(),
             notification: if short { Mode::Direct } else { Mode::Summarize },
             ..Brief::default()
@@ -239,7 +284,7 @@ fn field(map: &Map<String, Value>, key: &str) -> String {
     }
 }
 
-fn from_json(map: &Map<String, Value>, task: &str, raw: &str) -> (State, String, Brief) {
+fn from_json(map: &Map<String, Value>, task: &str, raw: &str, lang: Language) -> (State, String, Brief) {
     let headline = field(map, "headline");
     let summary = field(map, "summary");
     let blocker = field(map, "blocker");
@@ -262,13 +307,13 @@ fn from_json(map: &Map<String, Value>, task: &str, raw: &str) -> (State, String,
         _ => State::Failed,
     };
     if state == State::Done && headline.is_empty() && summary.is_empty() && report.is_empty() {
-        return decode(Ok(String::new()), task);
+        return decode_in(Ok(String::new()), task, lang);
     }
-    if state == State::Done && (!blocker.is_empty() || starts_with_word(raw, "BLOQUÉ")) {
+    if state == State::Done && (!blocker.is_empty() || starts_with_word(raw, "BLOQUÉ") || starts_with_word(raw, "BLOCKED")) {
         state = State::Blocked;
     }
     let mut full = Vec::new();
-    for (label, value) in [("", &headline), ("", &summary), ("Blocage : ", &blocker), ("Suite : ", &next_action)] {
+    for (label, value) in [("", &headline), ("", &summary), (t(lang, "Blocage : ", "Blocker: "), &blocker), (t(lang, "Suite : ", "Next: "), &next_action)] {
         if !value.is_empty() && !report.contains(value.as_str()) {
             full.push(format!("{label}{value}"));
         }
@@ -277,7 +322,7 @@ fn from_json(map: &Map<String, Value>, task: &str, raw: &str) -> (State, String,
         full.push(report.clone());
     }
     if !status_is_valid(&status) {
-        full.push(format!("Statut final illisible : résultat non vérifié.\n{raw}"));
+        full.push(format!("{}\n{raw}", t(lang, "Statut final illisible : résultat non vérifié.", "Unreadable final status: result not verified.")));
     }
     let full = full.join("\n");
 
@@ -286,7 +331,7 @@ fn from_json(map: &Map<String, Value>, task: &str, raw: &str) -> (State, String,
         State::Blocked => Kind::Blocked,
         _ => Kind::Failed,
     };
-    let fallback = legacy(kind, task, if !blocker.is_empty() { &blocker } else if report.is_empty() { &full } else { &report });
+    let fallback = legacy_in(kind, task, if !blocker.is_empty() { &blocker } else if report.is_empty() { &full } else { &report }, lang);
     let requires = requires.filter(|r| state != State::Blocked || *r != Requires::None)
         .unwrap_or(if state == State::Done { Requires::None } else { fallback.requires });
     let pick = |value: &str, default: String| {
@@ -314,14 +359,15 @@ fn from_json(map: &Map<String, Value>, task: &str, raw: &str) -> (State, String,
     if !status_is_valid(&status) {
         // Statut illisible : on ne lit pas une accroche qui pourrait annoncer un succès.
         let name = safe_line(task, 60);
-        brief.headline = if name.is_empty() {
-            "La mission se termine sans résultat vérifié.".into()
-        } else {
-            format!("La mission « {name} » se termine sans résultat vérifié.")
+        brief.headline = match (lang, name.is_empty()) {
+            (Language::Fr, true) => "La mission se termine sans résultat vérifié.".into(),
+            (Language::Fr, false) => format!("La mission « {name} » se termine sans résultat vérifié."),
+            (Language::En, true) => "The mission ends without a verified result.".into(),
+            (Language::En, false) => format!("The mission \"{name}\" ends without a verified result."),
         };
         brief.summary.clear();
         if blocker.is_empty() {
-            brief.blocker = "Le compte rendu final n'indique pas clairement le résultat.".into();
+            brief.blocker = t(lang, "Le compte rendu final n'indique pas clairement le résultat.", "The final report does not state the result clearly.").into();
         }
     }
     // Un blocage ou un échec n'est jamais silencieux.
@@ -337,52 +383,60 @@ fn status_is_valid(status: &str) -> bool {
 
 // ------------------------------------------------------------------ repli texte
 
-const SCREEN: &[&str] = &["écran", "affichage", "interface graphique", "fenêtre", "clic", "souris", "bureau windows"];
-const AUTH: &[&str] = &["autoris", "permission", "confirmation", "accès refusé", "refus", "denied", "droits administrateur"];
-const EXTERNAL: &[&str] = &["indisponible", "quota", "serveur", "réseau", "connexion", "en attente d"];
+const SCREEN: &[&str] = &["écran", "affichage", "interface graphique", "fenêtre", "clic", "souris", "bureau windows",
+    "screen", "graphical interface", "mouse", "windows desktop"];
+const AUTH: &[&str] = &["autoris", "permission", "confirmation", "accès refusé", "refus", "denied", "droits administrateur",
+    "authoriz", "administrator rights"];
+const EXTERNAL: &[&str] = &["indisponible", "quota", "serveur", "réseau", "connexion", "en attente d",
+    "unavailable", "server", "network", "connection", "waiting for"];
 
 /// Cause, suite et responsable d'un blocage, d'après la première ligne puis tout le texte.
-fn cause(first: &str, all: &str, body: &str) -> (String, String, Requires) {
+fn cause(first: &str, all: &str, body: &str, lang: Language) -> (String, String, Requires) {
+    let pair = |fr: (&str, &str), en: (&str, &str)| {
+        let (a, b) = if lang == Language::Fr { fr } else { en };
+        (a.to_string(), b.to_string())
+    };
     for text in [first, all] {
         if has_any(text, SCREEN) {
-            return (
-                "Le sous-agent n'a pas accès à l'écran.".into(),
-                "Je peux prendre le relais à l'écran si vous le demandez.".into(),
-                Requires::MainAgent,
+            let (b, n) = pair(
+                ("Le sous-agent n'a pas accès à l'écran.", "Je peux prendre le relais à l'écran si vous le demandez."),
+                ("The sub-agent has no access to the screen.", "I can take over on screen if you ask."),
             );
+            return (b, n, Requires::MainAgent);
         }
         if has_any(text, AUTH) {
-            return (
-                "Une autorisation manque pour continuer.".into(),
-                "Votre accord est nécessaire pour reprendre.".into(),
-                Requires::User,
+            let (b, n) = pair(
+                ("Une opération n’est pas autorisée.", "Vérifiez les droits ou modifiez la tâche avant de reprendre."),
+                ("An operation is not allowed.", "Check permissions or change the task before resuming."),
             );
+            return (b, n, Requires::User);
         }
         if has_any(text, EXTERNAL) {
-            return (
-                "Un service extérieur ne répond pas.".into(),
-                "Il faudra réessayer plus tard.".into(),
-                Requires::External,
+            let (b, n) = pair(
+                ("Un service extérieur ne répond pas.", "Il faudra réessayer plus tard."),
+                ("An outside service does not respond.", "It will be necessary to try again later."),
             );
+            return (b, n, Requires::External);
         }
     }
     let blocker = safe_line(body, FIELD);
-    let blocker = if blocker.is_empty() { "La cause du blocage n'est pas précisée.".into() } else { blocker };
-    (blocker, "Dites-moi comment poursuivre.".into(), Requires::User)
+    let blocker = if blocker.is_empty() { t(lang, "La cause du blocage n'est pas précisée.", "The cause of the blocker is not given.").into() } else { blocker };
+    (blocker, t(lang, "Dites-moi comment poursuivre.", "Tell me how to continue.").into(), Requires::User)
 }
 
-fn failure(low: &str) -> String {
-    if low.contains("aucun compte rendu") {
-        "Aucun compte rendu n'a été produit : le résultat n'est pas vérifié.".into()
-    } else if low.contains("limite de") && low.contains("étapes") {
-        "Le travail a dépassé la limite d'étapes sans conclusion.".into()
+fn failure(low: &str, lang: Language) -> String {
+    let text = if has_any(low, &["aucun compte rendu", "no report"]) {
+        ("Aucun compte rendu n'a été produit : le résultat n'est pas vérifié.", "No report was produced: the result is not verified.")
+    } else if (low.contains("limite de") && low.contains("étapes")) || low.contains("step limit") {
+        ("Le travail a dépassé la limite d'étapes sans conclusion.", "The work went past the step limit without a conclusion.")
     } else if has_any(low, &["timeout", "timed out", "délai", "expiré"]) {
-        "Le délai a expiré avant la fin du travail.".into()
-    } else if has_any(low, &["http", "réseau", "connexion", "connection", "401", "403", "429", "500", "503"]) {
-        "Le service du modèle n'a pas répondu correctement.".into()
+        ("Le délai a expiré avant la fin du travail.", "The time limit expired before the work was finished.")
+    } else if has_any(low, &["http", "réseau", "connexion", "connection", "network", "401", "403", "429", "500", "503"]) {
+        ("Le service du modèle n'a pas répondu correctement.", "The model service did not respond correctly.")
     } else {
-        "Une erreur technique a interrompu le travail.".into()
-    }
+        ("Une erreur technique a interrompu le travail.", "A technical error stopped the work.")
+    };
+    t(lang, text.0, text.1).to_string()
 }
 
 /// « … nécessaire pour lancer X » donne « de lancer X ».
@@ -404,9 +458,11 @@ fn progress(lines: &[String]) -> String {
     let mut facts = Vec::new();
     for line in lines.iter().skip(1) {
         let low = norm(line);
-        if ["à faire", "reste", "prochaine", "pour ", "à l'écran"].iter().any(|p| low.starts_with(*p)) { continue; }
+        if ["à faire", "reste", "prochaine", "pour ", "à l'écran", "to do", "remaining", "next", "on screen"].iter().any(|p| low.starts_with(*p)) { continue; }
         if has_any(&low, &["téléchargé", "extrait", "vérifié", "installé", "configuré", "identifié", "créé", "modifié",
-            "copié", "compilé", "préparé", "sauvegardé", "corrigé", "analysé", "aucun test", "pas encore lancé"]) {
+            "copié", "compilé", "préparé", "sauvegardé", "corrigé", "analysé", "aucun test", "pas encore lancé",
+            "downloaded", "extracted", "verified", "installed", "configured", "identified", "created", "modified", "copied",
+            "compiled", "prepared", "saved", "fixed", "analyzed", "no test", "not yet started"]) {
             let fact = safe_line(line, 110);
             if !fact.is_empty() { facts.push(fact.trim_end_matches('.').to_string()); }
         }
@@ -515,12 +571,20 @@ fn lower_first(text: &str) -> String {
     }
 }
 
-fn default_next(requires: Requires) -> &'static str {
+fn default_next(requires: Requires, lang: Language) -> &'static str {
     match requires {
         Requires::None => "",
-        Requires::MainAgent => "Je peux prendre le relais si vous le demandez.",
-        Requires::User => "Votre décision est nécessaire pour continuer.",
-        Requires::External => "Il faut attendre une action extérieure.",
+        Requires::MainAgent => t(lang, "Je peux prendre le relais si vous le demandez.", "I can take over if you ask."),
+        Requires::User => t(lang, "Votre décision est nécessaire pour continuer.", "Your decision is needed to continue."),
+        Requires::External => t(lang, "Il faut attendre une action extérieure.", "We must wait for an outside action."),
+    }
+}
+
+/// Comme `tr`, mais avec une langue explicite : testable sans changer la langue globale.
+fn t(lang: Language, fr: &'static str, en: &'static str) -> &'static str {
+    match lang {
+        Language::Fr => fr,
+        Language::En => en,
     }
 }
 
@@ -631,5 +695,39 @@ mod tests {
         let json = serde_json::to_value(&brief).unwrap();
         assert_eq!(json["requires"], "none");
         assert_eq!(json["notification"], "direct");
+    }
+
+    #[test]
+    fn conclusions_follow_the_given_language() {
+        for lang in [Language::Fr, Language::En] {
+            let fr = lang == Language::Fr;
+            assert!(instructions(lang).contains("\"status\":\"done|blocked|failed\""));
+            assert_eq!(instructions(lang).contains("en français"), fr);
+            // Blocage à l'écran : la cause et la suite suivent la langue, le rapport reste intact.
+            let (state, report, brief) = decode_in(Ok(OLD_BLOCKED.into()), "t", lang);
+            assert_eq!((state, report.as_str()), (State::Blocked, OLD_BLOCKED));
+            assert_eq!(brief.requires, Requires::MainAgent);
+            let expected = if fr { "Le sous-agent n'a pas accès à l'écran." } else { "The sub-agent has no access to the screen." };
+            assert_eq!(brief.blocker, expected);
+            // Échec technique et résumé d'une mission terminée.
+            let (_, report, brief) = decode_in(Err(anyhow::anyhow!("timeout")), "Copier", lang);
+            assert_eq!(report.starts_with("échec"), fr);
+            let voice = brief.spoken_in(lang);
+            assert_eq!(voice.contains("a échoué"), fr, "{voice}");
+            assert_eq!(voice.contains("failed") && voice.contains("time limit"), !fr, "{voice}");
+            let voice = decode_in(Ok("Tests exécutés.".into()), "Lancer", lang).2.spoken_in(lang);
+            let expected = if fr { "La mission « Lancer » est terminée. Tests exécutés." } else { "The mission \"Lancer\" is finished. Tests exécutés." };
+            assert_eq!(voice, expected, "le texte libre n'est jamais traduit");
+            // Statut illisible : jamais un succès, dans les deux langues.
+            let (state, report, brief) = decode_in(Ok("{\"headline\":\"Ok.\"}".into()), "t", lang);
+            assert_eq!(state, State::Failed);
+            assert_eq!(report.contains("non vérifié"), fr);
+            assert_eq!(brief.headline.contains("verified result"), !fr);
+        }
+        // Mots-clés anglais reconnus même quand la langue active est le français.
+        let (state, _, brief) = decode_in(Ok("BLOCKED: access denied for the folder.".into()), "t", Language::Fr);
+        assert_eq!((state, brief.requires), (State::Blocked, Requires::User));
+        let next = Brief { headline: "Stopped.".into(), next_action: "Open the app.".into(), requires: Requires::MainAgent, ..Brief::default() };
+        assert_eq!(next.spoken_in(Language::En), "Stopped. I can take over on request: open the app.");
     }
 }

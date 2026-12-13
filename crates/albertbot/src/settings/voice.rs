@@ -3,11 +3,11 @@ use super::pages::{num, number};
 use super::ui::{self, Kind};
 use super::{field, field_on, go, input, line, set, Page, Settings};
 use crate::config::VoiceCfg;
+use crate::i18n::{language, tr, Language};
 use crate::secrets;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::{switch::Switch, Sizable as _};
 
 /// Entrée du gestionnaire d'identifiants qui porte la clé du service de voix.
 const SECRET: &str = "voice";
@@ -23,13 +23,15 @@ pub struct Voice {
     url: Entity<InputState>,
     model: Entity<InputState>,
     voice: Entity<InputState>,
-    key: Entity<InputState>,
+    pub(super) key: Entity<InputState>,
     env: Entity<InputState>,
     rate: Entity<InputState>,
     /// Mis en cache : lire le gestionnaire d'identifiants à chaque rendu serait inutile.
     key_stored: bool,
     /// Voix installées du moteur local choisi, relues à l'ouverture de la page.
     voices: Vec<String>,
+    /// Voix de chaque moteur local, pour annoncer la voix réellement utilisée.
+    installed: Vec<(&'static str, Vec<String>)>,
 }
 
 impl Drop for Voice {
@@ -45,7 +47,7 @@ impl Voice {
             url: field(window, cx, "https://api.openai.com/v1", line, |s, v| s.cfg.voice.api_base_url = v.trim().to_string()),
             model: field(window, cx, "gpt-4o-mini-tts", line, |s, v| s.cfg.voice.api_model = v.trim().to_string()),
             voice: field(window, cx, "alloy", line, |s, v| s.cfg.voice.api_voice = v.trim().to_string()),
-            key: field_on(window, cx, "Coller la clé", |s| s.masked(true), |s, ev, _, window, cx| {
+            key: field_on(window, cx, tr("Coller la clé", "Paste the key"), |s| s.masked(true), |s, ev, _, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     store_key(s, false, window, cx);
                 }
@@ -54,6 +56,7 @@ impl Voice {
             rate: field(window, cx, "24000", line, |s, v| num(v, &mut s.cfg.voice.api_sample_rate)),
             key_stored: false,
             voices: Vec::new(),
+            installed: Vec::new(),
         }
     }
 }
@@ -72,22 +75,24 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
 
 /// Relit les voix installées et l'état de la clé.
 pub fn reload(s: &mut Settings) {
-    s.voice.voices = crate::tts::voices(&s.cfg.voice.provider);
+    s.voice.installed = crate::tts::ENGINES.map(|e| (e.0, crate::tts::voices(e.0))).to_vec();
+    s.voice.voices = s.voice.installed.iter().find(|e| e.0 == s.cfg.voice.provider).map(|e| e.1.clone()).unwrap_or_default();
     s.voice.key_stored = secrets::stored(SECRET).is_some();
 }
 
 /// Une phrase par moteur local.
 fn about(engine: &str) -> &'static str {
     match engine {
-        "piper" => "Très rapide et légère, timbre synthétique.",
-        "kokoro" => "Plus naturelle, une voix française.",
-        _ => "Naturelle, dix voix.",
+        "piper" => tr("Très rapide et légère, timbre synthétique.", "Very fast and light, synthetic tone."),
+        "kokoro" => tr("Plus naturelle ; voix françaises (ff_…) et anglaises (af_…, bf_…).", "More natural; French (ff_…) and English (af_…, bf_…) voices."),
+        _ => tr("Naturelle, dix voix, en français comme en anglais.", "Natural, ten voices, in French and English."),
     }
 }
 
-/// Voix à garder après un changement de moteur : la courante si elle existe, sinon la première.
-fn keep(current: &str, voices: &[String]) -> Option<String> {
-    if voices.iter().any(|v| v == current) { None } else { voices.first().cloned() }
+/// Voix à garder après un changement de moteur : la courante si elle existe,
+/// sinon la première de la langue active, sinon la première.
+fn keep(engine: &str, current: &str, voices: &[String], lang: Language) -> Option<String> {
+    if voices.iter().any(|v| v == current) { None } else { crate::tts::pick(engine, "", voices, lang).or_else(|| voices.first().cloned()) }
 }
 
 /// Remplit URL, modèle, voix et variable d'un préréglage.
@@ -112,9 +117,15 @@ fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Contex
 fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
     let speed = v.speed_for(&v.provider);
     let about = if v.provider == "api" {
-        "À 1,00×, aucun paramètre n'est envoyé. Les autres vitesses nécessitent un service compatible avec speed."
+        tr(
+            "À 1,00×, aucun paramètre n'est envoyé. Les autres vitesses nécessitent un service compatible avec speed.",
+            "At 1.00×, no parameter is sent. Other speeds need a service that supports speed.",
+        )
     } else {
-        "Débit mémorisé pour ce moteur, de 0,80× à 1,25×. Un clic change la vitesse de 0,05×."
+        tr(
+            "Débit mémorisé pour ce moteur, de 0,80× à 1,25×. Un clic change la vitesse de 0,05×.",
+            "Rate saved for this engine, from 0.80× to 1.25×. Each click changes the speed by 0.05×.",
+        )
     };
     let button = |id: &'static str, text: &'static str, step: i16| {
         ui::button(id, text, Kind::Secondary).on_click(cx.listener(move |this, _, _, cx| {
@@ -127,19 +138,25 @@ fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
         .items_center()
         .gap(px(10.))
         .child(button("speed-down", "−", -5))
-        .child(ui::mono(format!("{speed:.2}×").replace('.', ",")))
+        .child(ui::mono({
+            let x = format!("{speed:.2}×");
+            tr(&x.replace('.', ","), &x).to_string()
+        }))
         .child(button("speed-up", "+", 5))
-        .child(ui::button("speed-reset", "Par défaut", Kind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+        .child(ui::button("speed-reset", tr("Par défaut", "Default"), Kind::Secondary).on_click(cx.listener(|this, _, _, cx| {
             let v = &mut this.cfg.voice;
             v.speed_percent.remove(&v.provider);
             cx.notify();
         })));
     div()
-        .child(ui::setting_row("Vitesse de parole", about, controls))
+        .child(ui::setting_row(tr("Vitesse de parole", "Speech speed"), about, controls))
         .child(ui::setting_row(
-            "Phrasé naturel",
-            "Garde les phrases ensemble pour préserver l’intonation. Le premier mot peut arriver un peu plus tard.",
-            Switch::new("natural-phrasing").small().checked(v.natural_phrasing).on_click(cx.listener(
+            tr("Phrasé naturel", "Natural phrasing"),
+            tr(
+                "Garde les phrases ensemble pour préserver l’intonation. Le premier mot peut arriver un peu plus tard.",
+                "Keeps sentences together to preserve intonation. The first word can come a little later.",
+            ),
+            ui::toggle("natural-phrasing", v.natural_phrasing, false, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.voice.natural_phrasing = *checked;
                     cx.notify();
@@ -150,30 +167,60 @@ fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let current = s.cfg.voice.provider.as_str();
-    let options = crate::tts::ENGINES.iter().copied().chain([("api", "Service en ligne")]);
+    let options = crate::tts::ENGINES.iter().copied().chain([("api", tr("Service en ligne", "Online service"))]);
     let engine = ui::segmented(options.map(|(value, text)| {
         ui::segment(SharedString::from(format!("engine-{value}")), text, current == value).on_click(cx.listener(move |this, _, _, cx| {
             this.voice.speaker.stop_preview();
             this.cfg.voice.provider = value.to_string();
             reload(this);
-            if let Some(v) = keep(&this.cfg.voice.voice, &this.voice.voices) {
+            if let Some(v) = keep(value, &this.cfg.voice.voice, &this.voice.voices, language()) {
                 this.cfg.voice.voice = v;
             }
             cx.notify();
         }))
     }));
     div()
-        .child(ui::page_title("Voix", "Moteur · débit · phrasé · voix"))
-        .child(ui::section("Moteur", None).child(engine.w_full().flex_wrap()))
+        .child(ui::page_title(tr("Voix", "Voice"), tr("Moteur · débit · phrasé · voix", "Engine · rate · phrasing · voice")))
+        .child(ui::section(tr("Moteur", "Engine"), None).child(engine.w_full().flex_wrap()))
         .child(delivery(&s.cfg.voice, cx))
         .child(if current == "api" { render_api(s, cx) } else { render_local(s, cx) })
+}
+
+/// Voix réellement utilisée dans la langue active, si elle diffère du choix
+/// enregistré ; `true` : lecture avec accent.
+fn language_note(engine: &str, chosen: &str, installed: &[(&'static str, Vec<String>)], lang: Language) -> Option<(bool, String)> {
+    let (used_engine, used, warning) = crate::tts::choose(engine, chosen, installed, lang)?;
+    let saved = installed.iter().any(|(e, voices)| *e == engine && voices.iter().any(|v| v == chosen));
+    let (from, to) = (crate::tts::engine_name(engine), crate::tts::engine_name(used_engine));
+    match warning {
+        Some(warning) => Some((true, warning)),
+        None if used_engine != engine => Some((false, match lang {
+            Language::Fr => format!("Aucune voix {from} française installée : Albert parle avec {to} {used}."),
+            Language::En => format!("No English {from} voice installed: Albert speaks with {to} {used}."),
+        })),
+        None if used != chosen && saved => Some((false, match lang {
+            Language::Fr => format!("Français actif : Albert parle avec {used}. {chosen} reste choisie pour l'autre langue."),
+            Language::En => format!("English active: Albert speaks with {used}. {chosen} stays selected for the other language."),
+        })),
+        None => None,
+    }
 }
 
 fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let voices = &s.voice.voices;
     let status = s.voice.speaker.preview_status();
-    ui::section("Voix", Some(about(&s.cfg.voice.provider)))
+    let (engine, lang) = (s.cfg.voice.provider.as_str(), language());
+    let note = language_note(engine, &s.cfg.voice.voice, &s.voice.installed, lang);
+    let foreign = |name: &str| !crate::tts::speaks(engine, name, lang);
+    ui::section(tr("Voix", "Voice"), Some(about(&s.cfg.voice.provider)))
         .when_some(status.as_ref().err(), |d, err| d.child(ui::status(RED, err.clone())))
+        .when_some(note, |d, (missing, text)| d.child(if missing { ui::status(AMBER, text) } else { ui::help(text) }))
+        .when(voices.iter().any(|v| foreign(v)), |d| {
+            d.child(ui::help(tr(
+                "Tester une voix marquée « autre langue » permet de comparer les accents ; en conversation, Albert peut utiliser une autre voix.",
+                "Testing a voice marked “other language” lets you compare accents; in conversation, Albert may use another voice.",
+            )))
+        })
         .child(
         div()
             .flex()
@@ -181,9 +228,9 @@ fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
             .gap(px(2.))
             .when(voices.is_empty(), |d| {
                 d.child(
-                    div().flex().items_center().gap(px(12.)).child(ui::status(AMBER, "Aucune voix installée")).child(
-                        ui::button("v-install", "Aller à l'installation", Kind::Secondary).on_click(cx.listener(|this, _, _, cx| {
-                            go(this, Page::Install);
+                    div().flex().items_center().gap(px(12.)).child(ui::status(AMBER, tr("Aucune voix installée", "No voice installed"))).child(
+                        ui::button("v-install", tr("Aller à l'installation", "Go to Installation"), Kind::Secondary).on_click(cx.listener(|this, _, window, cx| {
+                            go(this, Page::Install, window);
                             cx.notify();
                         })),
                     ),
@@ -197,14 +244,15 @@ fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 let row = ui::list_row(SharedString::from(format!("v-{name}")), *name == s.cfg.voice.voice)
                     .flex_1().min_w(px(0.))
                     .child(ui::mono(name.clone()).truncate())
+                    .when(foreign(name), |d| d.child(ui::help(tr("autre langue", "other language")).flex_none()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cfg.voice.voice = pick.clone();
                         cx.notify();
                     }));
                 let button = ui::button(
                     SharedString::from(format!("test-{name}")),
-                    if active { "Arrêter" } else { "Tester" },
-                    if active { Kind::Primary } else { Kind::Secondary },
+                    if active { tr("Arrêter", "Stop") } else { tr("Tester", "Test") },
+                    Kind::Secondary,
                 )
                 .w(px(90.)).h(px(28.))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -223,7 +271,7 @@ fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
 fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let f = &s.voice;
     let presets = div().flex().flex_wrap().gap(px(6.)).children(PRESETS.iter().map(|&p| {
-        ui::button(SharedString::from(format!("vp-{}", p.0)), p.0, Kind::Secondary)
+        ui::button(SharedString::from(format!("vp-{}", p.0)), if p.0 == "Serveur local" { tr(p.0, "Local server") } else { p.0 }, Kind::Secondary)
             .h(px(28.))
             .px(px(10.))
             .text_size(px(TEXT_META))
@@ -238,35 +286,39 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
             }))
     }));
     ui::section(
-        "Service en ligne",
-        Some("Tout service compatible avec l'API OpenAI /audio/speech (réponse PCM 16 bits mono). Voix plus naturelles, avec un délai réseau à chaque phrase."),
+        tr("Service en ligne", "Online service"),
+        Some(tr(
+            "Tout service compatible avec l'API OpenAI /audio/speech (réponse PCM 16 bits mono). Voix plus naturelles, avec un délai réseau à chaque phrase.",
+            "Any service compatible with the OpenAI /audio/speech API (16-bit mono PCM response). More natural voices, with a network delay for each sentence.",
+        )),
     )
     .gap(px(18.))
-    .child(ui::block("Préréglages").child(presets))
-    .child(ui::block("URL de base").child(input(&f.url, true)))
+    .child(ui::block(tr("Préréglages", "Presets")).child(presets))
+    .child(ui::base_url(input(&f.url, true)))
     .child(
         div()
             .flex()
             .gap(px(12.))
-            .child(ui::block("Modèle").flex_1().child(input(&f.model, true)))
-            .child(ui::block("Voix").flex_1().child(input(&f.voice, true))),
+            .child(ui::block(tr("Modèle", "Model")).flex_1().child(input(&f.model, true)))
+            .child(ui::block(tr("Voix", "Voice")).flex_1().child(input(&f.voice, true))),
     )
     .child(super::key_block(cx, &f.key, f.key_stored, "vk", store_key))
     .child(
-        ui::block("Variable d'environnement de repli")
+        ui::block(tr("Variable d'environnement de repli", "Fallback environment variable"))
             .child(input(&f.env, true))
-            .child(ui::help("Lue seulement si aucune clé n'est enregistrée. Vide : sans clé.")),
+            .child(ui::help(tr("Lue seulement si aucune clé n'est enregistrée. Vide : sans clé.", "Read only if no key is saved. Empty: no key."))),
     )
     .child(
-        ui::block("Fréquence d'échantillonnage")
+        ui::block(tr("Fréquence d'échantillonnage", "Sample rate"))
             .child(number(&f.rate, "Hz"))
-            .child(ui::help("Fréquence du son renvoyé par le service. OpenAI : 24000.")),
+            .child(ui::help(tr("Fréquence du son renvoyé par le service. OpenAI : 24000.", "Sample rate of the audio returned by the service. OpenAI: 24000."))),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{keep, preset, PRESETS};
+    use super::{keep, language_note, preset, PRESETS};
+    use crate::i18n::Language;
     use crate::config::VoiceCfg;
 
     #[test]
@@ -285,8 +337,32 @@ mod tests {
     #[test]
     fn engine_change_keeps_an_installed_voice() {
         let voices = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(keep("b", &voices), None);
-        assert_eq!(keep("x", &voices).as_deref(), Some("a"));
-        assert_eq!(keep("x", &[]), None);
+        assert_eq!(keep("supertonic", "b", &voices, Language::Fr), None);
+        assert_eq!(keep("supertonic", "x", &voices, Language::En).as_deref(), Some("a"));
+        assert_eq!(keep("supertonic", "x", &[], Language::Fr), None);
+        let kokoro = vec!["af_heart".to_string(), "ff_siwis".to_string()];
+        assert_eq!(keep("kokoro", "F4", &kokoro, Language::Fr).as_deref(), Some("ff_siwis"));
+        assert_eq!(keep("kokoro", "F4", &kokoro, Language::En).as_deref(), Some("af_heart"));
+    }
+
+    #[test]
+    fn the_page_explains_the_voice_used_in_each_language() {
+        let both = vec!["af_heart".to_string(), "ff_siwis".to_string()];
+        let kokoro = [("kokoro", both.clone())];
+        assert_eq!(language_note("kokoro", "ff_siwis", &kokoro, Language::Fr), None);
+        for (lang, chosen, start) in
+            [(Language::Fr, "af_heart", "Français actif : Albert parle avec ff_siwis."), (Language::En, "ff_siwis", "English active: Albert speaks with af_heart.")]
+        {
+            let (missing, text) = language_note("kokoro", chosen, &kokoro, lang).unwrap();
+            assert!(!missing && text.starts_with(start), "{text}");
+        }
+        let (missing, text) = language_note("kokoro", "ff_siwis", &[("kokoro", both[1..].to_vec())], Language::En).unwrap();
+        assert!(missing && text.contains("af_heart"));
+        let mixed = [("piper", vec!["fr_FR-siwis-medium".to_string()]), ("kokoro", both[1..].to_vec())];
+        let (missing, text) = language_note("kokoro", "ff_siwis", &mixed, Language::En).unwrap();
+        assert!(missing, "{text}");
+        let (missing, text) = language_note("piper", "fr_FR-siwis-medium", &[mixed[0].clone(), ("kokoro", both.clone())], Language::En).unwrap();
+        assert!(!missing && text.contains("Kokoro af_heart"), "{text}");
+        assert_eq!(language_note("piper", "x", &[("piper", Vec::new())], Language::Fr), None);
     }
 }

@@ -3,6 +3,8 @@
 use super::ui::{self, c, Kind};
 use super::{field_on, input, line, set, Settings};
 use crate::config;
+use crate::orchestrator::{Erase, Erased};
+use crate::i18n::tr;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
@@ -31,7 +33,10 @@ pub struct Journal {
     /// relue chaque seconde, donc un numéro de rangée ne suffirait pas.
     open: Option<(i64, String)>,
     missing: bool,
-    inject: Entity<InputState>,
+    pub(super) confirm: Option<Erase>,
+    outcome: Option<(Erase, Erased)>,
+    busy: bool,
+    pub(super) inject: Entity<InputState>,
 }
 
 impl Journal {
@@ -40,7 +45,10 @@ impl Journal {
             events: Vec::new(),
             open: None,
             missing: false,
-            inject: field_on(window, cx, "Ouvre le bloc-notes", line, |s, ev, _, window, cx| {
+            confirm: None,
+            outcome: None,
+            busy: false,
+            inject: field_on(window, cx, tr("Ouvre le bloc-notes", "Open Notepad"), line, |s, ev, _, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     send(s, window, cx);
                 }
@@ -123,23 +131,119 @@ fn send(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
         return;
     }
     s.note = if crate::orchestrator::inject(text.clone()) {
-        format!("Demande envoyée : « {text} ».")
+        set(&s.journal.inject, "", window, cx);
+        crate::tr_fmt!("Demande en file : « {text} ».", "Request queued: \"{text}\".")
     } else {
-        "AlbertBot n'a pas fini de démarrer.".into()
+        // Garder le brouillon pour le copier avant la relance.
+        s.voice.speaker.faults.message().unwrap_or_else(|| tr(
+            "AlbertBot n'a pas fini de démarrer.", "AlbertBot has not finished starting."
+        )).into()
     };
-    set(&s.journal.inject, "", window, cx);
+}
+
+/// Le choix d'effacer n'est ni un réglage persistant ni un appel du modèle.
+fn erase(s: &mut Settings, kind: Erase, cx: &mut Context<Settings>) {
+    if s.journal.busy || s.journal.confirm.take() != Some(kind) { return; }
+    s.journal.busy = true;
+    s.journal.outcome = None;
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let result = crate::orchestrator::erase(kind).await;
+        let _ = this.update(cx, |s, cx| {
+            s.journal.busy = false;
+            s.journal.outcome = Some((kind, result));
+            s.journal.open = None;
+            s.journal.reload();
+            s.subagents.reload();
+            cx.notify();
+        });
+    }).detach();
+}
+
+fn deletion(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let j = &s.journal;
+    if j.busy { return ui::status(MUTED, tr("Effacement en cours…", "Clearing…")); }
+    if let Some(kind) = j.confirm {
+        let question = match kind {
+            Erase::Diagnostics => tr("Effacer les mesures de cette session et les 32 derniers diagnostics ? Les nouvelles mesures continueront.",
+                "Clear this session’s metrics and the last 32 diagnostics? New metrics will still be recorded."),
+            Erase::History => tr("Effacer la conversation, les tours, les captures archivées, les missions et leurs alertes ? Les rappels, l’agenda, les fichiers produits et les exports de diagnostic restent en place. Action irréversible.",
+                "Clear conversation, turns, archived images, missions and their alerts? Reminders, calendar entries, output files and diagnostic exports are kept. This cannot be undone."),
+        };
+        // Même identifiant que le bouton d’origine : le focus passe à Annuler,
+        // jamais à la confirmation. Un second Entrée annule la demande.
+        let cancel_id = match kind { Erase::History => "clear-history", Erase::Diagnostics => "clear-metrics" };
+        return div().flex().flex_col().gap(px(8.)).child(ui::label(question)).child(
+            div().flex().gap(px(8.))
+                .child(ui::button(cancel_id, tr("Annuler", "Cancel"), Kind::Secondary)
+                    .on_click(cx.listener(|s, _, _, cx| { s.journal.confirm = None; cx.notify(); })))
+                .child(ui::button("confirm-clear", tr("Confirmer l’effacement", "Confirm deletion"), Kind::Danger)
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                        if e.click_count() == 1 { erase(s, kind, cx); }
+                    }))));
+    }
+    let buttons = div().flex().flex_wrap().gap(px(8.)).children([
+        (Erase::History, "clear-history", tr("Effacer l’historique…", "Clear history…")),
+        (Erase::Diagnostics, "clear-metrics", tr("Effacer les diagnostics…", "Clear diagnostics…")),
+    ].into_iter().map(|(kind, id, label)| ui::button(id, label, Kind::Danger)
+        .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+            if e.click_count() != 1 { return; }
+            s.journal.outcome = None;
+            s.journal.confirm = Some(kind);
+            cx.notify();
+        }))));
+    let mut row = div().flex().flex_col().gap(px(6.)).child(buttons);
+    if let Some((kind, result)) = j.outcome {
+        let (color, message) = match result {
+            Erased::Done if kind == Erase::History => (GREEN, tr("Historique local effacé. Rappels et exports conservés.", "Local history cleared. Reminders and exports kept.")),
+            Erased::Done => (GREEN, tr("Diagnostics effacés.", "Diagnostics cleared.")),
+            Erased::Busy => (AMBER, tr("Réessayez hors conversation ou mission, session déverrouillée.", "Retry when idle, with Windows unlocked.")),
+            Erased::Failed => (RED, tr("Effacement incomplet. Vérifiez les droits, les fichiers verrouillés et les dossiers synchronisés.", "Clear incomplete. Check permissions, locked files and synced folders.")),
+            Erased::Unavailable => (RED, tr("Assistant indisponible. Réessayez après le démarrage.", "Assistant unavailable. Retry after startup.")),
+        };
+        row = row.child(ui::status(color, message));
+    }
+    row
+}
+
+fn privacy(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let keep = s.cfg.agent.keep_history;
+    let folder = config::root().join("logs");
+    ui::section(tr("Données locales", "Local data"), Some(tr(
+        "Les diagnostics excluent les textes et arguments. Mesures : session en cours. Erreurs du modèle : les 32 dernières.",
+        "Diagnostics exclude text and arguments. Metrics: current session. Model errors: last 32.")))
+        .child(ui::mono(folder.display().to_string()))
+        .child(ui::setting_row(tr("Conserver l’historique", "Keep history"), tr(
+            "Après Appliquer : conversation, 50 derniers tours et missions jusqu’à effacement. Désactiver masque les archives sans les supprimer et vide la conversation en mémoire.",
+            "After Apply: conversation, last 50 turns and missions until cleared. Turning this off hides existing archives without deleting them and resets the in-memory conversation."),
+            ui::toggle("keep-history", keep, false, cx.listener(|s, on: &bool, _, cx| {
+                s.cfg.agent.keep_history = *on;
+                if !*on { s.cfg.agent.keep_images = false; }
+                s.journal.confirm = None;
+                cx.notify();
+            }))))
+        .when(keep, |section| section.child(ui::setting_row(tr("Conserver les captures", "Keep screenshots"), tr(
+            "Les images peuvent contenir des données privées. Les exports configurés dans Comportement ne sont ni limités ni effacés ici.",
+            "Images may contain private data. Exports configured under Behavior are not limited or cleared here."),
+            ui::toggle("keep-images", s.cfg.agent.keep_images, false, cx.listener(|s, on: &bool, _, cx| {
+                s.cfg.agent.keep_images = *on;
+                s.journal.confirm = None;
+                cx.notify();
+            })))))
+        .child(ui::help(tr("Fichiers non chiffrés. Le modèle choisi reçoit le contenu nécessaire, même sans historique. Les rappels demandés sont enregistrés séparément.",
+            "Files are not encrypted. The selected model receives the required content even with history off. Requested reminders are saved separately.")))
+        .child(deletion(s, cx))
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let j = &s.journal;
     let events = if j.missing {
-        ui::status(FAINT, "Aucun journal pour l'instant.")
+        ui::status(FAINT, tr("Aucun journal pour l'instant.", "No log yet."))
     } else {
         div().flex().flex_col().children(j.events.iter().enumerate().map(|(i, e)| {
             let key = (e.epoch_ms, e.name.clone());
             let open = j.open.as_ref() == Some(&key);
-            let row = div()
-                .id(("event", i))
+            let row = ui::control(("event", i))
                 .h(px(26.))
                 .flex()
                 .items_center()
@@ -184,20 +288,27 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         }))
     };
     div()
-        .child(ui::page_title("Journal", "200 derniers événements · relu chaque seconde · le plus récent en haut · cliquer une ligne pour la déplier"))
+        .child(ui::page_title(
+            tr("Journal", "Log"),
+            tr(
+                "200 derniers événements · relu chaque seconde · le plus récent en haut · cliquer une ligne pour la déplier",
+                "Last 200 events · reloaded every second · newest first · click a row to expand it",
+            ),
+        ))
         .child(
             ui::section(
-                "Envoyer une demande",
-                Some("Le texte arrive à AlbertBot comme une phrase dictée."),
+                tr("Envoyer une demande", "Send a request"),
+                Some(tr("Le texte arrive à AlbertBot comme une phrase dictée.", "The text reaches AlbertBot like a dictated sentence.")),
             )
             .child(
-                div().flex().gap(px(8.)).child(div().flex_1().child(input(&j.inject, false))).child(
-                    ui::button("inject", "Envoyer", Kind::Secondary)
+                div().flex().gap(px(8.)).child(input(&j.inject, false).flex_1().min_w(px(0.))).child(
+                    ui::button("inject", tr("Envoyer", "Send"), Kind::Secondary)
                         .on_click(cx.listener(|this, _, window, cx| send(this, window, cx))),
                 ),
             ),
         )
-        .child(ui::section("Événements", None).child(events))
+        .child(privacy(s, cx))
+        .child(ui::section(tr("Événements", "Events"), None).child(events))
 }
 
 #[cfg(test)]

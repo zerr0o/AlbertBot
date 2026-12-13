@@ -6,6 +6,7 @@ use parakeet_rs::ort::{self, session::Session, value::Tensor};
 use std::collections::HashMap;
 
 use super::Synth;
+use crate::i18n::Language;
 
 const SAMPLE_RATE: u32 = 24000;
 const STYLE_DIM: usize = 256;
@@ -18,21 +19,28 @@ pub struct Kokoro {
     vocab: HashMap<char, i64>,
     /// Un vecteur de style par longueur de phrase (en symboles).
     styles: Vec<f32>,
-    /// Voix espeak-ng de la langue, déduite du nom de la voix.
+    /// Voix espeak-ng de la langue active : un texte anglais n'est jamais
+    /// phonétisé en français, même avec une voix française.
     language: &'static str,
     /// Entrée `speed` du modèle : 1,0 = vitesse de la voix.
     speed: f32,
 }
 
-/// Langue d'une voix Kokoro, donnée par sa première lettre (`ff_siwis` = français).
-fn language(voice: &str) -> &'static str {
-    match voice.chars().next() {
-        Some('f') => "fr",
-        Some('e') => "es",
-        Some('i') => "it",
-        Some('p') => "pt-br",
-        Some('b') => "en-gb",
-        _ => "en-us",
+/// Phonétisation du texte, dans la langue active ; l'accent britannique
+/// suit les voix `b…` (`bf_emma`).
+fn language(voice: &str, lang: Language) -> &'static str {
+    match lang {
+        Language::Fr => "fr",
+        Language::En if voice.starts_with('b') => "en-gb",
+        Language::En => "en-us",
+    }
+}
+
+/// Langue d'une voix, donnée par sa première lettre (`ff_siwis` = français, `af_heart` = anglais).
+pub(super) fn speaks(voice: &str, lang: Language) -> bool {
+    match lang {
+        Language::Fr => voice.starts_with('f'),
+        Language::En => voice.starts_with(['a', 'b']),
     }
 }
 
@@ -44,25 +52,25 @@ impl Kokoro {
     pub fn load(voice: &str, speed: f32) -> Result<Self> {
         let dir = super::dir("kokoro");
         let tokenizer: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("tokenizer.json")).context("models/kokoro/tokenizer.json illisible")?,
+            &std::fs::read_to_string(dir.join("tokenizer.json")).context(crate::i18n::tr("models/kokoro/tokenizer.json illisible", "models/kokoro/tokenizer.json unreadable"))?,
         )?;
         let vocab = tokenizer["model"]["vocab"]
             .as_object()
-            .context("vocabulaire de Kokoro introuvable")?
+            .context(crate::i18n::tr("vocabulaire de Kokoro introuvable", "Kokoro vocabulary not found"))?
             .iter()
             .filter_map(|(k, v)| Some((k.chars().next()?, v.as_i64()?)))
             .collect();
-        let bytes = std::fs::read(dir.join("voices").join(format!("{voice}.bin"))).with_context(|| format!("voix Kokoro {voice} introuvable"))?;
+        let bytes = std::fs::read(dir.join("voices").join(format!("{voice}.bin"))).with_context(|| crate::tr_fmt!("voix Kokoro {voice} introuvable", "Kokoro voice {voice} not found"))?;
         let styles = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        let session = Session::builder(&crate::stt::onnx()?)?.commit_from_file(dir.join("model.onnx")).context("chargement de models/kokoro/model.onnx")?;
-        Ok(Self { session, vocab, styles, language: language(voice), speed })
+        let session = Session::builder(&crate::stt::onnx()?)?.commit_from_file(dir.join("model.onnx")).context(crate::i18n::tr("chargement de models/kokoro/model.onnx", "loading models/kokoro/model.onnx"))?;
+        Ok(Self { session, vocab, styles, language: language(voice, crate::i18n::language()), speed })
     }
 }
 
 impl Synth for Kokoro {
     fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
         let phonemes = espeak_rs::text_to_phonemes(text, self.language, None)
-            .map_err(|e| anyhow::anyhow!("phonétisation : {e}"))?
+            .map_err(|e| anyhow::anyhow!(crate::tr_fmt!("phonétisation : {e}", "phonemization: {e}")))?
             .join(" ");
         let tokens = token_ids(&self.vocab, &phonemes);
         let last = self.styles.len() / STYLE_DIM - 1;
@@ -80,9 +88,16 @@ impl Synth for Kokoro {
     }
 }
 
-/// Voix installées : fichiers `.bin` de `models/kokoro/voices`.
+/// Voix installées : fichiers `.bin` de `models/kokoro/voices`, si le modèle et le tokenizer sont là.
 pub fn voices() -> Vec<String> {
-    super::files("kokoro/voices").into_iter().filter_map(|f| f.strip_suffix(".bin").map(str::to_string)).collect()
+    voices_in(&super::dir("kokoro"))
+}
+
+pub(super) fn voices_in(dir: &std::path::Path) -> Vec<String> {
+    if !super::complete(dir, &["model.onnx", "tokenizer.json"]) {
+        return Vec::new();
+    }
+    super::files(&dir.join("voices")).into_iter().filter_map(|f| f.strip_suffix(".bin").map(str::to_string)).collect()
 }
 
 #[cfg(test)]
@@ -93,8 +108,11 @@ mod tests {
     fn tokens_skip_unknown_symbols_and_language_follows_the_voice_name() {
         let vocab: HashMap<char, i64> = [('b', 44), ('ɔ', 76), (' ', 16)].into_iter().collect();
         assert_eq!(token_ids(&vocab, "bɔ? b"), [44, 76, 16, 44]);
-        assert_eq!(language("ff_siwis"), "fr");
-        assert_eq!(language("af_heart"), "en-us");
+        for (lang, ff, af, bf) in [(Language::Fr, "fr", "fr", "fr"), (Language::En, "en-us", "en-us", "en-gb")] {
+            assert_eq!([language("ff_siwis", lang), language("af_heart", lang), language("bf_emma", lang)], [ff, af, bf]);
+        }
+        assert!(speaks("ff_siwis", Language::Fr) && !speaks("ff_siwis", Language::En));
+        assert!(speaks("af_heart", Language::En) && speaks("bf_emma", Language::En) && !speaks("af_heart", Language::Fr));
     }
 
     #[test]

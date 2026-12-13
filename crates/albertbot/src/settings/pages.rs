@@ -1,13 +1,13 @@
 //! Pages « Outils » et « Comportement » : réglages simples, un champ par valeur.
-use gpui_component::{switch::Switch, Sizable as _};
 use super::ui::{self, c, Kind};
 use super::{field, field_on, input, line, set, Settings};
+use crate::i18n::tr;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 
 pub struct Tools {
-    new_dir: Entity<InputState>,
+    pub(super) new_dir: Entity<InputState>,
     timeout: Entity<InputState>,
 }
 
@@ -17,12 +17,17 @@ pub struct Behavior {
     focus_settle: Entity<InputState>,
     type_delay: Entity<InputState>,
     preroll: Entity<InputState>,
-    dump_frames: Entity<InputState>,
-    /// Libellés des écrans, lus à l'ouverture de la fenêtre.
+    pub(super) dump_frames: Entity<InputState>,
+    /// Dimensions des écrans, lues à l'ouverture de la fenêtre.
     monitors: Vec<String>,
 }
 
-const CORNERS: [(&str, &str); 4] = [("tl", "Haut gauche"), ("tr", "Haut droite"), ("bl", "Bas gauche"), ("br", "Bas droite")];
+const CORNERS: [(&str, &str, &str); 4] = [
+    ("tl", "Haut gauche", "Top left"),
+    ("tr", "Haut droite", "Top right"),
+    ("bl", "Bas gauche", "Bottom left"),
+    ("br", "Bas droite", "Bottom right"),
+];
 
 /// Nombre saisi ; une saisie invalide laisse la valeur précédente.
 pub fn num<T: std::str::FromStr>(v: &str, slot: &mut T) {
@@ -34,7 +39,7 @@ pub fn num<T: std::str::FromStr>(v: &str, slot: &mut T) {
 impl Tools {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
         Self {
-            new_dir: field_on(window, cx, "C:/Users/moi/Documents/AlbertBot", line, |s, ev, _, window, cx| {
+            new_dir: field_on(window, cx, tr("C:/Users/moi/Documents/AlbertBot", "C:/Users/me/Documents/AlbertBot"), line, |s, ev, _, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     add_dir(s, window, cx);
                 }
@@ -55,11 +60,10 @@ impl Behavior {
             focus_settle: field(window, cx, "350", line, |s, v| num(v, &mut s.cfg.agent.focus_settle_ms)),
             type_delay: field(window, cx, "8", line, |s, v| num(v, &mut s.cfg.agent.type_delay_ms)),
             preroll: field(window, cx, "0.48", line, |s, v| num(v, &mut s.cfg.audio.preroll_s)),
-            dump_frames: field(window, cx, "vide = désactivé", line, |s, v| s.cfg.agent.dump_frames = v.trim().to_string()),
+            dump_frames: field(window, cx, tr("vide = désactivé", "empty = off"), line, |s, v| s.cfg.agent.dump_frames = v.trim().to_string()),
             monitors: crate::hud::monitors()
                 .iter()
-                .enumerate()
-                .map(|(i, m)| format!("Écran {} · {} × {}", i + 1, m.work.right - m.work.left, m.work.bottom - m.work.top))
+                .map(|m| format!("{} × {}", m.work.right - m.work.left, m.work.bottom - m.work.top))
                 .collect(),
         }
     }
@@ -100,18 +104,24 @@ pub fn number(state: &Entity<InputState>, unit: &'static str) -> Div {
 pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let dirs = &s.cfg.files.allowed_dirs;
     div()
-        .child(ui::page_title("Outils", "Fichiers · commandes PowerShell"))
+        .child(ui::page_title(tr("Outils", "Tools"), tr("Fichiers · commandes PowerShell", "Files · PowerShell commands")))
         .child(
             ui::section(
-                "Dossiers autorisés",
-                Some("Dans ces dossiers, l'agent lit, écrit, déplace, supprime et exécute sans demander. Ailleurs, il demande une confirmation vocale."),
+                tr("Dossiers autorisés", "Allowed folders"),
+                Some(tr(
+                    "Les outils de fichiers peuvent lire, écrire, déplacer et supprimer ici sans demander. PowerShell et MCP demandent un accord. Le contrôle du PC se règle dans Comportement.",
+                    "File tools can read, write, move and delete here without asking. PowerShell and MCP require approval. Manage computer use in Behavior.",
+                )),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(ui::help("Toujours autorisés : le dossier « travail » et le dossier « skills », à côté d'AlbertBot. Sans autre dossier, « travail » est le dossier de travail."))
+                    .child(ui::help(tr(
+                        "Toujours autorisés : le dossier « travail » et le dossier « skills », à côté d'AlbertBot. Sans autre dossier, « travail » est le dossier de travail.",
+                        "Always allowed: the \"travail\" and \"skills\" folders next to AlbertBot. With no other folder, \"travail\" is the working folder.",
+                    )))
                     .children(dirs.iter().enumerate().map(|(i, dir)| {
                         div()
                             .h(px(ROW_H))
@@ -122,8 +132,10 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
                             .rounded(px(RADIUS))
                             .bg(c(SURFACE))
                             .child(ui::mono(dir.clone()).flex_1().min_w(px(0.)).truncate().text_color(c(TEXT)))
-                            .child(ui::button(("d-remove", i), "Retirer le dossier", Kind::Danger).on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            .child(ui::button(("d-remove", i), tr("Retirer le dossier", "Remove folder"), Kind::Danger).on_click(cx.listener(
+                                move |this, e: &ClickEvent, window, cx| {
+                                    if e.click_count() != 1 { return; }
+                                    this.page_focus.focus(window);
                                     if i < this.cfg.files.allowed_dirs.len() {
                                         this.cfg.files.allowed_dirs.remove(i);
                                     }
@@ -136,17 +148,20 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(div().flex_1().child(input(&s.tools.new_dir, true)))
+                    .child(input(&s.tools.new_dir, true).flex_1().min_w(px(0.)))
                     .child(
-                        ui::button("d-add", "Ajouter le dossier", Kind::Secondary)
+                        ui::button("d-add", tr("Ajouter le dossier", "Add folder"), Kind::Secondary)
                             .on_click(cx.listener(|this, _, window, cx| add_dir(this, window, cx))),
                     ),
             ),
         )
         .child(ui::setting_row(
-            "Confirmation hors des dossiers autorisés",
-            "Activé : hors des dossiers autorisés, l'agent demande un oui ou un non à voix haute ; un oui vaut pour la suite de la même tâche. Désactivé : il agit partout sans demander, avec vos droits.",
-            Switch::new("ask-outside").small().checked(s.cfg.files.ask_outside).on_click(cx.listener(
+            tr("Confirmation hors des dossiers autorisés", "Confirm outside allowed folders"),
+            tr(
+                "Activé : chaque opération de fichier hors de ces dossiers exige un oui. Un refus arrête la demande. Désactivé : ces outils accèdent à tous vos dossiers sans demander.",
+                "On: each file operation outside these folders requires a yes. A refusal stops the request. Off: file tools can access all your folders without asking.",
+            ),
+            ui::toggle("ask-outside", s.cfg.files.ask_outside, false, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.files.ask_outside = *checked;
                     cx.notify();
@@ -154,23 +169,24 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )),
         ))
         .child(ui::setting_row(
-            "Délai maximal d'une commande",
-            "Au-delà, la commande PowerShell est arrêtée. Vide : 60 s.",
+            tr("Délai maximal d'une commande", "Command timeout"),
+            tr("Au-delà, la commande PowerShell est arrêtée. Vide : 60 s.", "After this time, the PowerShell command is stopped. Empty: 60 s."),
             number(&s.tools.timeout, "s"),
         ))
 }
 
 pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let b = &s.behavior;
-    let corner = ui::segmented(CORNERS.iter().map(|&(value, text)| {
-        ui::segment(SharedString::from(format!("corner-{value}")), text, s.cfg.hud.corner == value).on_click(
+    let corner = ui::segmented(CORNERS.iter().map(|&(value, fr, en)| {
+        ui::segment(SharedString::from(format!("corner-{value}")), tr(fr, en), s.cfg.hud.corner == value).on_click(
             cx.listener(move |this, _, _, cx| {
                 this.cfg.hud.corner = value.to_string();
                 cx.notify();
             }),
         )
     }));
-    let names = std::iter::once("Écran principal".to_string()).chain(b.monitors.iter().cloned());
+    let names = std::iter::once(tr("Écran principal", "Main display").to_string())
+        .chain(b.monitors.iter().enumerate().map(|(i, size)| crate::tr_fmt!("Écran {} · {}", "Display {} · {}", i + 1, size)));
     let monitor = ui::segmented(names.enumerate().map(|(i, text)| {
         let n = i as u32;
         ui::segment(("monitor", i), text, s.cfg.hud.monitor == n).on_click(cx.listener(move |this, _, _, cx| {
@@ -180,13 +196,16 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
     }))
     .flex_wrap();
     div()
-        .child(ui::page_title("Comportement", "HUD · actions sur le bureau · audio · diagnostic"))
-        .child(ui::setting_row("Écran du HUD", "Écran où s'affiche la petite fenêtre d'état.", monitor))
-        .child(ui::setting_row("Coin du HUD", "Position de la petite fenêtre d'état.", corner))
+        .child(ui::page_title(tr("Comportement", "Behavior"), tr("HUD · actions sur le bureau · audio · diagnostic", "HUD · desktop actions · audio · diagnostics")))
+        .child(ui::setting_row(tr("Écran du HUD", "HUD display"), tr("Écran où s'affiche la petite fenêtre d'état.", "Display where the small status window appears."), monitor))
+        .child(ui::setting_row(tr("Coin du HUD", "HUD corner"), tr("Position de la petite fenêtre d'état.", "Position of the small status window."), corner))
         .child(ui::setting_row(
-            "Pilotage de l'écran",
-            "Désactivé : l'agent ne capture plus l'écran et n'utilise plus la souris ni le clavier. Il garde les fichiers, le shell et les serveurs MCP.",
-            Switch::new("computer-use").small().checked(s.cfg.agent.computer_use).on_click(cx.listener(
+            tr("Contrôle du PC", "Computer use"),
+            tr(
+                "Après Appliquer, l’agent principal peut lister et activer les fenêtres, voir l’écran, cliquer et taper sans confirmation. « Regarde ça » envoie la sélection au modèle ; « Regarde cette fenêtre » envoie une image de la zone active. Le bandeau indique la destination. Échap arrête la demande. Désactivez puis appliquez pour retirer l’accès.",
+                "After Apply, the main agent can list and focus windows, see the screen, click and type without confirmation. “Look at this” sends the selection to the model. “Look at this window” sends an image of the active window. The overlay shows the destination. Esc stops the request. Turn off and apply to revoke access.",
+            ),
+            ui::toggle("computer-use", s.cfg.agent.computer_use, false, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.agent.computer_use = *checked;
                     cx.notify();
@@ -194,32 +213,44 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )),
         ))
         .child(ui::setting_row(
-            "Itérations d'outils max",
-            "Nombre maximal d'appels d'outils pour une demande.",
+            tr("Itérations d'outils max", "Max tool iterations"),
+            tr("Nombre maximal d'appels d'outils pour une demande.", "Maximum number of tool calls for one request."),
             number(&b.max_iters, ""),
         ))
         .child(ui::setting_row(
-            "Pause entre actions",
-            "Entre deux actions d'un même computer_act.",
+            tr("Pause entre actions", "Pause between actions"),
+            tr("Entre deux actions d'un même computer_act.", "Between two actions of the same computer_act."),
             number(&b.action_gap, "ms"),
         ))
         .child(ui::setting_row(
-            "Pause après clic avant frappe",
-            "Laisse au champ cliqué le temps de prendre le focus, sinon le début du texte est perdu.",
+            tr("Pause après clic avant frappe", "Pause after click before typing"),
+            tr(
+                "Laisse au champ cliqué le temps de prendre le focus, sinon le début du texte est perdu.",
+                "Gives the clicked field time to take focus, so the start of the text is not lost.",
+            ),
             number(&b.focus_settle, "ms"),
         ))
         .child(ui::setting_row(
-            "Pause par caractère",
-            "Après chaque caractère tapé. Augmentez-la pour les applications lentes.",
+            tr("Pause par caractère", "Pause per character"),
+            tr("Après chaque caractère tapé. Augmentez-la pour les applications lentes.", "After each typed character. Increase it for slow apps."),
             number(&b.type_delay, "ms"),
         ))
         .child(ui::setting_row(
-            "Pré-roll audio",
-            "Son gardé avant l'appui sur la touche, pour ne pas couper le premier mot.",
+            tr("Pré-roll audio", "Audio pre-roll"),
+            tr(
+                "Son gardé avant l'appui sur la touche, pour ne pas couper le premier mot.",
+                "Audio kept from before the key press, so the first word is not cut.",
+            ),
             number(&b.preroll, "s"),
         ))
         .child(
-            ui::section("Dossier des captures de diagnostic", Some("Chaque capture d'écran envoyée au modèle y est enregistrée. Vide : désactivé."))
+            ui::section(
+                tr("Dossier des captures de diagnostic", "Diagnostic screenshot folder"),
+                Some(tr(
+                    "Si Journal → Conserver les captures est activé, chaque image y est exportée sans limite de durée. Dossier vide : aucun export. Effacement manuel.",
+                    "With History → Keep screenshots on, each image is exported here indefinitely. Leave blank for no exports. Delete exports manually.",
+                )),
+            )
                 .child(input(&b.dump_frames, true)),
         )
 }

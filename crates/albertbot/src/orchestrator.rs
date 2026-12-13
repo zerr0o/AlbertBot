@@ -27,7 +27,9 @@ use crate::hud;
 use crate::keys::{self, Trigger};
 use crate::latency::LatencyLog;
 use crate::speech;
+use crate::stt::{self, Load};
 use crate::voice::Voice;
+use crate::i18n::tr;
 
 const VK_ESCAPE: u16 = 0x1B;
 const TAP: Duration = Duration::from_millis(250);
@@ -35,11 +37,16 @@ const TAP: Duration = Duration::from_millis(250);
 fn asks_for_notifications(text: &str) -> bool {
     let words = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let request = words.strip_prefix("albert ").unwrap_or(&words);
+    let request = request.strip_prefix("please ").unwrap_or(request);
+    let request = request.strip_suffix(" please").unwrap_or(request);
     let request = request.strip_suffix(" s il te plaît").or_else(||request.strip_suffix(" s il te plait")).unwrap_or(request);
     matches!(request, "notifications" | "mes notifications" | "lis mes notifications" | "lis les notifications" |
         "lis moi les notifications" | "lis moi mes notifications" | "quelles sont mes notifications" |
         "quelles sont les notifications" | "donne moi mes notifications" | "j ai des notifications" |
-        "est ce que j ai des notifications" | "ai je des notifications" | "peux tu lire mes notifications")
+        "est ce que j ai des notifications" | "ai je des notifications" | "peux tu lire mes notifications" |
+        "my notifications" | "read my notifications" | "read the notifications" | "read notifications" |
+        "read me my notifications" | "what are my notifications" | "do i have any notifications" |
+        "can you read my notifications")
 }
 
 /// Durée minimale du segment à transcrire (pré-roll compris).
@@ -55,22 +62,95 @@ pub struct Deps {
     pub lat: Arc<LatencyLog>,
 }
 
-static INJECT: OnceLock<mpsc::UnboundedSender<String>> = OnceLock::new();
+struct Injection {
+    tx: mpsc::UnboundedSender<String>,
+    faults: audio::StreamFaults,
+}
+
+impl Injection {
+    fn submit(&self, text: String) -> bool {
+        !self.faults.failed() && self.tx.send(text).is_ok()
+    }
+}
+
+static INJECT: OnceLock<Injection> = OnceLock::new();
+
+/// La boucle qui lit les touches n’existe pas encore si le démarrage attend
+/// la correction du fournisseur. Ne pas lancer une capture qui ne finirait pas.
+pub(crate) fn shortcuts_ready() -> bool {
+    INJECT.get().is_some_and(|input| !input.tx.is_closed())
+}
 
 /// Soumet une demande écrite, comme si elle avait été dite. Sert au champ
 /// « Envoyer une demande » des réglages.
 pub fn inject(text: String) -> bool {
-    INJECT.get().is_some_and(|tx| tx.send(text).is_ok())
+    INJECT.get().is_some_and(|input| input.submit(text))
 }
 
-/// (réglages, attendre la fin du tour en cours)
-static RELOAD: OnceLock<mpsc::UnboundedSender<(Config, bool)>> = OnceLock::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Erase { Diagnostics, History }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Erased { Done, Busy, Failed, Unavailable }
+
+pub enum Reload {
+    Now, AfterTurn, Language, Models, Refresh,
+    Erase(Erase, tokio::sync::oneshot::Sender<Erased>),
+}
+
+/// Uniquement depuis la confirmation des Réglages, jamais depuis un outil.
+pub(crate) async fn erase(kind: Erase) -> Erased {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let Some(tx) = RELOAD.get() else { return Erased::Unavailable };
+    if tx.send(((*config::get()).clone(), Reload::Erase(kind, reply))).is_err() {
+        return Erased::Unavailable;
+    }
+    result.await.unwrap_or(Erased::Unavailable)
+}
+
+/// Sérialisé avec le démarrage des tours, y compris si le fournisseur manque.
+/// Aucun chemin fourni par la fenêtre ou par le modèle n'est accepté ici.
+pub fn erase_idle(kind: Erase, lat: &LatencyLog, conversation: Option<&crate::conversation::Conversation>) -> Erased {
+    if crate::subagents::history_busy() || !crate::hud::session_unlocked() { return Erased::Busy; }
+    let result = match kind {
+        Erase::Diagnostics => lat.clear(),
+        Erase::History => {
+            let conversation = match conversation {
+                Some(c) => c.clear(),
+                None => crate::conversation::Conversation::clear_offline(),
+            };
+            // `and` évalue chaque opération même après une erreur. Signaler
+            // l’effacement incomplet, sans abandonner les autres catégories.
+            conversation.and(crate::journal::clear())
+                .and(crate::inbox::clear_missions())
+                .and(crate::subagents::clear_history())
+        }
+    };
+    if result.is_ok() { Erased::Done } else { Erased::Failed }
+}
+
+static RELOAD: OnceLock<mpsc::UnboundedSender<(Config, Reload)>> = OnceLock::new();
+
+/// Écouter avant la première construction de l'agent : même si elle échoue,
+/// le bouton Appliquer doit permettre de corriger un fournisseur manquant.
+pub fn listen_settings() -> mpsc::UnboundedReceiver<(Config, Reload)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    RELOAD.set(tx).expect("écoute des réglages déjà initialisée");
+    rx
+}
 
 /// Applique de nouveaux réglages tout de suite, sans redémarrer ; le tour en
 /// cours est coupé. Appelé par la fenêtre de réglages.
 pub fn apply_config(cfg: Config) {
     if let Some(tx) = RELOAD.get() {
-        let _ = tx.send((cfg, false));
+        let _ = tx.send((cfg, Reload::Now));
+    }
+}
+
+/// Le choix de langue est déjà enregistré. Les autres réglages ne changent pas.
+pub(crate) fn apply_language(cfg: Config) {
+    if let Some(tx) = RELOAD.get() {
+        let _ = tx.send((cfg, Reload::Language));
     }
 }
 
@@ -78,14 +158,24 @@ pub fn apply_config(cfg: Config) {
 /// l'agent lui-même : il ne doit pas couper sa propre réponse.
 pub fn apply_config_after_turn(cfg: Config) {
     if let Some(tx) = RELOAD.get() {
-        let _ = tx.send((cfg, true));
+        let _ = tx.send((cfg, Reload::AfterTurn));
+    }
+}
+
+/// Un téléchargement peut finir en plein tour. Signaler seulement la
+/// disponibilité des fichiers, sans appliquer la copie de Config du message.
+pub(crate) fn models_changed() {
+    if let Some(tx) = RELOAD.get() {
+        let _ = tx.send(((*config::get()).clone(), Reload::Models));
     }
 }
 
 /// Reconstruit l'agent avec les réglages courants : reconnecte les serveurs
 /// MCP et relit leurs listes d'outils.
 pub fn refresh() {
-    apply_config((*config::get()).clone());
+    if let Some(tx) = RELOAD.get() {
+        let _ = tx.send(((*config::get()).clone(), Reload::Refresh));
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -97,78 +187,136 @@ enum State {
 }
 
 enum Input {
-    Speech(Vec<f32>),
+    Speech(Vec<f32>, Instant),
     Text(String),
     Notifications,
 }
 
 struct Turn {
+    /// Relâchement du PTT, ou lancement d'une demande non vocale. Une dictée
+    /// ou un nouvel appui peuvent commencer avant la fin de ce tour.
+    started: Instant,
+    ptt: bool,
     task: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
     reading: Arc<Mutex<Option<crate::inbox::Reading>>>,
+}
+
+/// Durées depuis le même repère. Une absence n'est jamais un zéro mesuré.
+fn turn_stats(started: Instant, ptt: bool, timing: audio::SpeechTiming) -> serde_json::Value {
+    let delay = |t: Instant| t.checked_duration_since(started).map(|d| d.as_millis());
+    let callback = timing.callback.and_then(delay);
+    json!({
+        "ms": started.elapsed().as_millis(), "ptt": ptt, "silent": callback.is_none(),
+        "queued_ms": timing.queued.and_then(delay), "callback_ms": callback,
+    })
 }
 
 struct Orchestrator {
     deps: Deps,
     state: State,
     turn: Option<Turn>,
-    /// Début de l'appui ou du tour en cours, pour les mesures de latence.
-    t0: Instant,
+    /// Début de l'appui en cours, indépendant du tour précédent.
+    pressed: Instant,
+    look_target: Option<crate::agent::LookTarget>,
     /// Touches et boutons actuellement enfoncés.
     down: HashSet<Trigger>,
     /// Phrases dictées à transcrire et taper, dans l'ordre.
-    dictation: mpsc::UnboundedSender<Vec<f32>>,
+    dictation: mpsc::UnboundedSender<Dictation>,
+    dictation_stop: Arc<AtomicBool>,
     /// La touche de dictée est tenue. Indépendant de `state` : dicter ne coupe
     /// pas un tour de l'agent en cours.
-    dictating: bool,
+    dictating: Option<i64>,
     /// Réglages à appliquer quand le tour en cours sera fini.
     pending_reload: Option<Config>,
+    // Un échec de rechargement ne doit jamais envoyer un nouveau tour à l’ancien fournisseur.
+    agent_ready: bool,
+    /// La réponse reste attachée à la question affichée lors de l'appui.
+    answering: Option<u64>,
     interrupted: bool,
     agenda: Option<JoinHandle<()>>,
     last_check: i64,
-    /// Sourdine du PC avant la dictée, à remettre au relâchement.
-    muted_before: Option<bool>,
-    /// La dictée en cours veut la sourdine (elle est posée avec un léger retard).
-    mute_wanted: Arc<AtomicBool>,
+    mute: crate::sysaudio::DictationMute,
+    audio_stopped: bool,
 }
 
 fn ready_hint(cfg: &Config) -> String {
-    let list = |names: &[String]| if names.is_empty() { "aucune touche".to_string() } else { names.join(" ou ") };
-    if crate::models::transcription_pack(&config::get().audio.transcription).is_err() {
-        return "transcription à installer · clic sur l'icône AlbertBot, page Installation".into();
-    }
-    let subs = match crate::subagents::running() {
-        0 => String::new(),
-        n => format!(" · {n} sous-agent(s) en cours"),
+    let list = |names: &[String]| {
+        if names.is_empty() { return tr("aucune touche", "no key").to_string(); }
+        names.iter().map(|name| keys::label(name)).collect::<Vec<_>>().join(tr(" ou ", " or "))
     };
-    format!("{} : parler · {} : dicter · Échap : arrêter{subs}", list(&cfg.keys.agent), list(&cfg.keys.dictation))
+    let Ok(pack) = crate::models::transcription_pack(&cfg.audio.transcription) else {
+        return tr("Transcription à installer ou à choisir dans les réglages.", "Install or select speech recognition in Settings.").into();
+    };
+    if let Some(state) = stt::status(pack.id) {
+        match state {
+            Load::Preparing => return crate::tr_fmt!("Préparation de la transcription · {}", "Preparing speech recognition · {}", crate::models::hardware(pack.id)),
+            Load::Slow => return tr("Chargement long. Vous pouvez choisir Parakeet dans Transcription, puis cliquer sur Appliquer.",
+                                    "Loading is taking a while. You can select Parakeet in Transcription, then click Apply.").into(),
+            Load::Failed => return stt::load_error().into(),
+            Load::Loaded => (),
+        }
+    }
+    crate::tr_fmt!("{} : parler · {} : dicter · Échap : arrêter", "{}: talk · {}: dictate · Esc: stop", list(&cfg.keys.agent), list(&cfg.keys.dictation))
 }
 
 impl Orchestrator {
+    fn new(deps: Deps, dictation: mpsc::UnboundedSender<Dictation>) -> Self {
+        Self {
+            deps,
+            state: State::Ready,
+            turn: None,
+            pressed: Instant::now(),
+            look_target: None,
+            down: HashSet::new(),
+            dictation,
+            dictating: None,
+            dictation_stop: Arc::new(AtomicBool::new(false)),
+            pending_reload: None,
+            agent_ready: true,
+            answering: None,
+            interrupted: false,
+            agenda: None,
+            last_check: chrono::Utc::now().timestamp(),
+            mute: Default::default(),
+            audio_stopped: false,
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.state == State::Ready && self.turn.is_none() && self.dictating.is_none()
+    }
+
     fn set_ready(&mut self, detail: &str) {
         self.state = State::Ready;
-        self.deps.hud.status(hud::State::Ready, detail);
+        if let Some(message) = self.deps.voice.faults.message() {
+            self.deps.hud.status(hud::State::Error, message);
+        } else {
+            self.deps.hud.status(hud::State::Ready, detail);
+        }
     }
 
     /// Coupe le tour en cours : parole, outils, question de confirmation.
-    fn cancel_turn(&mut self, why: &str) {
+    fn cancel_turn(&mut self, why: &str, key_at: Option<Instant>) {
         let Some(turn) = self.turn.take() else { return };
         turn.cancel.store(true, Ordering::Release);
         turn.task.abort();
         turn.reading.lock().expect("notification").take();
         self.deps.voice.silence();
+        // Vidage de la file logicielle, pas arrêt du son dans le périphérique.
+        let clear_ms = key_at.map(|t| t.elapsed().as_millis());
         self.deps.confirm.clear();
         self.deps.desktop.release();
-        self.deps.lat.event(why, json!({ "ms": self.t0.elapsed().as_millis() }));
+        self.deps.lat.event(why, json!({ "ms": turn.started.elapsed().as_millis(), "clear_ms": clear_ms }));
     }
 
     /// Démarre l'enregistrement. Le pré-roll (ce que le micro a capté juste
     /// avant l'appui) garde le début du premier mot ; il n'est repris qu'au
     /// repos, car pendant un tour le micro a pu capter la voix de l'assistant.
-    fn start_recording(&mut self) {
+    fn start_recording(&mut self, pressed: Instant) {
         let keep_preroll = self.state == State::Ready && !self.deps.voice.playing();
         self.deps.voice.stop_preview();
-        self.t0 = Instant::now();
+        self.pressed = pressed;
         let mut audio = self.deps.audio_state.lock().expect("audio");
         let preroll: Vec<f32> = audio.preroll.drain(..).collect();
         audio.capture = if keep_preroll { preroll } else { Vec::new() };
@@ -190,37 +338,35 @@ impl Orchestrator {
         }
     }
 
-    /// Remet la sourdine du PC dans l'état qu'elle avait à l'appui de la dictée.
-    fn restore_output(&mut self) {
-        self.mute_wanted.store(false, Ordering::Relaxed);
-        if let Some(before) = self.muted_before.take() {
-            crate::sysaudio::set_muted(before);
-        }
-    }
-
-    fn start_listening(&mut self) {
-        let answering = self.deps.confirm.is_pending();
+    fn start_listening(&mut self, pressed: Instant) {
+        self.answering = self.deps.confirm.begin_answer();
         self.interrupted = self.turn.is_some() || self.deps.voice.playing();
-        self.start_recording();
-        if answering {
+        self.start_recording(pressed);
+        if self.answering.is_some() {
             // L'utilisateur répond à une question : le tour continue.
             self.deps.voice.silence();
         } else {
-            self.cancel_turn("barge_in");
+            self.cancel_turn("barge_in", Some(pressed));
         }
         self.state = State::Listening;
         // Même retour immédiat qu'en dictée. Seul le relâchement distingue
         // la lecture des notifications d'une demande vocale.
         self.cue(true);
         self.deps.lat.event("ptt_down", json!({}));
-        self.deps.hud.status(hud::State::Listening, "enregistrement");
+        if self.answering.is_none() {
+            self.look_target = crate::agent::LookTarget::pin(&self.deps.agent);
+            let hint = self.look_target.as_ref().map(crate::agent::LookTarget::hint);
+            self.deps.hud.status(hud::State::Listening, hint.as_deref().unwrap_or(tr("enregistrement", "recording")));
+        }
     }
 
-    fn stop_listening(&mut self) {
+    fn stop_listening(&mut self, released: Instant) {
+        if self.audio_lost() { return; }
         self.deps.audio_state.lock().expect("audio").recording = false;
         crate::keyblock::clear();
-        let held = self.t0.elapsed();
-        let tap = held < TAP && !self.deps.confirm.is_pending();
+        let held = released.saturating_duration_since(self.pressed);
+        let answering = self.answering.take();
+        let tap = held < TAP && answering.is_none();
         if tap {
             // Le pré-roll contient parfois la fin de la phrase précédente. Ce
             // raccourci dépend uniquement de l'appui et ne lance jamais Whisper.
@@ -235,64 +381,72 @@ impl Orchestrator {
         }
         self.cue(false);
         let samples = self.take_recording();
-        self.deps.lat.event("ptt_up", json!({ "ms": self.t0.elapsed().as_millis(), "speech": samples.is_some() }));
-        if self.deps.confirm.is_pending() {
-            self.state = State::Working { speaking: true };
-            if let Some(samples) = samples {
-                self.answer_confirmation(samples);
+        self.deps.lat.event("ptt_up", json!({ "ms": held.as_millis(), "speech": samples.is_some() }));
+        if let Some(id) = answering {
+            // La question a pu expirer pendant l’appui. Ce son ne devient jamais
+            // une nouvelle demande et ne peut pas répondre à la question suivante.
+            self.state = State::Working { speaking: false };
+            if self.deps.confirm.ticket() == Some(id) {
+                match samples {
+                    Some(samples) => self.answer_confirmation(id, samples),
+                    None => self.deps.confirm.answer(id, None),
+                }
             }
         } else if let Some(samples) = samples {
-            self.start_turn(Input::Speech(samples));
+            if stt::loaded().is_some() {
+                self.start_turn(Input::Speech(samples, released));
+            } else {
+                self.set_ready(&ready_hint(&config::get()));
+            }
         } else {
-            self.set_ready("rien entendu, réessayez");
+            self.set_ready(tr("rien entendu, réessayez", "nothing heard, try again"));
         }
     }
 
     /// Transcrit la réponse à une question de confirmation et la transmet.
-    fn answer_confirmation(&self, samples: Vec<f32>) {
+    fn answer_confirmation(&self, id: u64, samples: Vec<f32>) {
         let (confirm, lat) = (self.deps.confirm.clone(), self.deps.lat.clone());
         tokio::spawn(async move {
-            let text = tokio::task::spawn_blocking(move || crate::stt::transcribe(&samples)).await;
+            let pending = confirm.clone();
+            let text = tokio::task::spawn_blocking(move || stt::transcribe_loaded(&samples, || pending.ticket() != Some(id))).await;
             let text = text.ok().and_then(Result::ok).unwrap_or_default();
             let answer = speech::yes_no(&text);
-            lat.event("confirm_answer", json!({ "text": text, "answer": answer }));
-            confirm.answer(answer);
+            lat.event("confirm_answer", json!({}));
+            confirm.answer(id, answer);
         });
     }
 
-    fn start_dictation(&mut self) {
-        self.start_recording();
-        self.dictating = true;
+    fn start_dictation(&mut self, pressed: Instant, target: i64) {
+        self.start_recording(pressed);
+        if self.dictation_stop.load(Ordering::Acquire) {
+            self.dictation_stop = Arc::new(AtomicBool::new(false));
+        }
+        self.dictating = Some(target);
         self.cue(true);
         if config::get().dictation.mute_output {
-            self.muted_before = crate::sysaudio::muted();
-            // Après le son d'appui, sinon il serait coupé lui aussi.
-            let still = self.mute_wanted.clone();
-            still.store(true, Ordering::Relaxed);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(130)).await;
-                if still.load(Ordering::Relaxed) {
-                    crate::sysaudio::set_muted(true);
-                }
-            });
+            self.mute = crate::sysaudio::DictationMute::prepare();
         }
         self.deps.lat.event("dictation_down", json!({}));
-        self.deps.hud.status(hud::State::Dictation, "parlez, le texte est tapé à chaque pause");
+        self.deps.hud.status(hud::State::Dictation, tr("parlez, le texte est tapé à chaque pause", "speak, text is typed when you pause"));
     }
 
     /// Envoie à la frappe ce qui a été dit depuis la dernière phrase.
     fn flush_dictation(&mut self) {
-        if let Some(samples) = self.take_recording() {
-            let _ = self.dictation.send(samples);
+        if self.audio_lost() { return; }
+        if let (Some(target), Some(samples)) = (self.dictating, self.take_recording()) {
+            let _ = self.dictation.send(Dictation {
+                samples, target, cancelled: self.dictation_stop.clone(), faults: self.deps.voice.faults.clone(),
+            });
         }
     }
 
     fn stop_dictation(&mut self) {
         self.deps.audio_state.lock().expect("audio").recording = false;
         self.flush_dictation();
-        self.dictating = false;
+        if self.audio_stopped { return; }
+        self.dictating = None;
         crate::keyblock::clear();
-        self.restore_output();
+        self.mute.update(None);
         self.cue(false);
         match self.state {
             State::Ready => self.deps.hud.status(hud::State::Ready, &ready_hint(&config::get())),
@@ -301,87 +455,144 @@ impl Orchestrator {
     }
 
     fn start_turn(&mut self, input: Input) {
+        if self.audio_lost() { return; }
         self.deps.voice.stop_preview();
-        self.cancel_turn("barge_in");
-        self.t0 = Instant::now();
+        self.cancel_turn("barge_in", None);
+        if !self.agent_ready {
+            self.state = State::Ready;
+            self.deps.hud.status(hud::State::Error, tr(
+                "Modèle indisponible. Corrigez la page Modèle et cliquez sur Appliquer.",
+                "Model unavailable. Check the Model page and click Apply."
+            ));
+            return;
+        }
+        let (t0, ptt) = match &input {
+            Input::Speech(_, released) => (*released, true),
+            _ => (Instant::now(), false),
+        };
+        self.deps.voice.begin_turn();
         self.state = State::Working { speaking: false };
         self.deps.hud.status(hud::State::Thinking, "");
         let cancel = Arc::new(AtomicBool::new(false));
         let (agent, hud, lat) = (self.deps.agent.clone(), self.deps.hud.clone(), self.deps.lat.clone());
         let turn_cancel = cancel.clone();
-        let t0 = self.t0;
         let reading = Arc::new(Mutex::new(None));
         let receipt = reading.clone();
+        let look = self.look_target.take().filter(|_| ptt);
+        let desktop = self.deps.desktop.clone();
         let voice = self.deps.voice.clone();
         let task = tokio::spawn(async move {
             let tap = matches!(input, Input::Notifications);
             let text = match input {
                 Input::Notifications => String::new(),
                 Input::Text(text) => {
-                    lat.event("inject", json!({ "text": text }));
+                    lat.event("inject", json!({ "chars": text.chars().count() }));
                     text
                 }
-                Input::Speech(samples) => {
-                    match tokio::task::spawn_blocking(move || crate::stt::transcribe(&samples)).await {
+                Input::Speech(samples, _) => {
+                    let stopped = turn_cancel.clone();
+                    match tokio::task::spawn_blocking(move || stt::transcribe_loaded(&samples, || stopped.load(Ordering::Acquire))).await {
                         Ok(Ok(text)) => {
-                            lat.event("stt_end", json!({ "ms": t0.elapsed().as_millis(), "text": text }));
+                            lat.event("stt_end", json!({ "ms": t0.elapsed().as_millis(), "chars": text.chars().count() }));
                             text
                         }
-                        Ok(Err(e)) => {
-                            lat.event("stt_error", json!({ "err": format!("{e:#}") }));
-                            return hud.status(hud::State::Error, &format!("transcription : {e:#}"));
+                        Ok(Err(_)) | Err(_) => {
+                            lat.event("stt_error", json!({"code":"stt_run"}));
+                            return hud.status(hud::State::Error, stt::load_error());
                         }
-                        Err(_) => return,
                     }
                 }
             };
+            if voice.faults.failed() || turn_cancel.load(Ordering::Acquire) { return; }
             if tap || asks_for_notifications(&text) {
                 let batch = crate::inbox::read();
                 // Ce verrou ordonne la mise en file audio et l'annulation.
                 let mut receipt = receipt.lock().expect("notification");
                 if turn_cancel.load(Ordering::Acquire) { return; }
                 if let Some(batch) = batch {
-                    hud.status(hud::State::Thinking, "lecture des notifications");
+                    hud.status(hud::State::Thinking, tr("lecture des notifications", "reading notifications"));
                     voice.say_reading(&batch.text);
                     *receipt = Some(batch);
                 } else if !text.is_empty() {
-                    voice.say("Aucune notification disponible.");
+                    voice.say(tr("Aucune notification disponible.", "No notifications available."));
                 }
                 return;
             }
             if text.trim().is_empty() {
-                return hud.status(hud::State::Error, "parole non détectée");
+                return hud.status(hud::State::Error, tr("parole non détectée", "no speech detected"));
             }
             hud.status(hud::State::Thinking, &format!("« {text} »"));
-            agent.turn(text, turn_cancel).await;
+            if !agent.look(&text, look, desktop, turn_cancel.clone()).await {
+                agent.turn(text, turn_cancel).await;
+            }
         });
-        self.turn = Some(Turn { task, cancel, reading });
+        self.turn = Some(Turn { started: t0, ptt, task, cancel, reading });
     }
 
     fn start_agenda(&mut self) {
         if let Some(job) = self.agenda.take() { job.abort(); }
         let cfg = config::get();
-        if cfg.notifications.enabled && cfg.notifications.agenda {
+        if self.agent_ready && cfg.notifications.enabled && cfg.notifications.agenda {
             self.agenda = Some(tokio::spawn(crate::agenda_watch::run(self.deps.agent.tools.clone())));
         }
     }
 
     fn check_alerts(&mut self) {
+        if self.deps.confirm.is_pending() && !crate::hud::session_unlocked() {
+            self.escape(None);
+            return;
+        }
         let time = chrono::Utc::now().timestamp();
         let jumped = !(0..=3).contains(&(time - self.last_check));
         self.last_check = time;
-        let busy = self.state != State::Ready || self.dictating || self.deps.confirm.is_pending()
+        let busy = self.state != State::Ready || self.dictating.is_some() || self.deps.confirm.is_pending()
             || self.deps.voice.playing() || self.deps.voice.synthesizing();
         if crate::inbox::tick(busy, jumped, &self.deps.voice) { self.start_agenda(); }
         let reading = self.turn.as_ref().is_some_and(|t| t.reading.lock().expect("notification").is_some());
         if reading && (crate::inbox::visible_count() == 0 || !crate::hud::session_unlocked()) {
-            self.cancel_turn("notification_interrompue");
+            self.cancel_turn("notification_interrompue", None);
             self.set_ready(&ready_hint(&config::get()));
         }
     }
 
+    /// Ne jamais remplacer une confirmation, une erreur précédente ou un tour
+    /// en cours par le résultat tardif de la préparation en arrière-plan.
+    fn follow_transcription(&self) {
+        let Some((id, progress, ms)) = stt::advance() else { return };
+        let code = match progress {
+            Load::Preparing => return,
+            Load::Loaded => "stt_loaded",
+            Load::Slow => "stt_slow",
+            Load::Failed => "stt_init",
+        };
+        let failed = progress == Load::Failed;
+        let event = if failed { "stt_error" } else { "stt_load" };
+        self.deps.lat.event(event, json!({"code":code, "ms":ms, "whisper":id.starts_with("whisper-"), "cuda_kit":crate::cuda::available()}));
+        if !self.agent_ready || self.state != State::Ready || self.dictating.is_some() || self.deps.hud.state() != hud::State::Ready { return; }
+        let cfg = config::get();
+        if crate::models::transcription_pack(&cfg.audio.transcription).is_ok_and(|pack| pack.id == id) {
+            self.deps.hud.status(if failed { hud::State::Error } else { hud::State::Ready }, &ready_hint(&cfg));
+        }
+    }
+
+    /// Un transfert ne reconnecte pas les outils et ne remplace jamais la configuration.
+    fn use_downloads(&mut self) {
+        if self.audio_lost() { return; }
+        let cfg = config::get();
+        stt::prepare(crate::models::transcription_pack(&cfg.audio.transcription).ok());
+        let warning = self.deps.voice.configure(&cfg.voice);
+        if !self.agent_ready { return; }
+        match warning {
+            Some(e) => self.deps.hud.status(hud::State::Error, &e),
+            None => self.set_ready(&ready_hint(&cfg)),
+        }
+    }
+
     fn tick(&mut self) {
-        if self.dictating {
+        if self.audio_lost() { return; }
+        self.follow_transcription();
+        if self.dictating.is_some() {
+            self.mute.update(Some(self.pressed.elapsed()));
             let ended = {
                 let audio = self.deps.audio_state.lock().expect("audio");
                 speech::phrase_ended(&audio.capture, self.deps.native_rate, config::get().dictation.silence_ms)
@@ -395,37 +606,41 @@ impl Orchestrator {
         }
     }
 
-    /// Suit l'avancement du tour : premier son, puis fin (tâche finie, plus rien
+    /// Suit l'avancement du tour : file non vide, puis fin (tâche finie, plus rien
     /// à synthétiser ni à jouer).
     fn follow_turn(&mut self, speaking: bool) {
         let playing = self.deps.voice.playing();
         if !speaking && playing {
             self.state = State::Working { speaking: true };
-            self.deps.lat.event("tts_first_audio", json!({ "ms": self.t0.elapsed().as_millis() }));
             if !matches!(self.deps.hud.state(), hud::State::Confirm | hud::State::Error) {
                 self.deps.hud.status(hud::State::Speaking, "");
             }
         }
         let finished = self.turn.as_ref().is_none_or(|t| t.task.is_finished());
         if finished && !playing && !self.deps.voice.synthesizing() && !self.deps.voice.playing() {
+            if self.audio_lost() { return; }
             if let Some(turn) = self.turn.take() {
-                if speaking && self.deps.voice.delivery_ok() {
+                let timing = self.deps.voice.speech_timing();
+                self.deps.lat.event("turn_done", turn_stats(turn.started, turn.ptt, timing));
+                if timing.callback.is_some() && self.deps.voice.delivery_ok() {
                     if let Some(batch) = turn.reading.lock().expect("notification").take() {
                         crate::inbox::finish(batch);
                     }
                 }
             }
             self.deps.desktop.release();
-            self.deps.lat.event("turn_done", json!({ "ms": self.t0.elapsed().as_millis(), "silent": !speaking }));
             self.state = State::Ready;
             // Une erreur reste affichée jusqu'à la demande suivante.
             if self.deps.hud.state() != hud::State::Error {
-                self.deps.hud.status(hud::State::Ready, &ready_hint(&config::get()));
+                match self.deps.voice.delivery_error() {
+                    Some(message) => self.deps.hud.status(hud::State::Error, message),
+                    None => self.deps.hud.status(hud::State::Ready, &ready_hint(&config::get())),
+                }
             }
         }
     }
 
-    fn on_ptt(&mut self, ev: PtEvent) {
+    fn on_ptt(&mut self, ev: PtEvent, received: Instant) {
         let (trigger, down) = match ev {
             PtEvent::KeyDown { vkey } => (Trigger::Key(vkey), true),
             PtEvent::KeyUp { vkey } => (Trigger::Key(vkey), false),
@@ -436,35 +651,40 @@ impl Orchestrator {
         let changed = if down { self.down.insert(trigger) } else { self.down.remove(&trigger) };
         if trigger == Trigger::Key(VK_ESCAPE) {
             if down {
-                self.escape();
+                self.escape(Some(received));
             }
             return;
         }
         // La fenêtre de réglages enregistre une combinaison : rien ne se déclenche.
-        if !changed || keys::capture_feed(&self.down) {
+        if !changed || keys::capture_feed(&self.down) || self.audio_lost() {
             return;
         }
         // Au repos, écarte une touche dont le relâchement n'a pas été vu. Pas
         // pendant un enregistrement : les touches de la combinaison sont alors
         // retenues ou relâchées pour Windows, alors que les doigts y sont encore.
-        let recording = self.state == State::Listening || self.dictating;
+        let recording = self.state == State::Listening || self.dictating.is_some();
         if !recording {
             self.down.retain(|t| keys::is_pressed(*t));
         }
         let cfg = config::get();
         let agent = keys::active_chord(&cfg.keys.agent, &self.down);
-        let dictation = keys::active_chord(&cfg.keys.dictation, &self.down);
+        let dictation = if self.dictating.is_none() && self.deps.confirm.is_pending() { None }
+            else { keys::active_chord(&cfg.keys.dictation, &self.down) };
         // Un seul enregistrement à la fois : écoute ou dictée.
-        if self.dictating && dictation.is_none() {
+        if self.dictating.is_some() && dictation.is_none() {
             self.stop_dictation();
         } else if self.state == State::Listening && agent.is_none() {
-            self.stop_listening();
+            self.stop_listening(received);
         } else if let (false, Some(chord)) = (recording, dictation) {
-            self.hold_chord(&chord, true);
-            self.start_dictation();
+            if stt::loaded().is_none() {
+                if self.state == State::Ready { self.deps.hud.status(hud::State::Ready, &ready_hint(&cfg)); }
+                return;
+            }
+            let Some(target) = crate::desktop::windows::foreground_hwnd().filter(|_| hud::session_unlocked()) else { return };
+            if self.hold_chord(&chord, true) { self.start_dictation(received, target); }
         } else if let (false, Some(chord)) = (recording, agent) {
             self.hold_chord(&chord, false);
-            self.start_listening();
+            self.start_listening(received);
         }
     }
 
@@ -473,30 +693,68 @@ impl Orchestrator {
     /// taperait des lettres ou ré-enfoncerait un modificateur. Pour la dictée
     /// (`lift`), elles sont aussi relâchées pour Windows, sinon chaque lettre
     /// tapée deviendrait un raccourci (Ctrl+A, Ctrl+T…).
-    fn hold_chord(&self, chord: &[Trigger], lift: bool) {
+    fn hold_chord(&self, chord: &[Trigger], lift: bool) -> bool {
         let vks: Vec<u16> = chord.iter().filter_map(|t| if let Trigger::Key(vk) = t { Some(*vk) } else { None }).collect();
         crate::keyblock::block(&vks);
-        if lift {
-            self.deps.desktop.lift_keys(&vks);
+        if lift && !self.deps.desktop.lift_keys(&vks) {
+            // Une frappe ou un lot occupe le clavier. Ne pas mettre la dictée
+            // en attente sur une cible qui peut changer, ni retarder Échap.
+            crate::keyblock::clear();
+            return false;
         }
+        true
     }
 
-    /// Échap : arrête tout (tour, écoute, dictée, enregistrement de combinaison).
-    fn escape(&mut self) {
-        self.deps.voice.stop_preview();
+    /// Échap reste disponible pour la capture d’une combinaison, même sans audio.
+    fn escape(&mut self, key_at: Option<Instant>) {
         keys::capture_cancel();
         crate::keyblock::clear();
-        if self.state == State::Ready && !self.dictating {
+        self.dictation_stop.store(true, Ordering::Release);
+        self.deps.voice.stop_preview();
+        if self.state == State::Ready && self.dictating.is_none() && !self.deps.confirm.is_pending() {
             return;
         }
-        self.dictating = false;
-        self.restore_output();
-        self.cancel_turn("escape_stop");
+        self.interrupt("escape_stop", key_at);
+        self.set_ready(tr("arrêté", "stopped"));
+    }
+
+    fn interrupt(&mut self, why: &str, key_at: Option<Instant>) {
+        self.dictating = None;
+        self.answering = None;
+        self.cancel_turn(why, key_at);
+        self.deps.confirm.clear();
+        self.mute.update(None);
         let mut audio = self.deps.audio_state.lock().expect("audio");
         audio.recording = false;
         audio.capture.clear();
-        drop(audio);
-        self.set_ready("arrêté");
+        audio.preroll.clear();
+        self.state = State::Ready;
+    }
+
+    /// Une erreur CPAL est définitive pour cette session. Revenir au repos
+    /// interne pour les réglages, sans annoncer que le micro fonctionne.
+    fn audio_lost(&mut self) -> bool {
+        if self.audio_stopped { return true; }
+        let Some(message) = self.deps.voice.faults.message() else { return false };
+        self.audio_stopped = true;
+        self.dictation_stop.store(true, Ordering::Release);
+        crate::keyblock::clear();
+        if self.turn.is_none() { self.deps.voice.silence(); }
+        self.interrupt("audio_stop", None);
+        self.deps.hud.status(hud::State::Error, message);
+        true
+    }
+
+    /// Fermer toute demande d'accord en cours ; conserver modèle, outils et conversation.
+    fn relanguage(&mut self, lang: crate::i18n::Language) {
+        self.escape(None);
+        if let Some(pending) = &mut self.pending_reload { pending.language = lang; }
+        let cfg = config::set_language(lang);
+        Arc::make_mut(&mut self.deps.agent).relanguage(&cfg);
+        match self.deps.voice.configure(&cfg.voice) {
+            Some(e) => self.deps.hud.status(hud::State::Error, &e),
+            None => self.set_ready(&ready_hint(&cfg)),
+        }
     }
 
     /// Applique de nouveaux réglages : reconstruit l'agent (modèle, outils,
@@ -504,20 +762,25 @@ impl Orchestrator {
     /// ponytail: la boucle attend la connexion des serveurs MCP (20 s au pire) ;
     /// passer la reconstruction en tâche de fond si cela gêne.
     async fn reload(&mut self, cfg: Config) {
-        self.cancel_turn("reload");
+        self.escape(None);
+        self.agent_ready = false;
         if let Some(job) = self.agenda.take() { job.abort(); }
+        let previous = config::get();
+        if previous.agent.keep_history != cfg.agent.keep_history || previous.agent.keep_images != cfg.agent.keep_images {
+            crate::journal::invalidate();
+        }
+        if !cfg.agent.keep_history { crate::subagents::pause_history(); }
+        self.deps.agent.conversation.set_retention(cfg.agent.keep_history);
+        self.deps.hud.status(hud::State::Boot, tr("application des réglages", "applying settings"));
+        let cfg = config::set(cfg);
         crate::inbox::configure(&cfg.notifications);
-        self.deps.hud.status(hud::State::Boot, "application des réglages");
-        config::set(cfg);
-        let cfg = config::get();
         {
             let mut audio = self.deps.audio_state.lock().expect("audio");
             audio.preroll_cap = (cfg.audio.preroll_s * self.deps.native_rate as f64) as usize;
         }
         self.deps.hud.place();
         let voice_error = self.deps.voice.configure(&cfg.voice);
-        // Un modèle de transcription tout juste installé se charge maintenant.
-        let transcription = tokio::task::spawn_blocking(crate::stt::warm);
+        stt::prepare(crate::models::transcription_pack(&cfg.audio.transcription).ok());
         let d = &self.deps;
         let built = Agent::build(
             &cfg,
@@ -532,55 +795,64 @@ impl Orchestrator {
         match built {
             Ok(agent) => {
                 self.deps.agent = Arc::new(agent);
+                self.agent_ready = true;
                 self.start_agenda();
-                let stt_error = match transcription.await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(format!("transcription : {e:#}")),
-                    Err(e) => Some(format!("transcription : {e}")),
-                };
-                if let Some(e) = &stt_error { self.deps.lat.event("stt_error", json!({"err":e})); }
-                match stt_error.or(voice_error) {
+                match voice_error {
                     Some(e) => self.deps.hud.status(hud::State::Error, &e),
-                    None => self.set_ready(&format!("réglages appliqués · {}", ready_hint(&cfg))),
+                    None => self.set_ready(&crate::tr_fmt!("réglages appliqués · {}", "settings applied · {}", ready_hint(&cfg))),
                 }
                 self.state = State::Ready;
             }
             Err(e) => {
                 self.state = State::Ready;
-                self.deps.lat.event("reload_error", json!({ "err": format!("{e:#}") }));
-                self.deps.hud.status(hud::State::Error, &format!("réglages : {e:#}"));
+                self.deps.lat.event("reload_error", json!({}));
+                self.deps.hud.status(hud::State::Error, &crate::tr_fmt!("réglages : {e:#}", "settings: {e:#}"));
             }
         }
     }
 }
 
-/// Transcrit et tape les phrases dictées, une à la fois, dans l'ordre.
-fn spawn_dictation_worker(desktop: Arc<Desktop>, lat: Arc<LatencyLog>) -> mpsc::UnboundedSender<Vec<f32>> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<f32>>();
+/// L’autorisation de dicter vaut pour la fenêtre de départ. Le relâchement
+/// envoie la dernière phrase, Échap invalide aussi celles déjà dans la file.
+struct Dictation {
+    samples: Vec<f32>,
+    target: i64,
+    cancelled: Arc<AtomicBool>,
+    faults: audio::StreamFaults,
+}
+
+impl Dictation {
+    fn stopped(&self, current: Option<i64>, unlocked: bool) -> bool {
+        self.faults.failed() || !unlocked || current != Some(self.target) || self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+fn spawn_dictation_worker(desktop: Arc<Desktop>, lat: Arc<LatencyLog>) -> mpsc::UnboundedSender<Dictation> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Dictation>();
     std::thread::spawn(move || {
-        while let Some(samples) = rx.blocking_recv() {
+        while let Some(phrase) = rx.blocking_recv() {
+            let stopped = || phrase.stopped(crate::desktop::windows::foreground_hwnd(), hud::session_unlocked());
+            if stopped() { continue; }
             let started = Instant::now();
-            let text = match crate::stt::transcribe(&samples) {
+            let text = match stt::transcribe_loaded(&phrase.samples, stopped) {
                 Ok(text) => text,
-                Err(e) => {
-                    lat.event("stt_error", json!({"err":format!("dictée : {e:#}")}));
+                Err(_) => {
+                    lat.event("stt_error", json!({"code":"stt_run"}));
                     continue;
                 }
             };
-            if text.is_empty() {
-                continue;
-            }
-            let typed = desktop.type_text(&format!("{text} "), config::get().dictation.type_delay_ms);
+            if text.is_empty() || stopped() { continue; }
+            let typed = desktop.type_dictation(&format!("{text} "), config::get().dictation.type_delay_ms, &stopped);
             lat.event(
                 "dictation",
-                json!({ "ms": started.elapsed().as_millis(), "text": text, "err": typed.err().map(|e| e.to_string()) }),
+                json!({ "ms": started.elapsed().as_millis(), "chars": text.chars().count(), "ok": typed.is_ok() }),
             );
         }
     });
     tx
 }
 
-pub async fn run(deps: Deps) -> Result<()> {
+pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Reload)>) -> Result<()> {
     // Toutes les touches sont surveillées : une combinaison peut contenir
     // n'importe laquelle, et les réglages changent sans redémarrer. Les clics
     // gauche et droit ne le sont pas.
@@ -589,69 +861,81 @@ pub async fn run(deps: Deps) -> Result<()> {
         // Les entrées injectées par l'agent ne déclenchent rien.
         injection_tag: crate::desktop::input::INPUT_TAG,
     })?;
-    let (ptt_tx, mut ptt_rx) = mpsc::unbounded_channel::<PtEvent>();
+    let (ptt_tx, mut ptt_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         for ev in ptt_std_rx {
-            if ptt_tx.send(ev).is_err() {
+            // Inclure l'attente de l'orchestrateur, pas celle du pilote Windows.
+            if ptt_tx.send((ev, Instant::now())).is_err() {
                 break;
             }
         }
     });
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
-    let _ = INJECT.set(inject_tx);
+    let _ = INJECT.set(Injection { tx: inject_tx, faults: deps.voice.faults.clone() });
     crate::inbox::configure(&config::get().notifications);
     let mut alerts = tokio::time::interval(Duration::from_millis(500));
     alerts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
-    let _ = RELOAD.set(reload_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(50));
 
     let dictation = spawn_dictation_worker(deps.desktop.clone(), deps.lat.clone());
-    let mut orch = Orchestrator {
-        deps,
-        state: State::Ready,
-        turn: None,
-        t0: Instant::now(),
-        down: HashSet::new(),
-        dictation,
-        dictating: false,
-        pending_reload: None,
-        interrupted: false,
-        agenda: None,
-        last_check: chrono::Utc::now().timestamp(),
-        muted_before: None,
-        mute_wanted: Arc::new(AtomicBool::new(false)),
-    };
+    let mut orch = Orchestrator::new(deps, dictation);
     orch.start_agenda();
-    orch.set_ready(&ready_hint(&config::get()));
-    orch.deps.lat.event("app_ready", json!({}));
+    let mut downloads = false;
+    stt::prepare(crate::models::transcription_pack(&config::get().audio.transcription).ok());
+    if !orch.audio_lost() {
+        orch.set_ready(&ready_hint(&config::get()));
+        orch.deps.lat.event("app_ready", json!({}));
+    }
 
     loop {
         tokio::select! {
             _ = tick.tick() => orch.tick(),
-            Some(text) = inject_rx.recv() => orch.start_turn(Input::Text(text)),
+            Some(text) = inject_rx.recv(), if orch.state != State::Listening && orch.dictating.is_none() => orch.start_turn(Input::Text(text)),
             _ = alerts.tick() => orch.check_alerts(),
-            Some((cfg, after_turn)) = reload_rx.recv() => {
-                if after_turn && orch.state != State::Ready {
-                    orch.pending_reload = Some(cfg);
-                } else {
+            Some((cfg, mode)) = reload_rx.recv() => match mode {
+                Reload::Erase(kind, reply) => {
+                    if !reply.is_closed() {
+                        let status = if !orch.idle() {
+                            Erased::Busy
+                        } else {
+                            erase_idle(kind, &orch.deps.lat, Some(&orch.deps.agent.conversation))
+                        };
+                        let _ = reply.send(status);
+                    }
+                }
+                Reload::Language => orch.relanguage(cfg.language),
+                Reload::Models => downloads = true,
+                // Reconnexion et rechargement par outil ne doivent jamais
+                // rétablir les permissions d'une copie placée dans la file.
+                Reload::Refresh => orch.reload((*config::get()).clone()).await,
+                Reload::AfterTurn if !cfg.same_protected_settings(&config::get()) => (),
+                Reload::AfterTurn if !orch.idle() => orch.pending_reload = Some(cfg),
+                _ => {
+                    orch.pending_reload = None;
+                    downloads = false;
                     orch.reload(cfg).await;
                 }
-            }
+            },
             ev = ptt_rx.recv() => match ev {
-                Some(ev) => orch.on_ptt(ev),
+                Some((ev, received)) => orch.on_ptt(ev, received),
                 None => break,
             },
         }
-        if orch.state == State::Ready && !orch.dictating {
+        orch.audio_lost();
+        if orch.idle() {
             if let Some(cfg) = orch.pending_reload.take() {
-                orch.reload(cfg).await;
+                if cfg.same_protected_settings(&config::get()) { orch.reload(cfg).await; }
+            } else if downloads {
+                orch.use_downloads();
             }
+            downloads = false;
         }
     }
     if let Some(job) = orch.agenda.take() { job.abort(); }
+    orch.dictation_stop.store(true, Ordering::Release);
+    orch.mute.update(None);
     ptt_handle.stop();
-    orch.cancel_turn("orch_stop");
+    orch.cancel_turn("orch_stop", None);
     Ok(())
 }
 
@@ -659,12 +943,138 @@ pub async fn run(deps: Deps) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stream_loss_interrupts_capture_without_reporting_silence() {
+        Deps::simulated(async |deps, _, messages| {
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            orch.start_listening(Instant::now() - Duration::from_secs(1));
+            orch.deps.voice.faults.on_error(audio::Stream::Input, cpal::StreamError::DeviceNotAvailable);
+            orch.tick();
+            assert!(orch.state == State::Ready, "lost microphone left the PTT recording");
+            assert!(!orch.deps.audio_state.lock().unwrap().recording);
+            assert_eq!(orch.deps.hud.state(), hud::State::Error);
+            let Some(hud::AppMsg::Status { detail, .. }) = messages.try_iter().last() else { panic!() };
+            assert!(detail.contains(tr("Micro", "Microphone")) && detail.contains(tr("relancez", "restart")));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn stream_loss_unblocks_work_and_cancels_pending_dictation() {
+        Deps::simulated(async |deps, queue, messages| {
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            let cancel = Arc::new(AtomicBool::new(false));
+            orch.state = State::Working { speaking: true };
+            orch.turn = Some(Turn {
+                started: Instant::now(), ptt: true, cancel: cancel.clone(),
+                task: tokio::spawn(std::future::pending()), reading: Arc::default(),
+            });
+            orch.dictating = Some(42);
+            orch.pending_reload = Some((*config::get()).clone());
+            queue.lock().unwrap().push(0, vec![0.4].into());
+            assert!(orch.deps.voice.playing());
+            orch.deps.voice.faults.on_error(audio::Stream::Output, cpal::StreamError::BackendSpecific {
+                err: cpal::BackendSpecificError { description: "f4-private".into() },
+            });
+            orch.tick();
+            assert!(orch.state == State::Ready && orch.turn.is_none(), "dead output blocked the turn");
+            assert!(cancel.load(Ordering::Acquire) && queue.lock().unwrap().chunks.is_empty());
+            assert!(orch.dictating.is_none() && orch.dictation_stop.load(Ordering::Acquire));
+            assert!(orch.idle() && orch.pending_reload.is_some());
+            let Some(hud::AppMsg::Status { state, detail, .. }) = messages.try_iter().last() else { panic!() };
+            assert_eq!(state, hud::State::Error);
+            assert!(detail.contains(tr("Sortie audio", "Audio output")) && !detail.contains("f4-private"));
+        }).await;
+    }
+
+    #[test]
+    fn stream_loss_rejects_written_requests_without_closing_shortcuts() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let input = Injection { tx, faults: Default::default() };
+        assert!(input.submit("before".into()));
+        assert_eq!(rx.try_recv().unwrap(), "before");
+        input.faults.on_error(audio::Stream::Output, cpal::StreamError::DeviceNotAvailable);
+        assert!(!input.submit("after".into()));
+        assert!(rx.is_empty() && !input.tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn stream_loss_before_release_cancels_the_prompt_and_allows_idle_settings() {
+        Deps::simulated(async |deps, _, messages| {
+            let confirm = deps.confirm.clone();
+            let mut asking = Box::pin(confirm.ask("Read?", "Read A?"));
+            assert!(futures::poll!(&mut asking).is_pending());
+            let id = confirm.simulated_press();
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            orch.answering = Some(id);
+            orch.state = State::Listening;
+            {
+                let mut audio = orch.deps.audio_state.lock().unwrap();
+                audio.recording = true;
+                audio.preroll.push_back(0.1);
+                audio.capture = vec![0.1; 16_000];
+            }
+            assert!(!orch.idle());
+            orch.deps.voice.faults.on_error(audio::Stream::Input, cpal::StreamError::DeviceNotAvailable);
+            orch.stop_listening(Instant::now()); // avant le tick de 50 ms
+            assert!(orch.idle() && orch.answering.is_none() && !confirm.is_pending());
+            confirm.answer(id, Some(true));
+            assert!(!asking.await);
+            orch.start_turn(Input::Text("f4-private".into()));
+            orch.use_downloads();
+            orch.tick();
+            assert!(orch.idle() && orch.agent_ready);
+            assert_eq!(orch.deps.hud.state(), hud::State::Error);
+            let audio = orch.deps.audio_state.lock().unwrap();
+            assert!(!audio.recording && audio.preroll.is_empty() && audio.capture.is_empty());
+            assert!(!messages.try_iter().any(|status| matches!(status,
+                hud::AppMsg::Status { state: hud::State::Ready, .. })));
+        }).await;
+    }
+
+    #[test]
+    fn a_late_dictation_cannot_follow_focus_or_survive_escape() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let phrase = Dictation { target: 34, samples: vec![], cancelled: cancelled.clone(), faults: Default::default() };
+        assert!(!phrase.stopped(Some(34), true));
+        assert!(phrase.stopped(None, true));
+        assert!(phrase.stopped(Some(34), false));
+        assert!(phrase.stopped(Some(35), true));
+        cancelled.store(true, Ordering::Release);
+        assert!(phrase.stopped(Some(34), true));
+        let next = Dictation { target: 34, samples: vec![], cancelled: Arc::new(AtomicBool::new(false)), faults: Default::default() };
+        assert!(!next.stopped(Some(34), true));
+        next.faults.on_error(audio::Stream::Input, cpal::StreamError::DeviceNotAvailable);
+        assert!(next.stopped(Some(34), true));
+        assert!(phrase.stopped(Some(34), true));
+    }
+
+    #[test]
+    fn speech_measurements_start_at_release_and_keep_missing_values_distinct() {
+        let released = Instant::now() - Duration::from_secs(3);
+        let at = |ms| Some(released + Duration::from_millis(ms));
+        let voice = audio::SpeechTiming { queued: at(0), callback: at(104) };
+        let stats = turn_stats(released, true, voice);
+        assert_eq!(stats["ptt"], true);
+        assert_eq!(stats["queued_ms"], 0);
+        assert_eq!(stats["callback_ms"], 104);
+        assert_eq!(stats["silent"], false);
+        assert!(stats.get("audible_ms").is_none());
+        let partial = audio::SpeechTiming { queued: at(42), callback: None };
+        let stats = turn_stats(released, true, partial);
+        assert_eq!(stats["queued_ms"], 42);
+        assert!(stats["callback_ms"].is_null());
+        assert_eq!(stats["silent"], true);
+        let stale = turn_stats(released + Duration::from_secs(1), false, voice);
+        assert!(stale["queued_ms"].is_null() && stale["callback_ms"].is_null());
+        assert_eq!(stale["ptt"], false);
+    }
+
     #[test]
     fn direct_notification_requests_are_local_not_conversation_about_them() {
-        for s in ["Lis mes notifications.", "Albert, lis-moi les notifications, s’il te plaît !", "Quelles sont mes notifications ?"] {
+        for s in ["Read my notifications.", "Albert, please read my notifications.", "Lis mes notifications.", "Albert, lis-moi les notifications, s’il te plaît !", "Quelles sont mes notifications ?"] {
             assert!(asks_for_notifications(s), "{s}");
         }
-        for s in ["Explique comment activer mes notifications", "Donne le détail de la deuxième", "Ne lis pas mes notifications", ""] {
+        for s in ["Do not read my notifications", "Explain my notifications settings", "Explique comment activer mes notifications", "Donne le détail de la deuxième", "Ne lis pas mes notifications", ""] {
             assert!(!asks_for_notifications(s));
         }
     }

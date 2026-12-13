@@ -35,7 +35,15 @@ pub struct Client {
     codex: bool,
 }
 
+pub(crate) fn origin(endpoint: &str) -> Option<String> {
+    let url = reqwest::Url::parse(endpoint).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.host().is_some()
+        && url.username().is_empty() && url.password().is_none()).then(|| url.origin().ascii_serialization())
+}
+
 impl Client {
+    pub(crate) fn destination(&self) -> Option<String> { origin(&self.url) }
+
     /// Client de l'agent principal.
     pub fn new(cfg: &Config) -> Result<Self> {
         Self::for_provider(cfg, &cfg.brain.provider, &cfg.brain.effort)
@@ -44,25 +52,24 @@ impl Client {
     /// Client pour un fournisseur et un effort de raisonnement donnés.
     pub fn for_provider(cfg: &Config, name: &str, effort: &str) -> Result<Self> {
         let Some(p) = cfg.providers.get(name) else {
-            bail!("fournisseur « {name} » absent de la section [providers]");
+            bail!(crate::tr_fmt!("Fournisseur « {name} » absent. Vérifiez la page Modèle.", "Provider “{name}” missing. Check the Model page."));
         };
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let codex = codex::is_codex(&p.base_url);
+        // Ne pas transférer la session de l'abonnement lors d'une redirection.
+        let http = reqwest::Client::builder().read_timeout(std::time::Duration::from_secs(120));
+        let http = http.redirect(reqwest::redirect::Policy::none());
+        let endpoint = if codex { "responses" } else { "chat/completions" };
         Ok(Self {
-            // Un flux muet pendant deux minutes est abandonné : sans cela un
-            // fournisseur qui ne répond plus bloquerait le tour sans fin.
-            http: reqwest::Client::builder().read_timeout(std::time::Duration::from_secs(120)).build()?,
-            url: format!(
-                "{}/{}",
-                p.base_url.trim_end_matches('/'),
-                if codex::is_codex(&p.base_url) { "responses" } else { "chat/completions" }
-            ),
-            codex: codex::is_codex(&p.base_url),
+            http: http.build()?,
+            url: format!("{}/{endpoint}", p.base_url.trim_end_matches('/')),
+            codex,
             model: p.model.clone(),
             effort: effort.to_string(),
-            api_key: crate::secrets::api_key(name, &p.api_key_env),
+            api_key: if codex { None } else { crate::secrets::api_key(name, &p.api_key_env) },
             session_id: format!("albertbot-{nanos}"),
         })
     }
@@ -293,12 +300,12 @@ pub struct Failure {
     pub status: Option<u16>,
     /// Vrai si refaire le même appel a des chances d'aboutir.
     pub retry: bool,
-    /// Courte phrase française à dire à l'utilisateur.
+    /// Courte phrase dans la langue active.
     pub spoken: &'static str,
 }
 
 /// Catégorise une erreur d'appel modèle. Clés : `context_length_exceeded`,
-/// `max_output_tokens`, `content_filter`, `quota`, `rate_limit`, `auth`,
+/// `max_output_tokens`, `content_filter`, `quota`, `rate_limit`, `auth`, `not_configured`,
 /// `timeout`, `network`, `server_error`, `stream_interrupted`, `incomplete`,
 /// `model_not_found`, `invalid_request`, `provider_error`, `unknown`.
 pub fn failure(e: &anyhow::Error) -> Failure {
@@ -331,24 +338,30 @@ pub fn failure(e: &anyhow::Error) -> Failure {
     } else {
         ("unknown", None)
     };
-    let (retry, spoken) = match code {
-        "context_length_exceeded" => (false, "La conversation est trop longue pour le modèle."),
-        "max_output_tokens" => (false, "La réponse du modèle a été coupée, elle était trop longue."),
-        "content_filter" => (false, "Le modèle a refusé de répondre à cette demande."),
-        "quota" => (false, "Le quota du service est épuisé."),
-        "rate_limit" => (true, "Le service est saturé de demandes, réessaie dans un instant."),
-        "auth" => (false, "La connexion au service a expiré, il faut se reconnecter."),
-        "timeout" => (true, "Le service a mis trop de temps à répondre."),
-        "network" => (true, "Je n'arrive pas à joindre le service."),
-        "server_error" => (true, "Le service a un problème de son côté."),
-        "stream_interrupted" => (true, "La réponse du service a été interrompue."),
-        "incomplete" => (true, "La réponse du modèle est incomplète."),
-        "model_not_found" => (false, "Le modèle demandé n'est pas disponible."),
-        "invalid_request" => (false, "Le service a refusé la requête."),
-        "provider_error" => (false, "Le service a renvoyé une erreur."),
-        _ => (false, "Une erreur inattendue est survenue."),
-    };
+    let (retry, spoken) = failure_message(code);
     Failure { code, status, retry, spoken }
+}
+
+/// Les réglages conservent uniquement le code et le réaffichent dans la langue active.
+pub(crate) fn failure_message(code: &str) -> (bool, &'static str) {
+    match code {
+        "context_length_exceeded" => (false, crate::i18n::tr("La conversation est trop longue pour le modèle.", "The conversation is too long for the model.")),
+        "max_output_tokens" => (false, crate::i18n::tr("La réponse du modèle a été coupée, elle était trop longue.", "The model’s answer was too long and was cut off.")),
+        "content_filter" => (false, crate::i18n::tr("Le modèle a refusé de répondre à cette demande.", "The model declined to answer this request.")),
+        "quota" => (false, crate::i18n::tr("Le quota du service est épuisé.", "The service quota has been used up.")),
+        "rate_limit" => (true, crate::i18n::tr("Le service est saturé de demandes, réessaie dans un instant.", "The service is busy. Please try again in a moment.")),
+        "not_configured" => (false, crate::i18n::tr("ChatGPT n’est pas connecté. Choisis un fournisseur dans Réglages, page Modèle.", "ChatGPT is not connected. Choose a provider in Settings, on the Model page.")),
+        "auth" => (false, crate::i18n::tr("Accès au service impossible. Vérifie la connexion ou la clé dans Réglages, page Modèle.", "Cannot access the service. Check the connection or key in Settings, on the Model page.")),
+        "timeout" => (true, crate::i18n::tr("Le service a mis trop de temps à répondre.", "The service took too long to respond.")),
+        "network" => (true, crate::i18n::tr("Je n'arrive pas à joindre le service.", "I can’t reach the service.")),
+        "server_error" => (true, crate::i18n::tr("Le service a un problème de son côté.", "The service is having trouble.")),
+        "stream_interrupted" => (true, crate::i18n::tr("La réponse du service a été interrompue.", "The response was interrupted.")),
+        "incomplete" => (true, crate::i18n::tr("La réponse du modèle est incomplète.", "The model’s response is incomplete.")),
+        "model_not_found" => (false, crate::i18n::tr("Le modèle demandé n'est pas disponible.", "The requested model is unavailable.")),
+        "invalid_request" => (false, crate::i18n::tr("Le service a refusé la requête.", "The service rejected the request.")),
+        "provider_error" => (false, crate::i18n::tr("Le service a renvoyé une erreur.", "The service returned an error.")),
+        _ => (false, crate::i18n::tr("Une erreur inattendue est survenue.", "An unexpected error occurred.")),
+    }
 }
 
 /// Lit un flux SSE ligne par ligne jusqu'à ce que `on_line` renvoie `true`.
@@ -564,10 +577,85 @@ pub fn image_message(jpeg_base64: &str) -> Value {
     json!({
         "role": "user",
         "content": [
-            { "type": "text", "text": "[capture d'écran]" },
+            { "type": "text", "text": crate::i18n::tr("[capture d’écran]", "[screenshot]") },
             { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{jpeg_base64}") } }
         ]
     })
+}
+
+/// Faux fournisseur local pour les tests : une requête acceptée par `reply`.
+#[cfg(test)]
+pub(crate) struct MockProvider(tokio::net::TcpListener);
+
+#[cfg(test)]
+impl MockProvider {
+    pub(crate) async fn new() -> (Self, Client) {
+        use crate::i18n::tr;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect(tr("écoute locale", "local listen"));
+        let addr = listener.local_addr().expect(tr("adresse locale", "local address"));
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect(tr("client HTTP", "HTTP client"));
+        let client = Client {
+            http,
+            url: format!("http://{addr}/v1/chat/completions"),
+            model: "mock".into(),
+            effort: String::new(),
+            api_key: None,
+            session_id: "albertbot-mock".into(),
+            codex: false,
+        };
+        (Self(listener), client)
+    }
+
+    /// Accepte une requête, vérifie l'absence d'`Authorization`, répond
+    /// `status` + `body` bruts (SSE si 200, sinon JSON) et renvoie le JSON reçu.
+    pub(crate) async fn reply(&self, status: u16, body: &str) -> Value {
+        use crate::i18n::tr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let exchange = async {
+            let (mut sock, _) = self.0.accept().await.expect(tr("connexion du client", "client connection"));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
+                assert!(buf.len() < 64 * 1024, "{}", tr("en-têtes trop longs", "headers too long"));
+                let n = sock.read(&mut chunk).await.expect(tr("lecture de la requête", "request read"));
+                assert!(n > 0, "{}", tr("requête tronquée", "truncated request"));
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+            assert!(head.starts_with("post ") && head.lines().next().unwrap_or("").contains("/chat/completions"),
+                "{}", tr("requête inattendue", "unexpected request"));
+            assert!(!head.lines().any(|l| l.starts_with("authorization:")), "{}", tr("en-tête Authorization présent", "Authorization header present"));
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .expect(tr("Content-Length absent", "Content-Length missing"));
+            assert!(len <= 4 * 1024 * 1024, "{}", tr("corps trop long", "body too long"));
+            while buf.len() < head_end + len {
+                let n = sock.read(&mut chunk).await.expect(tr("lecture du corps", "body read"));
+                assert!(n > 0, "{}", tr("corps tronqué", "truncated body"));
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let request: Value = serde_json::from_slice(&buf[head_end..head_end + len]).expect(tr("JSON de la requête", "request JSON"));
+            let kind = if status == 200 { "text/event-stream" } else { "application/json" };
+            let response = format!(
+                "HTTP/1.1 {status} Mock\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).await.expect(tr("écriture de la réponse", "response write"));
+            let _ = sock.shutdown().await;
+            request
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), exchange)
+            .await
+            .expect(tr("délai du faux fournisseur dépassé", "mock provider timed out"))
+    }
 }
 
 #[cfg(test)]

@@ -26,11 +26,20 @@ impl Engine {
     /// Fichier GGML pour Whisper, dossier ONNX pour Parakeet.
     fn load(path: &Path) -> Result<Self> {
         if path.extension().is_some_and(|ext| ext == "bin") {
-            let mut cfg = WhisperContextParameters::default();
-            cfg.use_gpu(cfg!(feature = "cuda")).flash_attn(cfg!(feature = "cuda"));
-            let ctx = WhisperContext::new_with_params(path, cfg)?;
             // WhisperState détient aussi le contexte. Ne pas recréer les buffers GPU à chaque phrase.
-            Ok(Self::Whisper(ctx.create_state()?))
+            let whisper = |gpu: bool| -> Result<WhisperState> {
+                let mut cfg = WhisperContextParameters::default();
+                cfg.use_gpu(gpu).flash_attn(gpu);
+                Ok(WhisperContext::new_with_params(path, cfg)?.create_state()?)
+            };
+            // Échec d'init GPU (mémoire, pilote) : repli CPU.
+            let state = if crate::cuda::available() {
+                whisper(true).or_else(|_| {
+                    crate::cuda::fallback();
+                    whisper(false)
+                })
+            } else { whisper(false) }?;
+            Ok(Self::Whisper(state))
         } else {
             let cfg = ExecutionConfig::new().with_environment(onnx()?);
             Ok(Self::Parakeet(Box::new(ParakeetTDT::from_pretrained(path, Some(cfg))?)))
@@ -48,7 +57,7 @@ impl Engine {
             }
             Self::Whisper(state) => {
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-                params.set_language(Some("fr"));
+                params.set_language(Some(crate::i18n::language().code()));
                 params.set_translate(false);
                 params.set_no_context(true);
                 params.set_no_timestamps(true);
@@ -169,38 +178,178 @@ fn drop_credit_sentences(text: &str) -> String {
 
 static MODEL: Mutex<Option<(&'static str, Engine)>> = Mutex::new(None);
 
-fn with_engine<T>(run: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
+fn with_engine<T>(requested: Option<&'static crate::models::Pack>, run: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
     let mut slot = MODEL.lock().expect("transcription");
-    let pack = crate::models::transcription_pack(&crate::config::get().audio.transcription)?;
+    let pack = match requested {
+        Some(p) => {
+            // La sélection a pu changer pendant l'attente de MODEL. Ne jamais
+            // déloger un moteur récent, ni résoudre « auto » une seconde fois.
+            anyhow::ensure!(matches!(status(p.id), Some(Load::Preparing | Load::Slow)), load_error());
+            p
+        }
+        None => crate::models::transcription_pack(&crate::config::get().audio.transcription)?,
+    };
     let id = pack.id;
     if slot.as_ref().is_none_or(|(current, _)| *current != id) {
         *slot = None; // libérer la mémoire du précédent avant de charger le suivant
-        let started = std::time::Instant::now();
         let path = if id.starts_with("whisper-") {
             crate::models::local_path(&pack.files[0])
         } else {
             crate::models::pack_dir(id)
         };
         let mut engine = Engine::load(&path)?;
-        // Premier calcul (allocation des buffers) hors conversation.
-        engine.transcribe(&[0.0002; 16000])?;
-        crate::note!("[transcription] {id} chargé en {} ms", started.elapsed().as_millis());
+        // Whisper sur CPU décode une fenêtre complète même sur une seconde de
+        // silence. Ne pas faire attendre la première vraie demande derrière ce calcul.
+        if !matches!(engine, Engine::Whisper(_)) || crate::cuda::available() {
+            engine.transcribe(&[0.0002; 16000])?;
+        }
         *slot = Some((id, engine));
     }
     run(&mut slot.as_mut().expect("moteur chargé").1)
 }
 
 pub fn warm() -> Result<()> {
-    with_engine(|_| Ok(()))
+    with_engine(None, |_| Ok(()))
 }
 
 pub fn transcribe(samples_16k: &[f32]) -> Result<String> {
-    with_engine(|engine| engine.transcribe(samples_16k))
+    with_engine(None, |engine| engine.transcribe(samples_16k))
+}
+
+/// Le bandeau et les réglages ne prennent jamais le verrou du moteur natif.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Load { Preparing, Slow, Loaded, Failed }
+
+struct Preparation {
+    id: &'static str,
+    started: std::time::Instant,
+    result: tokio::sync::oneshot::Receiver<bool>,
+    state: Load,
+}
+
+impl Preparation {
+    fn start(pack: &'static crate::models::Pack, load: impl FnOnce(&'static crate::models::Pack) -> Result<()> + Send + 'static) -> Self {
+        let (tx, result) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            if !tx.is_closed() { let _ = tx.send(load(pack).is_ok()); }
+        });
+        Self { id: pack.id, started: std::time::Instant::now(), result, state: Load::Preparing }
+    }
+
+    /// Un signal de lenteur n'annule pas un appel natif déjà en cours.
+    fn advance(&mut self, elapsed: std::time::Duration) -> Option<Load> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if matches!(self.state, Load::Loaded | Load::Failed) { return None; }
+        self.state = match self.result.try_recv() {
+            Ok(true) => Load::Loaded,
+            Ok(false) | Err(TryRecvError::Closed) => Load::Failed,
+            Err(TryRecvError::Empty) if self.state == Load::Preparing && elapsed.as_secs() >= 30 => Load::Slow,
+            _ => return None,
+        };
+        Some(self.state)
+    }
+}
+
+// Remplacer le récepteur écarte les résultats d'un choix précédent, même si
+// le chargement précédent est encore dans le code natif sous le verrou MODEL.
+static PREPARATION: Mutex<Option<Preparation>> = Mutex::new(None);
+
+pub(crate) fn prepare(pack: Option<&'static crate::models::Pack>) {
+    let mut current = PREPARATION.lock().expect("préparation");
+    if current.as_ref().is_some_and(|p| Some(p.id) == pack.map(|p| p.id) && p.state != Load::Failed) { return; }
+    *current = pack.map(|p| Preparation::start(p, |requested| with_engine(Some(requested), |_| Ok(()))));
+}
+
+pub(crate) fn status(id: &str) -> Option<Load> {
+    PREPARATION.lock().expect("préparation").as_ref().filter(|p| p.id == id).map(|p| p.state)
+}
+
+/// Les enregistrements interactifs utilisent uniquement le moteur préparé.
+/// Une vérification de fichier ou un transfert en cours ne doit pas provoquer
+/// le chargement d'un autre modèle au milieu d'une phrase.
+pub(crate) fn loaded() -> Option<&'static str> {
+    PREPARATION.lock().expect("préparation").as_ref().filter(|p| p.state == Load::Loaded).map(|p| p.id)
+}
+
+pub(crate) fn transcribe_loaded(samples: &[f32], stopped: impl Fn() -> bool) -> Result<String> {
+    // Ne pas faire la queue derrière un chargement potentiellement très long.
+    let requested = loaded().ok_or_else(|| anyhow::anyhow!(load_error()))?;
+    let mut slot = MODEL.lock().expect("transcription");
+    // Le tour a pu être annulé pendant qu'une autre transcription occupait le moteur.
+    if stopped() { return Ok(String::new()); }
+    let (id, engine) = slot.as_mut().ok_or_else(|| anyhow::anyhow!(load_error()))?;
+    anyhow::ensure!(*id == requested && loaded() == Some(*id) && !matches!(crate::models::state(id), crate::models::State::Failed(_) | crate::models::State::Missing), load_error());
+    engine.transcribe(samples)
+}
+
+pub(crate) fn advance() -> Option<(&'static str, Load, u128)> {
+    let mut current = PREPARATION.lock().expect("préparation");
+    let p = current.as_mut()?;
+    let elapsed = p.started.elapsed();
+    Some((p.id, p.advance(elapsed)?, elapsed.as_millis()))
+}
+
+pub(crate) fn load_error() -> &'static str {
+    crate::i18n::tr("Transcription indisponible. Vérifiez le lot dans Installation ou choisissez Parakeet, puis cliquez sur Appliquer.",
+                    "Speech recognition unavailable. Check the pack in Installation or select Parakeet, then click Apply.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_is_rejected_before_touching_an_unprepared_engine() {
+        // Aucun modèle chargé dans les tests synthétiques. Ne pas attendre le
+        // verrou de calcul ni lancer le décodeur si la préparation n'est pas finie.
+        assert_eq!(loaded(), None);
+        assert!(transcribe_loaded(&[0.2], || panic!("accessed native path")).is_err());
+    }
+
+    #[tokio::test]
+    async fn prepare_loads_the_exact_pack_it_reports() {
+        for id in ["whisper-large-v3-turbo-q5", "parakeet-int8"] {
+            let pack = crate::models::pack(id).unwrap();
+            let mut work = Preparation::start(pack, move |requested| {
+                assert!(std::ptr::eq(pack, requested));
+                Ok(())
+            });
+            assert_eq!(work.id, id);
+            assert!((&mut work.result).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_native_load_does_not_block_and_can_be_superseded() {
+        use std::time::Duration;
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut previous = Preparation::start(crate::models::pack("whisper-medium").unwrap(), move |_| {
+            wait.recv()?;
+            anyhow::bail!("late failure")
+        });
+        assert_eq!(previous.advance(Duration::ZERO), None);
+        assert_eq!(previous.advance(Duration::from_secs(30)), Some(Load::Slow));
+        assert_eq!(previous.advance(Duration::from_secs(31)), None);
+        let mut current = Preparation::start(crate::models::pack("parakeet-int8").unwrap(), |_| Ok(()));
+        drop(previous);
+        let _ = release.send(());
+        // La boucle réelle fait try_recv ; ici attendre seulement l'opération factice terminée.
+        let ok = (&mut current.result).await.unwrap();
+        assert!(ok);
+        assert_eq!(current.id, "parakeet-int8");
+    }
+
+    #[test]
+    fn delayed_native_load_reports_once_and_failure_can_be_retried() {
+        use std::time::{Duration, Instant};
+        for (result, expected) in [(Some(true), Load::Loaded), (Some(false), Load::Failed), (None, Load::Failed)] {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let mut p = Preparation { id: "whisper-medium", started: Instant::now(), result: receive, state: Load::Slow };
+            if let Some(ok) = result { send.send(ok).unwrap(); } else { drop(send); }
+            assert_eq!(p.advance(Duration::from_secs(40)), Some(expected));
+            assert_eq!(p.advance(Duration::from_secs(41)), None);
+        }
+    }
 
     /// Distance d'édition en mots, après minuscules et sans ponctuation.
     fn word_errors(expected: &str, heard: &str) -> (usize, usize) {

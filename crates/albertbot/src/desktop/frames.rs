@@ -19,6 +19,8 @@ pub struct FrameMeta {
     pub bounds: Rect,
     /// Fenêtre capturée, si la capture visait une fenêtre.
     pub window_id: Option<i64>,
+    /// Géométrie réelle au moment de la capture, avant rognage.
+    pub window_rect: Option<Rect>,
     /// Fenêtre au premier plan au moment de la capture.
     pub foreground_window_id: Option<i64>,
 }
@@ -51,6 +53,7 @@ mod tests {
             height: 640,
             bounds: Rect { x: -2000, y: 100, w: 2000, h: 1000 },
             window_id: None,
+            window_rect: None,
             foreground_window_id: None,
         };
         assert_eq!(to_physical(0.0, 0.0, &meta), (-2000, 100));

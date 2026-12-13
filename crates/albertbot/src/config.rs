@@ -1,6 +1,7 @@
 //! Configuration : `albertbot.toml` à la racine du projet (ou `ALBERTBOT_CONFIG`).
 //! Lue au démarrage, éditée par la fenêtre de réglages. Tout champ absent
 //! prend sa valeur par défaut, donc un fichier partiel ou vide est valide.
+use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::sync::{Arc, RwLock};
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
+    pub language: Language,
     pub brain: Brain,
     /// Fournisseurs OpenAI-compatibles, par nom. `brain.provider` choisit l'actif.
     pub providers: BTreeMap<String, Provider>,
@@ -74,11 +76,12 @@ impl Default for Subagents {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Notifications {
-    /// Interrupteur maître ; désactivé par défaut.
+    /// Notifications locales actives par défaut. Un choix enregistré prime.
     pub enabled: bool,
     /// Alertes des missions (sous-agents), groupées.
     pub missions: bool,
-    /// Rendez-vous de l'agenda, dix minutes avant, en lecture seule.
+    /// L’ancienne clé `agenda` était précochée : elle ne vaut pas accord pour une lecture MCP.
+    #[serde(rename = "agenda_opt_in")]
     pub agenda: bool,
     /// Bip discret à l'arrivée d'une notification, joué localement.
     pub sound: bool,
@@ -89,7 +92,7 @@ pub struct Notifications {
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { enabled: false, missions: true, agenda: true, sound: true, night_sound: false }
+        Self { enabled: true, missions: true, agenda: false, sound: true, night_sound: false }
     }
 }
 
@@ -191,8 +194,9 @@ pub struct Hud {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Agent {
-    /// Faux : l'agent n'a pas les outils de pilotage de l'écran (capture,
-    /// souris, clavier). Il garde les fichiers, le shell et les serveurs MCP.
+    /// Contrôle du PC sans confirmation par action. Ne jamais donner cet accès
+    /// à partir de `computer_use = true`, ancien défaut avec confirmations.
+    #[serde(rename = "computer_use_enabled")]
     pub computer_use: bool,
     pub max_tool_iters: u32,
     /// Pause entre deux actions d'un même computer_act.
@@ -202,6 +206,10 @@ pub struct Agent {
     pub focus_settle_ms: u64,
     /// Pause après chaque caractère tapé.
     pub type_delay_ms: u64,
+    /// Conservation locale facultative. Jamais de texte brut dans les mesures techniques.
+    pub keep_history: bool,
+    /// Nécessite aussi keep_history. Inclut les exports de diagnostic explicitement configurés.
+    pub keep_images: bool,
     /// Dossier où sauver chaque capture (diagnostic) ; vide = désactivé.
     pub dump_frames: String,
 }
@@ -212,15 +220,15 @@ pub struct Audio {
     pub preroll_s: f64,
     /// Petit son à l'appui et au relâchement d'une touche de déclenchement.
     pub cues: bool,
-    /// `auto` (large-v3, Large-v3 Q5, Large-v3 Turbo Q5, Medium, puis Parakeet) ou le lot de transcription
-    /// explicite de `models::TRANSCRIPTIONS`. Absent = `auto`.
+    /// `auto` (Parakeet en priorité sur CPU, Whisper sur CUDA) ou le lot de transcription
+    /// explicite de `models::transcriptions`. Absent = `auto`.
     pub transcription: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Files {
-    /// Dossiers où l'agent écrit, déplace, supprime et exécute sans confirmation.
+    /// Dossiers accessibles aux outils de fichiers, hors chemins protégés.
     /// Partout ailleurs, il demande une confirmation vocale.
     pub allowed_dirs: Vec<String>,
     /// `false` : aucune confirmation, l'agent agit partout comme l'utilisateur.
@@ -263,11 +271,13 @@ impl Default for Hud {
 impl Default for Agent {
     fn default() -> Self {
         Self {
-            computer_use: true,
+            computer_use: false,
             max_tool_iters: 24,
             action_gap_ms: 150,
             focus_settle_ms: 350,
             type_delay_ms: 8,
+            keep_history: false,
+            keep_images: false,
             dump_frames: String::new(),
         }
     }
@@ -292,6 +302,14 @@ impl Default for McpServer {
 }
 
 impl Config {
+    /// Seul Appliquer peut changer ces droits ou destinations. Recontrôler
+    /// aussi à la réception d’un rechargement différé : il peut être périmé.
+    pub fn same_protected_settings(&self, live: &Self) -> bool {
+        self.files == live.files && self.mcp == live.mcp && self.agent == live.agent
+            && self.providers == live.providers && self.brain == live.brain && self.voice == live.voice
+            && self.notifications == live.notifications && self.subagents == live.subagents
+    }
+
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut cfg: Config = toml::from_str(text)?;
         // Sans fournisseur dans le fichier : un modèle local, et ChatGPT par
@@ -309,23 +327,26 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Lit le fichier ; absent ou invalide = valeurs par défaut, avec l'erreur
-    /// renvoyée pour affichage.
-    pub fn load(path: &Path) -> (Self, Option<String>) {
-        let default = || Self::parse("").expect("config par défaut");
-        match std::fs::read_to_string(path) {
-            Ok(text) => match Self::parse(&text) {
-                Ok(cfg) => (cfg, None),
-                Err(e) => (default(), Some(format!("{} invalide : {e}", path.display()))),
-            },
-            Err(e) => (default(), Some(format!("{} illisible : {e}", path.display()))),
-        }
+    /// Seule l'absence du fichier autorise un premier démarrage avec les défauts.
+    /// Ne pas propager l'erreur TOML : elle peut citer une ligne contenant une clé.
+    pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
+            Err(_) => anyhow::bail!("Réglages illisibles. Vérifiez le fichier et les droits de lecture.\nCannot read settings. Check the file and read permissions."),
+        };
+        Self::parse(&text).map(Some).map_err(|e| {
+            let line = e.span().map(|s| 1 + text.bytes().take(s.start).filter(|b| *b == b'\n').count());
+            let at = line.map(|n| format!(" · ligne / line {n}")).unwrap_or_default();
+            anyhow::anyhow!("TOML invalide / Invalid TOML{at}")
+        })
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        // Le fichier a pu devenir invalide pendant que la fenêtre était ouverte.
+        Self::load(path)?;
         let text = toml::to_string_pretty(self)?;
-        std::fs::write(path, text)?;
-        Ok(())
+        crate::storage::save_bytes(path, text.as_bytes())
     }
 
     /// Fournisseur actif ; `None` si `brain.provider` ne désigne rien.
@@ -356,7 +377,7 @@ pub fn work_dir() -> PathBuf {
 }
 
 /// Dossier des skills : fiches de savoir-faire que le modèle lit à la demande.
-/// Toujours autorisé en lecture et en écriture.
+/// Lecture permise ; une modification requiert un accord.
 pub fn skills_dir() -> PathBuf {
     root().join("skills")
 }
@@ -368,22 +389,94 @@ pub fn path() -> PathBuf {
     }
 }
 
+/// Ne modifier que le champ racine, sans réécrire les commentaires, les
+/// sections inconnues ou les réglages en attente de la fenêtre.
+pub(crate) fn save_language(path: &Path, lang: Language, new_profile: bool) -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct Preference {
+        language: Option<toml::Spanned<Language>>,
+    }
+    let mut text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        // Une disparition ne doit pas transformer un profil existant en un
+        // TOML réduit à la langue, y compris si on vient de rouvrir les réglages.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && new_profile && !path.is_symlink()
+            && *get() == Config::parse("")? => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    // Ne jamais réécrire un fichier invalide ni reproduire son contenu dans l'erreur.
+    let pref: Preference = toml::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid TOML"))?;
+    let value = match lang { Language::Fr => "\"fr\"", Language::En => "\"en\"" };
+    if let Some(current) = pref.language {
+        text.replace_range(current.span(), value);
+    } else {
+        text.insert_str(0, &format!("language = {value}\n"));
+    }
+    anyhow::ensure!(Config::parse(&text).is_ok_and(|cfg| cfg.language == lang), "Invalid configuration");
+    crate::storage::save_bytes(path, text.as_bytes())
+}
+
 static CFG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 
-/// Charge la configuration du fichier. Renvoie l'erreur de lecture, s'il y en a une.
-pub fn init() -> Option<String> {
-    let (cfg, err) = Config::load(&path());
+// Portée limitée à la future de test : aucune mutation de CFG ni de l'environnement.
+#[cfg(test)]
+tokio::task_local!(pub(crate) static TEST_CONFIG: Arc<Config>);
+
+/// Lecture légère pour les libellés, sans reconstruire Config avant init().
+pub fn language() -> Language {
+    #[cfg(test)]
+    if let Ok(lang) = TEST_CONFIG.try_with(|cfg| cfg.language) { return lang; }
+    CFG.read().expect("config").as_ref().map_or(Language::default(), |cfg| cfg.language)
+}
+
+/// Premier lancement si le fichier n'existe pas. Une erreur laisse l'ancienne configuration intacte.
+pub fn init() -> anyhow::Result<bool> {
+    let (cfg, first_run) = startup_settings(&path())?;
     set(cfg);
-    err
+    Ok(first_run)
+}
+
+fn startup_settings(path: &Path) -> anyhow::Result<(Config, bool)> {
+    let cfg = Config::load(path).map_err(|e| anyhow::anyhow!(
+        "{e}\n\n{}\nCorrigez ou restaurez ce fichier puis réessayez.\nRepair or restore this file, then retry.", path.display()
+    ))?;
+    let first_run = cfg.is_none();
+    let cfg = cfg.unwrap_or_else(|| Config::parse("").expect("config par défaut"));
+    crate::storage::check_writable(path).map_err(|_| anyhow::anyhow!(
+        "{}\n\nÉcriture impossible. Fermez les éditeurs qui utilisent ce fichier. Vérifiez les droits, l’espace libre et le mode lecture seule. Déplacez au besoin le dossier AlbertBot dans Documents.\nCannot save settings. Close any editors using this file. Check permissions, free space and read-only flags. If needed, move the AlbertBot folder to Documents.", path.display()
+    ))?;
+    Ok((cfg, first_run))
+}
+
+/// Modifier uniquement la langue, dans la section critique de l’écriture.
+/// Ne pas remettre d’anciens droits entre la lecture et l’application.
+fn change_language(store: &RwLock<Option<Arc<Config>>>, lang: Language) -> Config {
+    let mut slot = store.write().expect("config");
+    let cfg = Arc::make_mut(slot.as_mut().expect("config initialisée"));
+    cfg.language = lang;
+    cfg.clone()
+}
+
+pub(crate) fn set_language(lang: Language) -> Config {
+    let live = change_language(&CFG, lang);
+    crate::hud::refresh_language();
+    live
 }
 
 /// Remplace la configuration du processus (réglages appliqués à chaud).
-pub fn set(cfg: Config) {
-    *CFG.write().expect("config") = Some(Arc::new(cfg));
+pub fn set(cfg: Config) -> Arc<Config> {
+    let cfg = Arc::new(cfg);
+    let previous = CFG.write().expect("config").replace(cfg.clone());
+    if previous.is_some_and(|c| c.language != cfg.language) {
+        crate::hud::refresh_language();
+    }
+    cfg
 }
 
 /// Configuration courante. Avant `init` (tests), valeurs par défaut.
 pub fn get() -> Arc<Config> {
+    #[cfg(test)]
+    if let Ok(cfg) = TEST_CONFIG.try_with(Arc::clone) { return cfg; }
     if let Some(cfg) = CFG.read().expect("config").as_ref() {
         return cfg.clone();
     }
@@ -393,6 +486,170 @@ pub fn get() -> Arc<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_language_cannot_restore_revoked_permissions() {
+        let mut initial = Config::parse("").unwrap();
+        initial.agent.computer_use = true;
+        let old = Arc::new(initial);
+        let store = RwLock::new(Some(old.clone()));
+        let mut revoked = (*old).clone();
+        revoked.agent.computer_use = false;
+        revoked.notifications.enabled = false;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for lang in [Language::En, Language::Fr].into_iter().cycle().take(100) {
+                    change_language(&store, lang);
+                }
+            });
+            *store.write().unwrap() = Some(Arc::new(revoked.clone()));
+        });
+        let latest = change_language(&store, Language::En);
+        assert_eq!(latest.language, Language::En);
+        assert!(latest.same_protected_settings(&revoked));
+        assert!(old.agent.computer_use && !latest.agent.computer_use);
+    }
+
+    #[test]
+    fn switching_language_preserves_other_settings_and_refuses_invalid_files() {
+        let path = std::env::temp_dir().join(format!("albert-lang-{}-{}.toml", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        assert_eq!(Config::parse("").unwrap().language, Language::Fr);
+        save_language(&path, Language::En, true).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(save_language(&path, Language::Fr, false).is_err());
+        assert!(!path.exists());
+        save_language(&path, Language::En, true).unwrap();
+        assert_eq!(Config::load(&path).unwrap().unwrap().language, Language::En);
+        let other = "# notes\r\n[custom]\r\nlanguage = 'es'\r\n";
+        let original = format!("language = 'fr' # préférence\r\n{other}");
+        std::fs::write(&path, &original).unwrap();
+        for lang in [Language::En, Language::Fr] {
+            save_language(&path, lang, false).unwrap();
+            assert_eq!(Config::load(&path).unwrap().unwrap().language, lang);
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.ends_with(&format!(" # préférence\r\n{other}")));
+        }
+        std::fs::write(&path, "[broken").unwrap();
+        assert!(save_language(&path, Language::En, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn retry_settings_language_never_replaces_a_missing_profile_with_defaults() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("ab-cfg-missing-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("albertbot.toml");
+        let backup = dir.join("backup.toml");
+        let initial = "# SENTINEL_PRIVATE\n[notifications]\nenabled = false\n";
+        fs::write(&path, initial).unwrap();
+        let (live, first) = startup_settings(&path).unwrap();
+        assert!(!first && !live.notifications.enabled);
+        fs::rename(&path, &backup).unwrap();
+        // Réouverture de la fenêtre après la disparition : aucun fichier sur
+        // disque, mais les préférences de la session ne sont pas celles d’origine.
+        let result = TEST_CONFIG.sync_scope(live.clone().into(), || save_language(&path, Language::En, true));
+        let recreated = path.exists();
+        let backup_bytes = fs::read_to_string(&backup).unwrap();
+        if !recreated {
+            fs::rename(&backup, &path).unwrap();
+            TEST_CONFIG.sync_scope(live.into(), || save_language(&path, Language::En, false)).unwrap();
+            let (reloaded, _) = startup_settings(&path).unwrap();
+            assert_eq!(reloaded.language, Language::En);
+            assert!(!reloaded.notifications.enabled);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(backup_bytes, initial);
+        assert!(result.is_err() && !recreated, "language switch recreated a partial profile");
+    }
+
+    #[test]
+    fn retry_settings_detects_a_readable_file_that_cannot_be_replaced() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = std::env::temp_dir().join(format!("ab-cfg-lock-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("albertbot.toml");
+        let initial = "# SENTINEL_PRIVATE\nlanguage = 'en'\n";
+        fs::write(&path, initial).unwrap();
+        // Un éditeur autorise la lecture mais pas le remplacement atomique.
+        let lock = fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(&path).unwrap();
+        let readable = Config::load(&path).unwrap().unwrap().language;
+        let blocked = startup_settings(&path);
+        let save_failed = save_language(&path, Language::Fr, false).is_err();
+        let original = fs::read_to_string(&path).unwrap();
+        let entries = fs::read_dir(&dir).unwrap().count();
+        drop(lock);
+        let (cfg, first) = startup_settings(&path).unwrap();
+        save_language(&path, Language::Fr, false).unwrap();
+        let (corrected, _) = startup_settings(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(readable, Language::En);
+        assert!(save_failed && original == initial && entries == 1, "replacement not blocked or temporary file left behind");
+        let error = blocked.err().expect("startup accepted an unreplaceable settings file").to_string();
+        assert!(!error.contains("SENTINEL_PRIVATE"));
+        assert!(error.contains("Écriture impossible") && error.contains("Cannot save settings"));
+        assert!(error.contains("Fermez les éditeurs") && error.contains("Close any editors"));
+        assert!(!first && cfg.language == Language::En && corrected.language == Language::Fr);
+    }
+
+    #[test]
+    fn retry_settings_recovers_from_invalid_unreadable_and_read_only_files() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!("ab-cfg-retry-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("réglages hors ligne.toml");
+        let (defaults, first) = startup_settings(&path).unwrap();
+        assert!(first && defaults.language == Language::Fr && !path.exists());
+        let invalid = "# privé\nlanguage = 'SENTINEL_PRIVATE'";
+        fs::write(&path, invalid).unwrap();
+        let err = startup_settings(&path).unwrap_err().to_string();
+        assert!(err.contains("line 2") && !err.contains("SENTINEL_PRIVATE"));
+        assert!(save_language(&path, Language::En, false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        let valid = "language = 'en'\n# SENTINEL_PRIVATE";
+        fs::write(&path, valid).unwrap();
+        let lock = fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        let err = startup_settings(&path).unwrap_err().to_string();
+        drop(lock);
+        assert!(err.contains("Réglages illisibles") && err.contains("Cannot read settings"));
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).unwrap();
+        let blocked = startup_settings(&path);
+        fs::set_permissions(&path, original).unwrap();
+        let err = blocked.unwrap_err().to_string();
+        assert!(err.contains("lecture seule") && err.contains("read-only") && !err.contains("SENTINEL_PRIVATE"));
+        let (cfg, first) = startup_settings(&path).unwrap();
+        assert!(!first && cfg.language == Language::En);
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn portable_settings_distinguish_missing_invalid_and_unwritable() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("albert-init-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        let path = dir.join("albertbot.toml");
+        assert!(Config::load(&path).unwrap().is_none());
+        crate::storage::check_writable(&path).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(Config::load(&dir).is_err());
+        let invalid = "# réglages\nlanguage = 'SENTINEL_PRIVATE'";
+        fs::write(&path, invalid).unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(!format!("{err:#}").contains("SENTINEL_PRIVATE"));
+        assert!(err.to_string().contains("line 2"));
+        assert!(Config::default().save(&path).is_err());
+        assert!(crate::storage::check_writable(&path.join("nested.toml")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        fs::write(&path, "language = 'en'").unwrap();
+        assert_eq!(Config::load(&path).unwrap().unwrap().language, Language::En);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn empty_file_gives_usable_defaults() {
@@ -459,15 +716,57 @@ mod tests {
     }
 
     #[test]
-    fn notifications_are_off_by_default_and_round_trip() {
-        let c = Config::parse("").unwrap();
-        assert_eq!(c.notifications, Notifications { enabled: false, missions: true, agenda: true, sound: true, night_sound: false });
-        // Section partielle : les champs absents gardent leur valeur par défaut.
-        let c = Config::parse("[notifications]\nenabled = true\nsound = false\n").unwrap();
-        assert_eq!(c.notifications, Notifications { enabled: true, missions: true, agenda: true, sound: false, night_sound: false });
-        let text = toml::to_string_pretty(&c).unwrap();
-        assert!(text.contains("[notifications]"));
-        assert_eq!(Config::parse(&text).unwrap(), c);
+    fn local_notifications_default_on_and_calendar_requires_opt_in() {
+        let local = Notifications { enabled: true, missions: true, agenda: false, sound: true, night_sound: false };
+        assert_eq!(Config::parse("").unwrap().notifications, local);
+        assert_eq!(Config::parse("[notifications]\nsound = false").unwrap().notifications,
+            Notifications { sound: false, ..local.clone() });
+        // L’ancien modèle de fichier précochait agenda, même notifications coupées.
+        for enabled in [false, true] {
+            let old = Config::parse(&format!("[notifications]\nenabled = {enabled}\nagenda = true")).unwrap();
+            assert_eq!(old.notifications, Notifications { enabled, ..local.clone() });
+            assert_eq!(Config::parse(&toml::to_string(&old).unwrap()).unwrap(), old);
+        }
+        let mut cfg = Config::parse("").unwrap();
+        cfg.notifications.agenda = true;
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(saved.contains("agenda_opt_in = true"));
+        assert_eq!(Config::parse(&saved).unwrap(), cfg);
+    }
+
+    #[test]
+    fn deferred_reloads_cannot_grant_or_restore_computer_use() {
+        let mut live = Config::parse("").unwrap();
+        let mut old = live.clone();
+        old.audio.cues = !live.audio.cues;
+        assert!(old.same_protected_settings(&live));
+        old.agent.computer_use = true;
+        assert!(!old.same_protected_settings(&live));
+        live.agent.computer_use = true;
+        assert!(old.same_protected_settings(&live));
+        live.agent.computer_use = false;
+        assert!(!old.same_protected_settings(&live));
+        old.agent.computer_use = false;
+        old.notifications.agenda = true;
+        assert!(!old.same_protected_settings(&live));
+    }
+
+    #[test]
+    fn computer_use_requires_a_new_explicit_choice() {
+        for old in ["", "[agent]\ncomputer_use = true", "[agent]\ncomputer_use = false"] {
+            let cfg = Config::parse(old).unwrap();
+            assert!(!cfg.agent.computer_use);
+            let saved = toml::to_string(&cfg).unwrap();
+            assert!(!saved.contains("computer_use ="));
+            assert!(!Config::parse(&saved).unwrap().agent.computer_use);
+        }
+        let mut cfg = Config::parse("").unwrap();
+        cfg.agent.computer_use = true;
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(saved.contains("computer_use_enabled = true"));
+        assert_eq!(Config::parse(&saved).unwrap(), cfg);
+        cfg.agent.computer_use = false;
+        assert!(!Config::parse(&toml::to_string(&cfg).unwrap()).unwrap().agent.computer_use);
     }
 
     #[test]

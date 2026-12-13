@@ -1,0 +1,74 @@
+# AlbertBot · Essai privé sur Windows x64 / Private Windows x64 test
+
+NON TESTÉ / NOT TESTED. Un dossier préparé ne prouve pas le démarrage. / A prepared folder is not proof of startup.
+
+## Français
+
+1. Un seul exécutable, deux environnements : d’abord un Windows x64 vierge sans NVIDIA (repli CPU attendu), puis un système NVIDIA compatible. Utilisez chaque fois un compte standard jetable, sans outils de développement, ancienne installation, clé personnelle, session Codex ni variable ALBERTBOT_ROOT ou ALBERTBOT_CONFIG. Aucun partage ni publication.
+2. Sur le poste de construction, `.\release.ps1 -Trial` produit l’unique dossier AlbertBot-Auto et son relevé `CONTROLE.txt`. Copiez ce dossier neuf, intact, sur un disque local inscriptible, hors synchronisation, hors Program Files et hors de tout dossier nommé target. Gardez espeak-ng-data à côté de l’exécutable. Vérifiez la copie comme indiqué ci-dessous. Ne recopiez jamais un dossier déjà lancé.
+3. Branchez micro et casque. Ouvrez albertbot.exe sans élévation. Si Windows bloque le lancement (SmartScreen, DLL, point d’entrée), ne contournez pas l’alerte. Notez le blocage et le code ou la DLL, sans chemin. DirectML et Visual C++ x64 sont requis. Le GPU est facultatif (voir CUDA ci-dessous). Ne téléchargez pas de DLL isolée. Toute correction ouvre une nouvelle tentative, sans effacer le premier échec.
+4. Dans les réglages, choisissez Français. Dans Installation, cliquez sur « Tout installer : transcription et Kokoro ». Attendez « Installé » pour les deux lots. Avant la première demande, vérifiez aussi « Chargé » dans Transcription. Source : Hugging Face. Cliquez sur « Tester » à la ligne Voix. Il faut entendre une phrase en français.
+5. Dans Modèle, choisissez un serveur local de test déjà disponible ou un fournisseur de test autorisé dans « Ajout rapide ». Aucun serveur de langage n’est inclus. L’abonnement ChatGPT nécessite une session Codex existante. Vérifiez l’adresse, puis, si nécessaire, cliquez sur « Enregistrer la clé » avec une clé de test. Utilisez « Lister les modèles » pour choisir le modèle ou saisissez son identifiant. Cliquez sur « Utiliser ce fournisseur » s’il n’est pas actif. Sans fournisseur autorisé, notez « bloqué ».
+6. Dans Touches, vérifiez le mode agent. Sans bouton latéral, cliquez sur « Enregistrer une combinaison », maintenez une touche ou combinaison disponible, puis relâchez. Ne choisissez pas Échap. Cliquez sur « Appliquer » et attendez la fin du rechargement. Si l’enregistrement est indisponible, appliquez d’abord le modèle, puis revenez dans Touches.
+7. Maintenez la touche de parole, demandez « Combien font sept plus cinq ? », relâchez. Il faut entendre douze en français. Demandez de compter jusqu’à trente. Interrompez avec Échap, puis demandez « Combien font deux plus trois ? ». Il faut entendre cinq, sans reprise du compte.
+8. Passez à English sans redémarrage. Répétez les trois demandes en anglais. Quittez complètement puis relancez : l’anglais doit rester sélectionné. Revenez en français sans redémarrage et vérifiez la voix. Un modèle listé, un aperçu vocal ou du texte à l’écran ne prouvent pas une réponse vocale complète.
+
+## English
+
+1. One executable, two environments: first clean Windows x64 without NVIDIA (CPU fallback expected), then a compatible NVIDIA system. Each time, use a disposable standard account without development tools, a previous installation, personal keys, a Codex session or ALBERTBOT_ROOT or ALBERTBOT_CONFIG overrides. Do not share or publish the build.
+2. On the build PC, `.\release.ps1 -Trial` creates the single AlbertBot-Auto folder and its `CONTROLE.txt` record. Copy this fresh, intact folder to a writable local drive outside synced folders, Program Files and any folder named target. Keep espeak-ng-data next to the executable. Check the copy as described below. Never copy a used folder.
+3. Connect a microphone and headphones. Open albertbot.exe without admin rights. If Windows blocks startup (SmartScreen, DLL, entry point), do not bypass the warning. Record the block and the code or DLL, without a path. DirectML and the x64 Visual C++ runtime are required. The GPU is optional (see CUDA below). Do not download individual DLLs. Record any fix as a new attempt. Keep the first failure on record.
+4. In Settings, choose English. In Installation, click “Install all: transcription and Kokoro”. Wait for both packs to say “Installed”. Before the first request, also check for “Loaded” under Transcription. Source: Hugging Face. Click “Test” on the Voice row. You must hear an English sentence.
+5. In Model, choose an available local test server or an authorized test provider under “Quick add”. No language server is included. The ChatGPT subscription requires an existing Codex session. Check the address, then use “Save key” with a test key if needed. Use “List models” to pick a model or enter its ID. Click “Use this provider” if not active. Without an authorized provider, record “blocked”.
+6. Check agent mode on the Shortcuts page. If your mouse has no side button, click “Record a combination”, hold an available key or combination, then release. Do not choose Esc. Click “Apply” and wait for the reload to finish. If recording is unavailable, apply the model first, then return to Shortcuts.
+7. Hold the talk key, ask “What is seven plus five?” and release. You must hear twelve in English. Ask AlbertBot to count to thirty. Interrupt with Esc, then ask “What is two plus three?” You must hear five without the count resuming.
+8. Switch to Français without restarting and repeat all three requests in French. Quit completely and relaunch: French must still be selected. Switch back to English without restarting and check the voice. A listed model, preview or on-screen text is not an end-to-end voice response.
+
+## Contrôle avant lancement / Check before starting
+
+En PowerShell 64 bits, depuis le **dossier parent**, placez le script de confiance `controle-essai.ps1` à côté du dossier copié, jamais dedans. Remplacez les 64 zéros par le SHA-256 de `SHA256SUMS.txt` lu dans `CONTROLE.txt` sur le poste de construction. Ne prenez pas l’empreinte sur la copie.
+
+Use 64-bit PowerShell in the **parent folder**. Put the trusted `controle-essai.ps1` script next to the copied folder, never inside. Replace the 64 zeros with the SHA-256 of `SHA256SUMS.txt` from `CONTROLE.txt` on the build PC. Do not take the hash from the copy.
+
+```powershell
+.\controle-essai.ps1 -Dossier .\AlbertBot-Auto -Manifeste '0000000000000000000000000000000000000000000000000000000000000000'
+```
+
+Exigez `OK Auto` et comparez l’empreinte affichée de `albertbot.exe` au même relevé externe : elle doit être identique sur les deux environnements. Le script contrôle aussi les données vocales et refuse les ajouts. En cas de blocage, de référence absente ou d’écart, arrêtez-vous sans contourner la protection. Le contrôle ne prouve ni l’identité de l’éditeur ni le démarrage. Pour relever la version de DirectML, si disponible :
+
+Require `OK Auto`. Compare the reported `albertbot.exe` hash with the same external record: it must match on both environments. The script also checks the voice data and rejects extra files. Stop on a blocked script, missing reference or mismatch. Do not bypass protections. This does not verify publisher identity or startup. To record the DirectML version, if available:
+
+```powershell
+(Get-Item -LiteralPath "$env:WINDIR\System32\DirectML.dll" -ErrorAction SilentlyContinue).VersionInfo.FileVersion
+```
+
+**CUDA 13.** Le runtime CUDA est lié statiquement. cuBLAS 13 n’est pas dans le dossier : l’application le cherche à côté de l’exécutable, puis dans `%CUDA_PATH%\bin\x64` ou `%CUDA_PATH%\bin`. Il faut aussi un GPU NVIDIA 0 de capacité de calcul ≥ 7.5 et un pilote compatible. Sinon, l’application se replie sur le CPU : ce n’est pas un échec de démarrage. Préférez une installation CUDA 13 existante ; une DLL ajoutée à côté de l’exécutable fait échouer les contrôles suivants et se note comme prérequis ajouté. « Tout installer » utilise Parakeet sur CPU. Pour l’essai GPU, installez aussi Whisper Large-v3 Turbo Q5, sélectionnez-le dans Transcription, appliquez et répétez les demandes. Notez séparément la **demande GPU** (réglage, libellé) et la **preuve matérielle** (activité observée du GPU pour albertbot.exe pendant la transcription). Sans preuve, écrivez « CUDA non vérifié ».
+
+**CUDA 13.** The CUDA runtime is statically linked. cuBLAS 13 is not in the folder: the app looks next to the executable, then in `%CUDA_PATH%\bin\x64` or `%CUDA_PATH%\bin`. It also needs NVIDIA GPU 0 with compute capability ≥ 7.5 and a compatible driver. Otherwise the app falls back to the CPU: this is not a startup failure. Prefer an existing CUDA 13 installation; a DLL added next to the executable makes later checks fail and counts as an added prerequisite. “Install all” uses Parakeet on the CPU. For the GPU test, also install Whisper Large-v3 Turbo Q5, select it under Transcription, apply and repeat the requests. Record the **GPU request** (setting, label) separately from **hardware evidence** (observed GPU activity for albertbot.exe during speech recognition). Without evidence, record “CUDA not verified”.
+
+## Fiche à remplir séparément / Record separately
+
+Une fiche par machine et tentative. Ne pas noter de noms, chemins, clés, adresses, texte privé ni données audio. / One record per machine and attempt. Exclude names, paths, keys, addresses, private text and audio data.
+
+Date UTC : ____   Windows x64 (build) : ____   Environnement / Environment (sans/with NVIDIA) : ____
+SHA-256 albertbot.exe : ____   Tentative / Attempt : ____
+SHA-256 SHA256SUMS.txt : ____   Concordance / Match : ____
+Compte standard et profil neuf / Fresh standard profile : ____
+GPU 0 et capacité / GPU 0 and compute capability : ____   cuBLAS 13 (source) : ____
+DirectML (version ou absent / version or missing) : ____
+Prérequis ajoutés / Added prerequisites : ____
+Transcription / Speech recognition : ____   Demande GPU / GPU request : ____   Preuve matérielle / Hardware evidence : ____
+Modèle de test et voix / Test model and voices : ____
+
+Pour chaque ligne : non testé, réussi, échec ou bloqué + référence anonymisée.
+For each row: not tested, pass, fail or blocked + anonymized evidence ID.
+
+Démarrage / Startup : ____
+Installation et voix / Installation and voice preview : ____
+Modèle actif + touche de parole / Active model + talk key : ____
+Première réponse audible FR / First audible FR answer : ____
+Première réponse audible EN / First audible EN answer : ____
+Interruption + demande suivante FR / Interrupt + next request FR : ____
+Interruption + demande suivante EN / Interrupt + next request EN : ____
+Langue à chaud, relance et retour / Live switch, restart and switch back : ____
+Erreur ou prérequis manquant / Error code or missing prerequisite : ____

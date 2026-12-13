@@ -58,6 +58,7 @@ fn strips(w: i32, h: i32) -> [(i32, i32, i32, i32); 4] {
     ]
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Overlay {
     thread_id: Arc<AtomicU32>,
 }
@@ -188,7 +189,7 @@ struct Layer {
     id: isize,
     /// Une de nos fenêtres à garder au-dessus.
     ours: bool,
-    /// Visible, non réduite, d'un autre processus : elle peut nous cacher.
+    /// Visible, non réduite, susceptible de cacher la fenêtre contrôlée.
     blocks: bool,
     rect: (i32, i32, i32, i32), // gauche, haut, droite, bas
 }
@@ -320,27 +321,69 @@ pub(crate) fn raise(ours: &[HWND]) {
 /// Parcourt la pile depuis le haut jusqu'à nos fenêtres (rapide : elles sont
 /// près du sommet) et renvoie la première fenêtre étrangère qui les recouvre.
 fn blocker_above(ours: &[HWND]) -> Option<isize> {
+    first_blocker(&window_stack(ours, false))
+}
+
+/// Une question ne peut pas être acceptée si sa fenêtre manque dans la pile
+/// ou si une autre, y compris les réglages, en masque une partie.
+pub(crate) fn unobscured(hwnd: HWND) -> bool {
+    prompt_clear(&window_stack(&[hwnd], true), cloaked)
+}
+
+/// Pour une image de la fenêtre active, seul le HUD exclu des captures
+/// peut recouvrir la cible. Aucune exception pour les confirmations.
+pub(crate) fn clear_for_capture(id: i64) -> bool {
+    let mut stack = window_stack(&[HWND(id as *mut _)], true);
+    stack.retain(|l| !crate::hud::is_hud(l.id));
+    prompt_clear(&stack, cloaked)
+}
+
+/// Une fenêtre peut conserver WS_VISIBLE tout en étant masquée par le compositeur.
+fn cloaked(id: isize) -> Option<bool> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut mask = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            HWND(id as *mut _), DWMWA_CLOAKED, std::ptr::from_mut(&mut mask).cast(), size_of::<u32>() as u32,
+        ).ok()?;
+    }
+    Some(mask != 0)
+}
+
+fn prompt_clear(stack: &[Layer], cloaked: impl Fn(isize) -> Option<bool>) -> bool {
+    let Some((prompt, above)) = stack.split_last() else { return false };
+    // En cas d’incertitude, refuser. Interroger le DWM seulement pour le HUD
+    // et les fenêtres qui pourraient vraiment couvrir la question.
+    prompt.ours && prompt.rect.0 < prompt.rect.2 && prompt.rect.1 < prompt.rect.3
+        && cloaked(prompt.id) == Some(false)
+        && !above.iter().any(|l| l.blocks && overlaps(l.rect, prompt.rect) && cloaked(l.id) != Some(true))
+}
+
+fn window_stack(ours: &[HWND], for_prompt: bool) -> Vec<Layer> {
     unsafe {
         let pid = GetCurrentProcessId();
         let mut stack = Vec::new();
         let mut left = ours.len();
         let mut next = GetTopWindow(None).ok();
-        while let Some(h) = next {
-            if left == 0 || stack.len() >= 2048 {
-                break;
-            }
+        // Borner les HWND visités, même si la pile change et qu’aucune
+        // fenêtre ne passe les filtres de visibilité.
+        for _ in 0..2048 {
+            let Some(h) = next else { break };
+            if left == 0 { break; }
             let is_ours = ours.contains(&h);
             left -= is_ours as usize;
             let mut owner = 0u32;
             GetWindowThreadProcessId(h, Some(&mut owner as *mut u32));
-            let blocks = !is_ours && owner != pid && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool();
+            let blocks = !is_ours && (for_prompt || owner != pid) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool();
             let mut r = RECT::default();
             if (is_ours || blocks) && GetWindowRect(h, &mut r).is_ok() {
                 stack.push(Layer { id: h.0 as isize, ours: is_ours, blocks, rect: (r.left, r.top, r.right, r.bottom) });
+            } else if for_prompt && (is_ours || blocks) {
+                return Vec::new();
             }
             next = GetWindow(h, GW_HWNDNEXT).ok();
         }
-        first_blocker(&stack)
+        stack
     }
 }
 
@@ -456,6 +499,31 @@ mod tests {
         // Entre deux de nos fenêtres : bloque celle du dessous.
         let s = [layer(8, true, false, (0, 0, 10, 10)), layer(2, false, true, hud), layer(9, true, false, hud)];
         assert_eq!(first_blocker(&s), Some(2));
+    }
+
+    #[test]
+    fn a_missing_or_partly_covered_prompt_cannot_be_approved() {
+        let prompt_clear = |stack: &[Layer]| super::prompt_clear(stack, |_| Some(false));
+        let prompt = layer(9, true, false, (0, 0, 420, 196));
+        assert!(prompt_clear(&[prompt]));
+        assert!(prompt_clear(&[layer(1, false, true, (420, 0, 520, 200)), prompt]));
+        assert!(!prompt_clear(&[layer(1, false, true, (419, 0, 520, 200)), prompt]));
+        assert!(!prompt_clear(&[]));
+        assert!(!prompt_clear(&[layer(1, false, true, (420, 0, 520, 200))]));
+        assert!(!prompt_clear(&[layer(9, true, false, (0, 0, 0, 0))]));
+    }
+
+    #[test]
+    fn prompt_requires_an_uncloaked_hud_and_no_uncertain_cover() {
+        let prompt = layer(9, true, false, (0, 0, 420, 196));
+        let other = layer(1, false, true, (419, 0, 620, 200));
+        assert!(!prompt_clear(&[prompt], |_| Some(true)));
+        assert!(!prompt_clear(&[prompt], |_| None));
+        for (cover, accepted) in [(Some(true), true), (Some(false), false), (None, false)] {
+            assert_eq!(prompt_clear(&[other, prompt], |id| if id == 9 { Some(false) } else { cover }), accepted);
+        }
+        let away = layer(1, false, true, (420, 0, 620, 200));
+        assert!(prompt_clear(&[away, prompt], |id| { assert_eq!(id, 9); Some(false) }));
     }
 
     #[test]

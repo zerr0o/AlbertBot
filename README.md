@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Parlez. Il agit.</b><br>
-  Un assistant vocal de bureau, local et rapide, dans un seul exécutable.
+  Un assistant vocal de bureau pour Windows, en français et en anglais.
 </p>
 
 <p align="center">
@@ -17,15 +17,23 @@
 
 ## En trois gestes
 
-1. Téléchargez [`albertbot.exe`](https://github.com/zerr0o/AlbertBot/releases/latest) et posez-le dans un dossier.
-2. Lancez-le. Il télécharge sa transcription et sa voix.
-3. Maintenez une touche, parlez, relâchez.
+1. Pour les essais privés, copiez le dossier **AlbertBot-Auto** complet, avec `espeak-ng-data`, dans un dossier accessible en écriture.
+2. Lancez AlbertBot, choisissez **Français / English** puis installez la transcription et une voix. Testez la voix et configurez le modèle de langage.
+3. Maintenez la touche de parole, parlez, puis relâchez-la.
+
+[Guide de premier lancement et dépannage · First run and troubleshooting](docs/premier-lancement.md)
+
+[Un seul PC NVIDIA · One NVIDIA PC](docs/essai-nvidia.md) : vérifier une copie neuve avant lancement. / Check a fresh copy before starting.
+
+[Mesures privées Windows · Private Windows measurements](docs/mesures-windows.md) : le délai de mise en file et le premier signal transmis au pilote ne prouvent pas le délai audible. / Neither queue time nor delivery to the audio callback proves audible latency.
+
+[Réglages au clavier · Keyboard settings](docs/reglages-windows.md) : **Tab** et **Maj+Tab** pour naviguer, **F6** pour changer de zone, **Entrée** ou **Espace** pour activer un bouton. / Use **Tab** and **Shift+Tab** to move, **F6** to switch panes and **Enter** or **Space** to activate a button.
 
 ## Ce qu'il sait faire
 
 | | |
 |---|---|
-| **Écouter** | Parakeet sur le processeur ou Whisper Medium, Large-v3, Large-v3 Q5 et Large-v3 Turbo Q5 sur GPU NVIDIA (version CUDA) |
+| **Écouter** | Parakeet sur CPU ; Whisper Medium, Large-v3, Large-v3 Q5 et Large-v3 Turbo Q5 sur CPU ou avec détection automatique de CUDA |
 | **Répondre** | Trois voix locales : Piper, Kokoro, Supertonic 3 |
 | **Agir** | Fichiers, PowerShell, pilotage de l'écran, serveurs MCP |
 | **Déléguer** | Des sous-agents développent en arrière-plan et rendent compte |
@@ -49,9 +57,39 @@ Ou votre abonnement ChatGPT, par la connexion de Codex.
 
 Touches et combinaisons se règlent depuis l'icône de la zone de notification, comme tout le reste.
 
+## Regarde ça / Look at this · 0.5
+
+Avec **Contrôle du PC** activé, sélectionnez du texte dans une autre application. Maintenez la touche de parole et dites « **Regarde ça : reformule ce passage** ». La sélection doit être accessible à Windows et ne pas dépasser 4 000 caractères. AlbertBot ne lit pas le presse-papiers. Sans sélection lisible, il n’envoie pas d’image à sa place. Pour montrer une erreur à un modèle qui accepte les images, dites explicitement « **Regarde cette fenêtre : explique l’erreur** ». Gardez la fenêtre active, dégagée et sur un seul écran.
+
+Le bandeau indique le fournisseur et, le cas échéant, le service vocal. La sélection ou la zone cliente de la fenêtre est envoyée au modèle. Cette analyse ne lance aucun outil et n’est pas ajoutée à l’historique local. Les services distants ont leurs propres conditions de conservation. Ne montrez pas de secrets. `Échap` arrête la demande, sans retirer les données déjà envoyées.
+
+With **Computer use** on, select text in another app and hold the talk key. Say “**Look at this: rewrite this passage**” for one accessible selection of up to 4,000 characters, or “**Look at this window: explain the error**” for a vision model. Keep the window in focus, unobstructed and on one display. No clipboard access or automatic image fallback. The overlay names the destinations. The selected text or window content goes to the model. No tools or local history for this analysis. Remote services may retain data. Hide sensitive information. Esc cannot recall data already sent.
+
+## Ce que vous autorisez / What you approve
+
+**Français.** Lisez l’action et sa cible dans le bandeau avant de répondre avec la touche agent. Un « oui » vaut **une fois**, pour l’opération affichée. Un déplacement indique les deux chemins. Une lecture n’autorise pas une suppression. Un « non », une réponse ambiguë, le silence ou l’expiration (45 s) arrêtent la suite de la demande. `Échap` annule le tour. Une réponse tardive ne s’applique jamais à une autre question. Les opérations déjà terminées ne sont pas annulées.
+
+**Contrôle du PC.** Dans **Réglages → Comportement → Contrôle du PC**, activez l’interrupteur puis cliquez sur **Appliquer**. Seul l’agent principal peut alors lister, attendre ou activer des fenêtres, voir l’écran, cliquer et taper **sans accord par action**. Le modèle sélectionné reçoit les titres et les captures, même si vous n’enregistrez pas l’historique. Fermez les contenus privés. Les dossiers autorisés ne limitent pas les actions possibles dans les applications ouvertes. `Échap` arrête la demande, sans annuler les effets déjà produits. Désactivez puis appliquez pour retirer l’accès aux outils du bureau. La dictée et les autres permissions restent distinctes. Le choix est conservé après relance. Au premier lancement et après une ancienne version avec confirmations, il est désactivé : l’ancienne clé `computer_use` ne donne pas le nouveau droit `computer_use_enabled`.
+
+**Après une interruption.** Si une action locale a réussi avant la coupure de la réponse, vérifiez son résultat avant de la redemander. Pendant la reprise, AlbertBot bloque les appels locaux identiques déjà réussis (fichiers, rappels, missions de l’agent principal). Il compare en mémoire des empreintes du nom de l’outil et des arguments, indépendamment de l’ordre des champs JSON. Ces empreintes ne donnent aucun droit. Elles survivent à un changement de conservation et disparaissent à la prochaine réponse complète sans refus, à l’effacement de l’historique ou à la fermeture. Des arguments différents, une autre façon de désigner le même fichier ou une opération externe peuvent produire un doublon. Vérifiez aussi l’état du service concerné.
+
+Les dossiers autorisés, y compris le dossier de travail, donnent aux **outils de fichiers** un accès direct, suppression comprise. Désactiver la confirmation hors de ces dossiers étend cet accès. Les outils de fichiers ne peuvent pas lire ni modifier le fichier des réglages. Modifier les skills exige un accord. Les dossiers ne sont pas un bac à sable : chaque commande PowerShell et chaque appel MCP de l’agent demande son propre accord. En arrière-plan, ces demandes sont bloquées sans question. La lecture d’agenda activée séparément pour les notifications ne permet pas de modifier l’agenda.
+
+**English.** Read the action and target in the overlay before answering with the talk key. A “yes” applies **once**, to the displayed operation. A move shows both paths. Reading a file never approves deleting it. “No”, an unclear answer, silence or expiry (45 s) stops the rest of the request. `Esc` cancels the turn. A late answer cannot approve another question. Completed actions are not undone.
+
+**Computer use.** Go to **Settings → Behavior → Computer use**, turn it on and click **Apply**. Only the main agent can then list, wait for or focus windows, see the screen, click and type **without per-action approval**. The selected model receives titles and screenshots even if history is off. Close private content. Allowed folders do not limit what can happen inside open applications. `Esc` stops the request but does not undo completed actions. Turn it off and apply to revoke desktop tool access. Dictation and other permissions remain separate. The choice persists after restart. Computer use starts off on new installs and after upgrades from per-action approval: the old `computer_use` key does not grant `computer_use_enabled`.
+
+**After an interruption.** If a local action succeeded before the reply was interrupted, check its result before requesting it again. During recovery, AlbertBot blocks identical local calls already completed by the main agent (files, reminders and missions). It compares in-memory fingerprints of tool names and arguments regardless of JSON field order. These grant no permissions. They survive retention changes and are removed after the next complete reply without a refusal, when clearing history or when closing the app. Different arguments, an alternative file path or a call to an external service can still lead to duplicates. Check the service’s actual state too.
+
+Allowed folders, including the working folder, give **file tools** direct access, including deletion. Turning off confirmation outside these folders extends that access. File tools cannot read or change the settings file. Changes to skills require approval. Folders are not a sandbox: each PowerShell command and agent-initiated MCP call needs its own approval. Background tasks stop instead of asking for permission. The optional calendar check for notifications can only read the calendar.
+
 ## Transcription et réactivité
 
-Dans **Réglages → Transcription**, téléchargez le moteur choisi puis cliquez sur **Appliquer**. Le mode automatique privilégie Whisper Large-v3 (3,1 Go), puis Large-v3 Q5 (1,08 Go), Large-v3 Turbo Q5 (574 Mo), Medium (1,53 Go), Parakeet INT8 et Parakeet. La dictée et les commandes vocales partagent le même moteur ; un seul est chargé en mémoire.
+Une seule application. Dans **Réglages → Transcription**, choisissez un moteur et cliquez sur **Appliquer**. Le mode **Automatique** privilégie Whisper si CUDA est disponible, sinon Parakeet INT8 puis Parakeet complet. Un choix explicite prime. Parakeet utilise toujours le CPU. Whisper réessaie sur CPU si l’initialisation GPU renvoie une erreur.
+
+La dictée, les confirmations et la parole partagent un seul moteur. Attendez la mention **Chargé** avant de parler. La préparation se fait en arrière-plan ; un chargement natif déjà en cours peut encore retarder le suivant. **Installé** signifie que les fichiers sont présents, pas que la transcription a réussi.
+
+**English.** There is only one application. In **Settings → Transcription**, select an engine and click **Apply**. Automatic mode prefers Whisper with compatible CUDA, otherwise Parakeet INT8 then full Parakeet. An explicit choice takes priority. Parakeet uses the CPU. Whisper retries on CPU if GPU initialization returns an error. Wait for **Loaded** before speaking. **Installed** indicates files only. Neither label proves successful transcription or GPU use.
 
 Les bruits très brefs et les génériques isolés de sous-titres sont filtrés sans second décodage Whisper. Une mention intégrée à une phrase reste dictée.
 
@@ -63,33 +101,66 @@ Dans **Modèle**, `none` demande au fournisseur de désactiver le raisonnement s
 
 ## Notifications à la demande
 
-Dans **Réglages → Notifications**, activez la boîte et les sources souhaitées, puis **Appliquer**. Elle est désactivée par défaut. Les missions ne déclenchent plus de réponse spontanée ; une opération de fond exigeant un accord reste bloquée sans rien autoriser. Les fins de mission sont regroupées sur cinq secondes. Le compteur de l’overlay indique les éléments non lus, même si Windows n’affiche pas la notification. Le bip est joué sur la sortie audio d’AlbertBot, indépendamment de la bulle Windows. Utilisez **Tester le bip**, et **Bip aussi la nuit** pour le garder de 22 h à 8 h. Les bips automatiques respectent le mode Ne pas déranger ; pendant une conversation, ils attendent au maximum 20 secondes. Verrouillage et suspension (une heure) masquent les alertes.
+Les notifications locales, les missions et le bip de jour sont activés par défaut. Un choix `enabled = false` enregistré reste respecté. Modifiez les sources dans **Réglages → Notifications**, puis cliquez sur **Appliquer**. Pour autoriser la lecture de l’agenda, activez **Agenda** séparément, même après une mise à niveau : l’ancienne case était précochée et ne donne pas le nouveau droit `agenda_opt_in`. Le nombre de missions en cours figure près de « prêt » et disparaît à la dernière fin de mission, même si les notifications sont coupées. Les missions ne déclenchent plus de réponse spontanée ; une opération de fond exigeant un accord reste bloquée sans rien autoriser. Les fins de mission sont regroupées sur cinq secondes. Le compteur de l’overlay indique les éléments non lus, même si Windows n’affiche pas la notification. Le bip est joué sur la sortie audio d’AlbertBot, indépendamment de la bulle Windows. Utilisez **Tester le bip**, et **Bip aussi la nuit** pour le garder de 22 h à 8 h. Les bips automatiques respectent le mode Ne pas déranger ; pendant une conversation, ils attendent au maximum 20 secondes. Verrouillage et suspension (une heure) masquent les alertes.
 
 Appuyez brièvement sur la touche agent (moins de 250 ms), ou dites « Lis mes notifications ». Albert lit jusqu’à trois éléments à la fois, d’abord les rendez-vous et rappels, puis les blocages et échecs. Le reste attend la prochaine lecture. Une interruption de cette lecture conserve le lot. Quand l’agent consulte une notification, elle est aussitôt marquée comme vue, même s’il ne la lit pas à voix haute. Les autres restent en attente. Sans alerte, un appui bref au repos ne lance ni transcription ni réponse.
 
-Les bilans de mission précisent le résultat, le blocage éventuel, qui peut intervenir et la prochaine étape. Si un bilan complexe nécessite une reformulation, le modèle principal peut la préparer en arrière-plan, sans outil ; la lecture n’attend jamais ce calcul. Le texte court d’origine reste disponible. Les rapports détaillés restent dans `logs/subagents` ; la file conserve seulement les références de mission, pas leurs bilans.
+Les bilans de mission précisent le résultat, le blocage éventuel, qui peut intervenir et la prochaine étape. Si un bilan complexe nécessite une reformulation, le modèle principal peut la préparer en arrière-plan, sans outil ; la lecture n’attend jamais ce calcul. Le texte court d’origine reste disponible. Les rapports détaillés ne sont écrits dans `logs/subagents` que si l’historique est activé. La file persistante conserve alors les références de mission, pas leurs bilans.
 
 Après l’écoute, demandez « Que dit la deuxième ? », « Qu’est-ce qui a déjà été fait ? » ou « Vas-y, termine toi-même ». Pendant quinze minutes, Albert peut retrouver l’exécution entendue, même si la mission a été relancée. S’il y a plusieurs cibles possibles, précisez laquelle. Une notification ne lance aucune action et ne remplace jamais une autorisation.
 
-« Rappelle-moi dans deux minutes » lance un minuteur AlbertBot sans événement d’agenda ni requête au modèle. Les rappels locaux sont enregistrés avec leur échéance et leur libellé et restent disponibles 24 h après échéance. Ils sont indépendants des sources Missions et Agenda, mais nécessitent les notifications activées. Désactiver les notifications supprime les rappels locaux en attente. AlbertBot doit tourner pour les diffuser. Pour inscrire un rendez-vous, demandez explicitement un événement dans l’agenda.
+« Rappelle-moi dans deux minutes » lance un minuteur AlbertBot sans événement d’agenda ni requête au modèle. Les rappels locaux sont enregistrés avec leur échéance et leur libellé et restent disponibles 24 h après échéance. Ils sont indépendants des sources Missions et Agenda, mais nécessitent les notifications activées. Désactiver les notifications conserve les rappels futurs mais empêche leur annonce. AlbertBot doit tourner pour les diffuser. Pour inscrire un rendez-vous, demandez explicitement un événement dans l’agenda.
 
 L’agenda nécessite le serveur MCP proposant `agenda_lire`. Tant qu’AlbertBot tourne, il consulte les prochaines 24 h toutes les cinq minutes, puis vérifie les rendez-vous dix minutes avant leur début. Après une création ou modification via le serveur d’agenda, AlbertBot relit aussitôt la liste. Un rendez-vous ajouté tardivement est signalé à sa découverte, sans rappel après son début. Aucun titre n’est annoncé. Sans identifiant fourni par le serveur, deux rendez-vous simultanés sont distingués par leur rang dans le créneau. Ce suivi ne réveille pas Windows et ne lance aucune action suggérée par un événement.
 
-## Mémoire et confidentialité
+**English.** Local notifications, mission alerts and daytime beeps are on by default. A saved `enabled = false` is preserved. Choose sources in **Settings → Notifications**, then click **Apply**. Calendar checks require a separate opt-in, including after an upgrade. The old preselected calendar setting does not grant `agenda_opt_in`. The active mission count beside “ready” clears when the last mission ends, even if notifications are off. Unread notifications have their own count. Tap the talk key or say “Read my notifications” to listen. Esc stops reading. There is no automatic speech.
 
-- **Conversation** (`logs/conversation.json`) : les échanges textuels terminés sont enregistrés après chaque réponse et repris au démarrage. Vers 48 000 tokens estimés, le modèle configuré résume les anciens échanges en arrière-plan, sans outil. Les originaux ne sont retirés qu’après réception d’un résumé non vide. Les échanges récents restent mot pour mot.
-- **Journal détaillé** (`logs/turns/`) : les 50 derniers tours conservent aussi les appels, résultats et captures. L’outil `journal_read` permet de rechercher un tour ou une image précise, sans les réinjecter dans chaque requête. La lecture des captures nécessite que le pilotage soit activé. Les très gros champs et le nombre d’images sont bornés. Ces fichiers locaux ne sont **pas chiffrés** : le masquage de secrets textuels est partiel et les captures peuvent contenir des données privées. Les éléments consultés par le modèle lui sont transmis.
-- **Diagnostics** (`logs/model-errors.json`) : les 32 derniers échecs et tentatives de reprise du modèle vocal survivent au redémarrage, sans les textes, clés ni réponses HTTP. Le journal de latence détaillé reste limité à la session.
+## Mémoire et confidentialité / Memory and privacy
+
+**Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, la conversation et les missions restent en mémoire pendant la session. Les configurations sans les nouveaux réglages utilisent aussi ce mode minimal. Les anciens fichiers ne sont pas supprimés. Changer de mode réinitialise la conversation en mémoire. Les missions qui n’ont pas été enregistrées ne peuvent pas être reprises après leur arrêt.
+
+- **Diagnostics** : `logs/albertbot-latency.jsonl` est remplacé au lancement. Seuls des mesures, indicateurs et codes prédéfinis sont conservés, sans requêtes, dictées, réponses ni arguments d’outils. `logs/model-errors.json` garde les 32 derniers diagnostics du modèle.
+- **Conserver l’historique** : `logs/conversation.json` enregistre les échanges et résumés ; `logs/turns/` les 50 derniers tours détaillés ; `logs/subagents/` les missions et résultats jusqu’à effacement. Les 30 missions les plus récentes sont chargées au démarrage si cette option est activée.
+- **Conserver les captures** nécessite l’historique. Le dossier d’export facultatif dans **Comportement** est distinct : il n’a pas de limite automatique et doit être nettoyé manuellement.
+- **Effacer l’historique** supprime après confirmation les conversations, les tours, les captures archivées, les historiques et alertes de mission. Les rappels demandés et les références d’agenda dans `logs/notifications.json`, les fichiers produits et les exports restent en place. **Effacer les diagnostics** agit séparément. Faites-le hors conversation et mission.
+
+Le texte des rappels demandés est enregistré même sans historique. Un nouveau rappel contenant un secret détecté ou une image encodée est refusé plutôt que modifié en silence.
+
+**Si l’effacement est incomplet**, vérifiez les droits et les fichiers verrouillés. Par précaution, le nettoyage refuse les liens, les jonctions et les autres points d’analyse Windows. Cela peut concerner certains dossiers OneDrive. La rotation des 50 tours peut aussi échouer. Préférez un dossier local non synchronisé. La suppression des copies distantes, des sauvegardes et des exports est à gérer séparément. La compatibilité avec OneDrive n’a pas été vérifiée.
+
+Les fichiers locaux ne sont **pas chiffrés**. Le masquage des secrets évidents est partiel ; les images peuvent contenir des informations privées. Désactiver l’historique ne désactive pas les services choisis. Le modèle reçoit le contexte nécessaire. Un effacement local ne retire pas les données déjà envoyées à un fournisseur.
+
+**English.** Choose what to keep under **Settings → History**, then **Apply**. By default, conversation and missions stay in memory for the session, including when you upgrade from a configuration without these options. Existing files are not deleted. Changing modes resets the in-memory conversation. Missions without saved history cannot resume after they stop.
+
+- **Diagnostics**: `logs/albertbot-latency.jsonl` starts fresh on launch. It contains measurements, flags and predefined codes, not requests, dictation, answers or tool arguments. `logs/model-errors.json` keeps the last 32 model diagnostics.
+- **Keep history** stores exchanges and summaries in `logs/conversation.json`, the last 50 detailed turns in `logs/turns/` and missions in `logs/subagents/` until cleared. With this setting on, the last 30 missions load at startup.
+- **Keep screenshots** also requires history. The optional export folder under **Behavior** has no automatic limit. Delete exports manually.
+- **Clear history** removes conversations, turns, archived images, mission logs and mission alerts after confirmation. Requested reminders and calendar references in `logs/notifications.json`, output files and exports are kept. **Clear diagnostics** is separate. Use these controls while idle.
+
+Requested reminder text is saved even with history off. A new reminder containing a detected secret or an embedded image is rejected rather than silently changed.
+
+**If deletion is incomplete**, check permissions and locked files. As a precaution, cleanup skips links, junctions and other Windows reparse points. This may affect some OneDrive folders. Rotation of the last 50 turns can also fail. Prefer a local folder that is not synced. Remove remote copies, backups and exports separately. OneDrive compatibility has not been tested.
+
+Local files are **not encrypted**. Secret masking is partial. Screenshots may contain private information. With history off, selected services still receive what they need. Local deletion does not remove data already sent to a provider.
 
 ## Compiler
 
-Sous Windows avec MSVC, CMake et LLVM/libclang :
+Sur le poste de **construction** Windows x64 : MSVC, CMake, LLVM/libclang et CUDA Toolkit 13. Le SDK n’est pas requis pour utiliser le CPU.
 
 ```
-cargo build --release                 # CPU
-cargo build --release --features cuda # NVIDIA, avec le SDK CUDA
+cargo build --release --locked --features cuda
 ```
 
-La version CUDA requiert les DLL CUDA/cuBLAS correspondantes dans le PATH. `release.ps1` compile cette version et ne copie que l’exécutable dans `release/AlbertBot` (ni modèles ni configuration).
+Pour préparer l’application depuis PowerShell :
+
+```powershell
+.\release.ps1       # release/AlbertBot-Auto/albertbot.exe
+```
+
+Pour un essai privé sur un **autre profil vierge**, ajoutez `-Trial`. Le script crée un dossier neuf `release/essais/<identifiant>/AlbertBot-Auto` depuis les seules sorties de construction. Il y ajoute `ESSAI.txt` (guide et fiche à remplir) et `SHA256SUMS.txt` (empreintes des fichiers). Gardez `CONTROLE.txt` sur le poste de construction, hors du dossier copié. Avant de lancer le programme, vérifiez la copie avec [le script de contrôle](controle-essai.ps1) placé à côté du dossier et comparez les deux empreintes à ce relevé. Ne transférez pas un dossier déjà lancé : il peut contenir des données personnelles. N’envoyez aucun de ces paquets à des tiers. Voir la [fiche Windows](docs/essai-windows.md).
+
+For **private testing on a fresh profile**, add `-Trial`. Each build gets a new directory under `release/essais` with a bilingual `ESSAI.txt` checklist and `SHA256SUMS.txt` checksums. Leave `CONTROLE.txt` on the build PC, outside the copied folder. Before starting, use the [copy checker](controle-essai.ps1) next to the folder and compare both hashes against that record. Copy only an unused trial folder. Never share a folder containing a used profile or distribute these private builds. See the [Windows checklist](docs/essai-windows.md).
+
+Le script vérifie les imports avec `llvm-readobj.exe` et refuse une dépendance NVIDIA obligatoire au démarrage. Gardez `espeak-ng-data` avec l’exécutable. Le script ne modifie pas `release/AlbertBot` et ne copie ni réglages, ni modèles, ni DLL tierces. DirectML et le runtime Visual C++ x64 restent nécessaires. Accélération facultative : pilote compatible CUDA 13, GPU 0 de capacité de calcul 7.5 ou plus, cuBLAS 13 et ses dépendances dans le dossier de l’application ou sous `CUDA_PATH` (`bin/x64` ou `bin`). La détection ne prouve pas une inférence GPU. Essais privés uniquement : [registre des licences](docs/distribution.md).
 
 <p align="center"><sub>Réglages dans <code>albertbot.toml</code>, décrits dans <code>crates/albertbot/src/config.rs</code> · Journal dans <code>logs/</code></sub></p>

@@ -3,9 +3,10 @@
 //! s'efface quand la souris approche. Icône de zone de notification : réglages, quitter.
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::i18n::tr;
 use crate::theme;
 use gpui::{
     point, prelude::*, px, size, Bounds, App, Application, Context, Entity, Render,
@@ -13,8 +14,8 @@ use gpui::{
     WindowOptions, div,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
@@ -47,17 +48,35 @@ pub enum State {
 }
 
 impl State {
+    fn resize_for(self, next: Self) -> Option<f32> {
+        match (self == Self::Confirm, next == Self::Confirm) {
+            (false, true) => Some(CONFIRM_HEIGHT),
+            (true, false) => Some(HUD_HEIGHT),
+            _ => None,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
-            State::Boot => "démarrage",
-            State::Ready => "prêt",
-            State::Listening => "écoute",
-            State::Dictation => "dictée",
-            State::Thinking => "réflexion",
-            State::Tool => "outil",
-            State::Speaking => "parole",
-            State::Confirm => "confirmer : oui ou non",
-            State::Error => "erreur",
+            State::Boot => tr("démarrage", "starting"),
+            State::Ready => tr("prêt", "ready"),
+            State::Listening => tr("écoute", "listening"),
+            State::Dictation => tr("dictée", "dictation"),
+            State::Thinking => tr("réflexion", "thinking"),
+            State::Tool => tr("outil", "tool"),
+            State::Speaking => tr("parole", "speaking"),
+            State::Confirm => tr("confirmer : oui ou non", "confirm: yes or no"),
+            State::Error => tr("erreur", "error"),
+        }
+    }
+
+    // Le compteur ne fait pas partie du dernier message : une fin de mission
+    // ne doit ni attendre le tour suivant ni remplacer une question ou une erreur.
+    fn heading(self, running: usize) -> SharedString {
+        match (self, running) {
+            (Self::Ready, 1) => tr("prêt · 1 mission en cours", "ready · 1 active mission").into(),
+            (Self::Ready, n) if n > 1 => crate::tr_fmt!("prêt · {n} missions en cours", "ready · {n} active missions").into(),
+            _ => self.label().into(),
         }
     }
 
@@ -77,12 +96,17 @@ impl State {
 /// Messages destinés au HUD (producteurs : orchestrateur, agent, zone de notification).
 #[derive(Debug, Clone)]
 pub enum AppMsg {
-    Status { state: State, detail: String },
+    Status { state: State, detail: String, presented: Option<Arc<AtomicBool>> },
     /// Les réglages ont changé : replacer le HUD (coin, écran).
     Place,
     OpenSettings,
     Quit,
 }
+
+pub(crate) const DETAIL_LIMIT: usize = 160;
+const HUD_WIDTH: f32 = 420.;
+const CONFIRM_HEIGHT: f32 = 196.;
+const HUD_HEIGHT: f32 = 116.; // en-tête et quatre lignes de 17 px
 
 /// Poignée d'envoi vers le HUD, clonable et utilisable depuis tout thread.
 #[derive(Clone)]
@@ -97,8 +121,34 @@ impl Handle {
     }
 
     pub fn status(&self, state: State, detail: &str) {
-        *self.last.lock().expect("hud") = state;
-        let _ = self.tx.send(AppMsg::Status { state, detail: detail.chars().take(160).collect() });
+        let mut chars = detail.chars();
+        let mut text: String = chars.by_ref().take(DETAIL_LIMIT).collect();
+        if chars.next().is_some() {
+            text.pop();
+            text.push('…');
+        }
+        self.send(state, text, None);
+    }
+
+    /// Une question est transmise en entier, avec un accusé propre à son rendu.
+    pub(crate) fn prompt(&self, detail: &str, presented: Arc<AtomicBool>) {
+        self.send(State::Confirm, detail.to_owned(), Some(presented));
+    }
+
+    fn send(&self, state: State, detail: String, presented: Option<Arc<AtomicBool>>) {
+        let mut last = self.last.lock().expect("hud");
+        // Les retours de dictée et de parole peuvent arriver depuis un autre
+        // thread. Seule la clôture de la question peut remplacer son libellé.
+        if *last == State::Confirm { return; }
+        *last = state;
+        let _ = self.tx.send(AppMsg::Status { state, detail, presented });
+    }
+
+    pub(crate) fn dismiss_prompt(&self) {
+        let mut last = self.last.lock().expect("hud");
+        if *last != State::Confirm { return; }
+        *last = State::Thinking;
+        let _ = self.tx.send(AppMsg::Status { state: *last, detail: String::new(), presented: None });
     }
 
     /// Replace le HUD selon les réglages courants (coin, écran).
@@ -120,6 +170,12 @@ impl Handle {
 
 static HUD_HWND: AtomicIsize = AtomicIsize::new(0);
 
+pub(crate) fn is_hud(id: isize) -> bool {
+    id != 0 && id == HUD_HWND.load(Ordering::Acquire)
+}
+/// Langue changée : le HUD redessine ses libellés au prochain tour de boucle.
+static HUD_RELABEL: AtomicBool = AtomicBool::new(false);
+
 fn hwnd_from_window(window: &Window) -> Option<HWND> {
     let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
     match handle.as_raw() {
@@ -134,6 +190,7 @@ fn hwnd_from_window(window: &Window) -> Option<HWND> {
 /// Un écran : zone de travail (hors barre des tâches) en pixels physiques.
 #[derive(Clone, Debug)]
 pub struct Monitor {
+    pub screen: RECT,
     pub work: RECT,
     pub primary: bool,
 }
@@ -144,7 +201,7 @@ pub fn monitors() -> Vec<Monitor> {
         let list = unsafe { &mut *(out.0 as *mut Vec<Monitor>) };
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-            list.push(Monitor { work: mi.rcWork, primary: mi.dwFlags & 1 != 0 });
+            list.push(Monitor { screen: mi.rcMonitor, work: mi.rcWork, primary: mi.dwFlags & 1 != 0 });
         }
         true.into()
     }
@@ -157,27 +214,34 @@ pub fn monitors() -> Vec<Monitor> {
 
 /// Place le HUD dans le coin et sur l'écran des réglages (`hud.monitor` : 0 =
 /// écran principal, sinon numéro d'écran à partir de 1).
-fn place(hwnd: HWND) {
+fn place(hwnd: HWND) -> bool {
     let cfg = crate::config::get();
     let all = monitors();
     let chosen = match cfg.hud.monitor {
         0 => all.iter().find(|m| m.primary),
         n => all.get(n as usize - 1),
     };
-    let Some(work) = chosen.or(all.first()).map(|m| m.work) else { return };
-    unsafe {
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut rect);
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        let m = (24.0 * GetDpiForWindow(hwnd).max(96) as f64 / 96.0) as i32;
-        let (x, y) = match cfg.hud.corner.as_str() {
-            "tl" => (work.left + m, work.top + m),
-            "bl" => (work.left + m, work.bottom - h - m),
-            "br" => (work.right - w - m, work.bottom - h - m),
-            _ => (work.right - w - m, work.top + m),
-        };
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    let Some(work) = chosen.or(all.first()).map(|m| m.work) else { return false };
+    // WM_DPICHANGED peut modifier les dimensions dès le premier déplacement.
+    // Recalculer une fois le coin et la marge à la nouvelle échelle.
+    for _ in 0..2 {
+        unsafe {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() { return false; }
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let m = (24.0 * dpi as f64 / 96.0) as i32;
+            let (x, y) = match cfg.hud.corner.as_str() {
+                "tl" => (work.left + m, work.top + m),
+                "bl" => (work.left + m, work.bottom - h - m),
+                "br" => (work.right - w - m, work.bottom - h - m),
+                _ => (work.right - w - m, work.top + m),
+            };
+            if SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE).is_err() { return false; }
+            if GetDpiForWindow(hwnd).max(96) == dpi { return true; }
+        }
     }
+    false
 }
 
 /// Opacité du HUD selon la distance du curseur : il s'efface quand la souris
@@ -204,34 +268,88 @@ fn cursor_distance() -> Option<f64> {
     Some(dx.hypot(dy))
 }
 
-/// Applique WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT et
-/// SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) sur le HWND gpui, puis
-/// repositionne dans la zone de travail du moniteur (px physiques, DPI du HWND).
-fn apply_styles(window: &Window) {
-    let Some(hwnd) = hwnd_from_window(window) else {
-        crate::note!("[hud] HWND introuvable — styles non appliqués");
-        return;
-    };
-    HUD_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+// TRANSPARENT seul influe sur la peinture. Pour le hit-test, y compris au-dessus
+// d'un autre processus, Windows exige aussi LAYERED. Conserver les bits de GPUI
+// (TOOLWINDOW, NOREDIRECTIONBITMAP avec DirectComposition). SetWindowPos gère le rang.
+fn hud_ex_style(current: u32) -> u32 {
+    current | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0
+}
 
-        place(hwnd);
-        // gpui 0.2.2 crée cette fenêtre sans la montrer. SW_SHOWNOACTIVATE et
-        // non SW_SHOW : le HUD ne doit jamais prendre le premier plan.
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        // Le HUD n'apparaît pas dans les captures que le modèle regarde.
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+fn hud_configured(before: u32, actual: u32, alpha: u8, flags: LAYERED_WINDOW_ATTRIBUTES_FLAGS, affinity: u32) -> bool {
+    let required = hud_ex_style(before) | WS_EX_TOPMOST.0;
+    actual & required == required && flags == LWA_ALPHA && alpha == 255 && affinity == WDA_EXCLUDEFROMCAPTURE.0
+}
+
+const HUD_POSITION: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_NOMOVE.0);
+
+fn configure_hud(hwnd: HWND) -> windows::core::Result<bool> {
+    unsafe {
+        let before = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, hud_ex_style(before) as isize);
+        // Alpha global neutre : GPUI conserve le fondu, les questions restent opaques.
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+        SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, HUD_POSITION | SWP_NOSIZE | SWP_FRAMECHANGED)?;
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+        let (mut alpha, mut flags, mut affinity) = (0, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default(), 0);
+        GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))?;
+        GetWindowDisplayAffinity(hwnd, &mut affinity)?;
+        let actual = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        Ok(hud_configured(before, actual, alpha, flags, affinity))
+    }
+}
+
+fn apply_styles(hwnd: HWND) {
+    if matches!(configure_hud(hwnd), Ok(true)) && resize_hud(hwnd, HUD_HEIGHT) && place(hwnd) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if IsWindowVisible(hwnd).as_bool() {
+                HUD_HWND.store(hwnd.0 as isize, Ordering::Release);
+                return;
+            }
+        }
+    }
+    disable_hud(hwnd);
+}
+
+fn disable_hud(hwnd: HWND) {
+    // Invalider les accords avant même de masquer la fenêtre, au démarrage
+    // comme après un échec de mise en place d’une question.
+    HUD_HWND.store(0, Ordering::Release);
+    unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+    crate::note!("[hud] affichage passif, dimensions ou exclusion des captures indisponibles");
+    tray_notice(tr(
+        "Bandeau indisponible. Les demandes de confirmation seront refusées. Relancez AlbertBot.",
+        "Status overlay unavailable. Approval requests will be denied. Restart AlbertBot.",
+    ));
+}
+
+pub(crate) fn visible() -> bool {
+    let raw = HUD_HWND.load(Ordering::Acquire);
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
+    raw != 0 && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+        && crate::desktop::overlay::unobscured(hwnd)
+}
+
+fn client_size(height: f32, dpi: u32) -> (i32, i32) {
+    let scale = dpi as f32 / 96.;
+    ((HUD_WIDTH * scale).round() as i32, (height * scale).round() as i32)
+}
+
+// Le resize de GPUI 0.2.2 appelle SetWindowPos avec SWP_NOMOVE seul, ce qui
+// peut activer le HUD. Redimensionner sans activation, hors de l'emprunt GPUI
+// (WM_SIZE est synchrone). Le PopUp ne porte pas de barre de titre.
+fn resize_hud(hwnd: HWND, height: f32) -> bool {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { return false; }
+        let (width, height) = client_size(height, dpi);
+        let (mut outer, mut client) = (RECT::default(), RECT::default());
+        if GetWindowRect(hwnd, &mut outer).is_err() || GetClientRect(hwnd, &mut client).is_err() { return false; }
+        let w = width + outer.right - outer.left - client.right;
+        let h = height + outer.bottom - outer.top - client.bottom;
+        // Même un appel réussi ne suffit pas si Windows a imposé une autre taille.
+        SetWindowPos(hwnd, None, 0, 0, w, h, HUD_POSITION | SWP_NOZORDER).is_ok()
+            && GetClientRect(hwnd, &mut client).is_ok() && (client.right, client.bottom) == (width, height)
     }
 }
 
@@ -240,9 +358,30 @@ fn apply_styles(window: &Window) {
 /// Le rang est vérifié au changement de premier plan et toutes les 700 ms :
 /// si une fenêtre d'un autre processus passe devant le HUD, ou si Windows lui
 /// retire WS_EX_TOPMOST, il est remonté sans activation.
-fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receiver<AppMsg>) {
+// Le pont existe même si l’agent attend encore un fournisseur. Appliquer le
+// diagnostic après les messages du lot : ni un ancien statut ni un changement
+// de langue ne peuvent masquer la panne ou réafficher une question.
+fn pin_audio_fault(h: &mut Hud, faults: &crate::audio::StreamFaults, resize: &mut Option<f32>) -> bool {
+    let Some(detail) = faults.message() else { return false };
+    if h.state == State::Error && h.detail.as_ref() == detail { return false; }
+    if let Some(flag) = h.presented.take() { flag.store(false, Ordering::Release); }
+    *resize = h.state.resize_for(State::Error).or(*resize);
+    h.state = State::Error;
+    h.detail = detail.into();
+    true
+}
+
+fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receiver<AppMsg>, faults: crate::audio::StreamFaults) {
+    let hwnd = hwnd_from_window(window);
     window
         .spawn(cx, async move |cx| {
+            // Les messages Win32 de position/taille rappellent GPUI immédiatement.
+            // Attendre la sortie de open_window avant de configurer et de montrer.
+            if let Some(hwnd) = hwnd {
+                apply_styles(hwnd);
+            } else {
+                crate::note!("[hud] HWND introuvable — styles non appliqués");
+            }
             let mut guard = crate::desktop::overlay::TopmostGuard::new();
             loop {
                 Timer::after(Duration::from_millis(33)).await;
@@ -255,32 +394,37 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                 let unread = crate::inbox::visible_count();
                 let msgs: Vec<AppMsg> = rx.try_iter().collect();
                 let quit = msgs.iter().any(|m| matches!(m, AppMsg::Quit));
-                let _ = cx.update(|_window, app| {
+                let mut resize = None;
+                let mut reposition = false;
+                let _ = cx.update(|_, app| {
                     for m in msgs {
                         match m {
-                            AppMsg::Place => {
-                                let raw = HUD_HWND.load(Ordering::Relaxed);
-                                if raw != 0 {
-                                    place(HWND(raw as *mut std::ffi::c_void));
-                                }
-                            }
+                            AppMsg::Place => reposition = true,
                             AppMsg::OpenSettings => crate::settings::open(app),
-                            AppMsg::Status { state, detail } => hud.update(app, |h, cx| {
+                            AppMsg::Status { state, detail, presented } => hud.update(app, |h, cx| {
+                                // Le dernier passage en/hors confirmation fixe la taille du lot.
+                                resize = h.state.resize_for(state).or(resize);
                                 h.state = state;
                                 h.detail = detail.into();
+                                h.presented = presented;
+                                h.retry_prompt = false;
                                 cx.notify();
                             }),
                             AppMsg::Quit => {}
                         }
                     }
                     hud.update(app, |h, cx| {
-                        let mut dirty = false;
+                        let mut dirty = pin_audio_fault(h, &faults, &mut resize);
+                        dirty |= h.tick(crate::subagents::running());
                         if (h.opacity - opacity).abs() > 0.01 {
                             h.opacity = opacity;
                             dirty = true;
                         }
                         if h.unread != unread {
                             h.unread = unread;
+                            dirty = true;
+                        }
+                        if HUD_RELABEL.swap(false, Ordering::Relaxed) {
                             dirty = true;
                         }
                         if dirty {
@@ -291,6 +435,12 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                         app.quit();
                     }
                 });
+                if raw != 0 && !quit && (resize.is_some() || reposition) {
+                    let hwnd = HWND(raw as *mut std::ffi::c_void);
+                    if resize.is_some_and(|height| !resize_hud(hwnd, height)) || !place(hwnd) {
+                        disable_hud(hwnd);
+                    }
+                }
                 if quit {
                     break;
                 }
@@ -305,6 +455,8 @@ const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_QUIT: usize = 101;
 const ID_SETTINGS: usize = 102;
 const ID_REFRESH: usize = 103;
+/// Langue changée : l'infobulle est réécrite sur le thread du tray.
+const WM_TRAYLANG: u32 = WM_APP + 2;
 
 static TRAY_TX: OnceLock<Sender<AppMsg>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -315,7 +467,21 @@ static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
 /// Message « TaskbarCreated » : la barre des tâches (re)démarre, l'icône est perdue.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const TRAY_UID: u32 = 1;
-const TRAY_TIP: &str = "AlbertBot · clic : réglages · clic droit : menu";
+fn tray_tip() -> &'static str {
+    tr("AlbertBot · clic : réglages · clic droit : menu", "AlbertBot · click: settings · right-click: menu")
+}
+
+/// Applique la langue courante au HUD et à l'infobulle du tray, sans recréer
+/// l'icône. Utilisable depuis tout thread ; le shell est appelé par le thread du tray.
+pub(crate) fn refresh_language() {
+    HUD_RELABEL.store(true, Ordering::Relaxed);
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    if tray != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(tray as *mut std::ffi::c_void)), WM_TRAYLANG, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 /// Données de base de l'icône : taille, fenêtre propriétaire et identifiant.
 fn tray_nid(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -333,7 +499,7 @@ fn add_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = icon;
-    fill_wide(&mut nid.szTip, TRAY_TIP);
+    fill_wide(&mut nid.szTip, tray_tip());
     nid
 }
 
@@ -380,6 +546,15 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 LRESULT(0)
             }
+            WM_TRAYLANG => {
+                if TRAY_ADDED.load(Ordering::Relaxed) {
+                    let mut nid = tray_nid(hwnd);
+                    nid.uFlags = NIF_TIP;
+                    fill_wide(&mut nid.szTip, tray_tip());
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+                LRESULT(0)
+            }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 // Explorer a redémarré : l'ancienne icône n'existe plus.
                 crate::note!("[hud] barre des tâches recréée : icône réinscrite");
@@ -407,9 +582,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             crate::note!("[hud] CreatePopupMenu a échoué");
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Réglages"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH, w!("Reconnecter les serveurs MCP"));
-        if let Err(e) = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quitter")) {
+        let item = |fr, en| HSTRING::from(tr(fr, en));
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &item("Réglages", "Settings"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH, &item("Reconnecter les serveurs MCP", "Reconnect MCP servers"));
+        if let Err(e) = AppendMenuW(menu, MF_STRING, ID_QUIT, &item("Quitter", "Quit")) {
             crate::note!("[hud] AppendMenuW a échoué : {e}");
         }
         let mut pt = POINT::default();
@@ -551,13 +727,17 @@ fn balloon_data(hwnd: HWND, icon: HICON, label: &str) -> NOTIFYICONDATAW {
 /// absente, refus du shell). Utilisable depuis tout thread.
 pub fn notify_count(count: usize) -> bool {
     let Some(label) = unread_label(count) else { return false };
+    tray_notice(&label)
+}
+
+fn tray_notice(label: &str) -> bool {
     let tray = TRAY_HWND.load(Ordering::Relaxed);
     if tray == 0 {
         return false;
     }
     let hwnd = HWND(tray as *mut std::ffi::c_void);
     let icon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut std::ffi::c_void);
-    let nid = balloon_data(hwnd, icon, &label);
+    let nid = balloon_data(hwnd, icon, label);
     let send = || unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
     if send() {
         return true;
@@ -634,17 +814,74 @@ pub fn sound_allowed() -> bool {
 struct Hud {
     state: State,
     detail: SharedString,
+    presented: Option<Arc<AtomicBool>>,
+    /// Première trame occultée : attendre le retour de visibilité avant de redessiner.
+    retry_prompt: bool,
     opacity: f32,
     /// Notifications non lues visibles (compteur seul, jamais de contenu).
     unread: usize,
+    running: usize,
+}
+
+impl Hud {
+    /// Le pont appelle cette méthode même si les compteurs restent fixes.
+    fn tick(&mut self, count: usize) -> bool {
+        let changed = self.running != count;
+        self.running = count;
+        if let Some(flag) = &self.presented {
+            if flag.load(Ordering::Acquire) {
+                // Comme après un recadrage, une perte de lisibilité constatée
+                // après présentation invalide définitivement cette question.
+                if !visible() {
+                    flag.store(false, Ordering::Release);
+                    self.presented = None;
+                }
+            } else if self.retry_prompt && visible() {
+                self.retry_prompt = false;
+                return true;
+            }
+        }
+        changed && self.state == State::Ready
+    }
 }
 
 impl Render for Hud {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Une question reste lisible même si le pointeur approche. Ne jamais
+        // accepter un oui si la zone obtenue ne contient pas tout le texte.
+        let confirming = self.state == State::Confirm;
+        self.retry_prompt = false;
+        if let Some(flag) = &self.presented {
+            let viewport = window.viewport_size();
+            let mut run = window.text_style().to_run(self.detail.len());
+            run.font = gpui::font(theme::FONT_MONO);
+            let layout = window.text_system().shape_text(
+                self.detail.clone(), px(12.), &[run], Some(viewport.width - px(36.)), None,
+            );
+            let fits = layout.is_ok_and(|lines| lines.len() == 1 && lines[0].size(px(17.)).height + px(48.) <= viewport.height);
+            if !fits {
+                // Si une question déjà présentée ne tient plus, aucun rendu
+                // suivant ne peut rétablir l’accord pour cette même question.
+                if flag.swap(false, Ordering::AcqRel) { self.presented = None; }
+            } else if !flag.load(Ordering::Acquire) {
+                let flag = flag.clone();
+                cx.on_next_frame(window, move |h, window, _| {
+                    // Une ancienne trame ne peut ni acquitter une autre question,
+                    // ni rétablir un accusé déjà retiré.
+                    if h.presented.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &flag))
+                        || window.viewport_size() != viewport { return; }
+                    if visible() {
+                        flag.store(true, Ordering::Release);
+                    } else {
+                        h.retry_prompt = true;
+                    }
+                });
+            }
+        }
         // Surface, ligne et textes : jetons sombres de Prime Agent Studio.
         div()
             .size_full()
-            .opacity(self.opacity)
+            .opacity(if confirming { 1. } else { self.opacity })
             .bg(gpui::rgba(theme::SURFACE_RAISED << 8 | 0xf0))
             .border_1()
             .border_color(gpui::rgb(theme::LINE))
@@ -663,7 +900,7 @@ impl Render for Hud {
                     .text_size(px(14.))
                     .text_color(gpui::rgb(theme::TEXT))
                     .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(self.state.label()))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(self.state.heading(self.running)))
                     .children(unread_label(self.unread).map(|label| {
                         div()
                             .flex_none()
@@ -677,7 +914,9 @@ impl Render for Hud {
                 div()
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .text_color(gpui::rgb(theme::MUTED))
+                    .text_color(gpui::rgb(if confirming { theme::TEXT } else { theme::MUTED }))
+                    .when(confirming, |d| d.font_family(theme::FONT_MONO))
+                    .when(!confirming, |d| d.line_clamp(4).text_ellipsis())
                     .child(self.detail.clone()),
             )
     }
@@ -689,8 +928,8 @@ impl Render for Hud {
 pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>) {
     // Receiver non-Clone : transmis au callback open_window via Arc<Mutex<Option<..>>>.
     let app_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(app_rx)));
-    let hud_w = px(420.0);
-    let hud_h = px(96.0);
+    let hud_w = px(HUD_WIDTH);
+    let hud_h = px(HUD_HEIGHT);
 
     Application::new().run(move |cx: &mut App| {
         crate::settings::init(cx, voice.clone());
@@ -710,7 +949,7 @@ pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>)
                 titlebar: None,
                 window_background: WindowBackgroundAppearance::Transparent,
                 focus: false,
-                show: true,
+                show: false, // afficher sans activation, après vérification des styles
                 kind: WindowKind::PopUp,
                 is_movable: false,
                 is_resizable: false,
@@ -720,23 +959,26 @@ pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>)
             move |window, cx| {
                 let hud = cx.new(|_| Hud {
                     state: State::Boot,
-                    detail: "chargement".into(),
+                    detail: tr("chargement", "loading").into(),
+                    presented: None,
+                    retry_prompt: false,
                     opacity: 1.0,
                     unread: crate::inbox::visible_count(),
+                    running: crate::subagents::running(),
                 });
-                apply_styles(window);
                 let rx = app_rx
                     .lock()
                     .expect("app_rx mutex")
                     .take()
                     .expect("app_rx déjà pris");
-                spawn_bridge(window, cx, hud.clone(), rx);
+                spawn_bridge(window, cx, hud.clone(), rx, voice.faults.clone());
                 hud
             },
         )
         .expect("ouverture de la fenêtre HUD");
             });
 
+    HUD_HWND.store(0, Ordering::Release);
     // gpui terminé : éteindre le tray proprement.
     let tray = TRAY_HWND.load(Ordering::Relaxed);
     if tray != 0 {
@@ -754,6 +996,135 @@ pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_passes_clicks_to_other_processes_without_stealing_focus() {
+        // Win32 : TRANSPARENT seul ne suffit pas entre processus. Vérifier
+        // les deux modes de création du PopUp GPUI (avec et sans DComp).
+        let pass_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        for extra in [0, WS_EX_NOREDIRECTIONBITMAP.0] {
+            let popup = WS_EX_TOOLWINDOW.0 | extra;
+            let style = hud_ex_style(popup);
+            assert_eq!(style & pass_through, pass_through, "le HUD intercepte les clics");
+            assert_ne!(style & WS_EX_NOACTIVATE.0, 0);
+            assert_eq!(style & popup, popup);
+            assert_eq!(hud_ex_style(style), style);
+        }
+    }
+
+    #[test]
+    fn hud_will_not_show_if_the_native_configuration_is_incomplete() {
+        let before = WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0;
+        let style = hud_ex_style(before) | WS_EX_TOPMOST.0;
+        let affinity = WDA_EXCLUDEFROMCAPTURE.0;
+        assert!(hud_configured(before, style, 255, LWA_ALPHA, affinity));
+        for bit in [WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST] {
+            assert!(!hud_configured(before, style & !bit.0, 255, LWA_ALPHA, affinity));
+        }
+        assert!(!hud_configured(before, style, 0, LWA_ALPHA, affinity));
+        assert!(!hud_configured(before, style, 255, LWA_COLORKEY, affinity));
+        assert!(!hud_configured(before, style, 255, LWA_ALPHA, 0));
+        // Les passages 116 ↔ 196 doivent également conserver le focus de l'autre fenêtre.
+        assert_ne!(HUD_POSITION.0 & SWP_NOACTIVATE.0, 0);
+    }
+
+    #[test]
+    fn prompt_size_tracks_the_last_transition_even_in_a_batch() {
+        use State::{Confirm, Ready, Thinking};
+        assert_eq!(Ready.resize_for(Thinking), None);
+        assert_eq!(Confirm.resize_for(Confirm), None);
+        assert_eq!(Ready.resize_for(Confirm), Some(CONFIRM_HEIGHT));
+        assert_eq!(Confirm.resize_for(Ready), Some(HUD_HEIGHT));
+        let mut resize = None;
+        let mut previous = Confirm;
+        for state in [Thinking, Ready, Confirm, Confirm] {
+            resize = previous.resize_for(state).or(resize);
+            previous = state;
+        }
+        assert_eq!(resize, Some(CONFIRM_HEIGHT));
+        for (dpi, w, normal, question) in [(96, 420, 116, 196), (120, 525, 145, 245), (144, 630, 174, 294)] {
+            assert_eq!(client_size(HUD_HEIGHT, dpi), (w, normal));
+            assert_eq!(client_size(CONFIRM_HEIGHT, dpi), (w, question));
+        }
+    }
+
+    #[test]
+    fn stream_loss_overrides_stale_hud_messages_and_tracks_language() {
+        use crate::config::{Config, TEST_CONFIG};
+        use crate::i18n::Language;
+        let faults = crate::audio::StreamFaults::default();
+        let shown = Arc::new(AtomicBool::new(true));
+        let mut h = Hud {
+            state: State::Confirm, detail: "?".into(), presented: Some(shown.clone()),
+            retry_prompt: false, opacity: 1., unread: 2, running: 0,
+        };
+        let mut resize = None;
+        assert!(!pin_audio_fault(&mut h, &faults, &mut resize));
+        faults.on_error(crate::audio::Stream::Output, cpal::StreamError::DeviceNotAvailable);
+        for (language, word) in [(Language::Fr, "relancez"), (Language::En, "restart")] {
+            TEST_CONFIG.sync_scope(Config { language, ..Default::default() }.into(), || {
+                assert!(pin_audio_fault(&mut h, &faults, &mut resize));
+                assert_eq!(h.state, State::Error);
+                assert!(h.detail.contains(word));
+                assert!(!pin_audio_fault(&mut h, &faults, &mut resize));
+            });
+        }
+        assert_eq!(resize, Some(HUD_HEIGHT));
+        assert!(!shown.load(Ordering::Acquire) && h.presented.is_none());
+        h.state = State::Ready;
+        h.detail = "PTT".into();
+        assert!(pin_audio_fault(&mut h, &faults, &mut None));
+        assert_eq!(h.state, State::Error);
+        assert_eq!(h.unread, 2);
+    }
+
+    #[test]
+    fn only_status_messages_may_be_abbreviated() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hud = Handle::new(tx);
+        let full = "é".repeat(DETAIL_LIMIT);
+        hud.status(State::Error, &format!("{full}x"));
+        let AppMsg::Status { detail, .. } = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(detail.chars().count(), DETAIL_LIMIT);
+        assert!(detail.ends_with('…'));
+        hud.prompt(&full, Arc::new(AtomicBool::new(false)));
+        let AppMsg::Status { detail, presented, .. } = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(detail, full);
+        assert!(presented.is_some());
+    }
+
+    #[test]
+    fn ready_mission_count_is_live_even_without_notifications() {
+        use crate::config::{Config, TEST_CONFIG};
+        use crate::i18n::Language;
+        for (language, single, many) in [
+            (Language::Fr, "prêt · 1 mission en cours", "prêt · 2 missions en cours"),
+            (Language::En, "ready · 1 active mission", "ready · 2 active missions"),
+        ] {
+            for enabled in [false, true] {
+                let mut cfg = Config { language, ..Default::default() };
+                cfg.notifications.enabled = enabled;
+                TEST_CONFIG.sync_scope(cfg.into(), || {
+                    let mut view = Hud {
+                        state: State::Ready, detail: "PTT".into(), presented: None,
+                        retry_prompt: false, opacity: 1., unread: 0, running: 0,
+                    };
+                    for (n, expected) in [(2, many), (1, single), (0, State::Ready.label())] {
+                        assert!(view.tick(n));
+                        assert!(!view.tick(n));
+                        assert_eq!(view.state.heading(view.running).as_ref(), expected);
+                    }
+                    for state in [State::Error, State::Confirm, State::Dictation, State::Thinking] {
+                        view.state = state;
+                        assert!(!view.tick(1));
+                        assert_eq!(view.state.heading(view.running).as_ref(), state.label());
+                        assert!(!view.tick(0));
+                        assert_eq!(view.detail.as_ref(), "PTT");
+                    }
+                });
+            }
+        }
+    }
 
     #[test]
     fn unread_label_french_plural_and_cap() {
@@ -809,7 +1180,7 @@ mod tests {
         assert_eq!(nid.uID, TRAY_UID);
         assert_eq!(nid.uFlags, NIF_MESSAGE | NIF_ICON | NIF_TIP);
         assert_eq!(nid.uCallbackMessage, WM_TRAYICON);
-        assert_eq!(wide(&nid.szTip), TRAY_TIP);
+        assert_eq!(wide(&nid.szTip), tray_tip());
         // Pas de bulle à l'inscription.
         assert_eq!(nid.szInfo[0], 0);
         assert_eq!(nid.dwInfoFlags.0, 0);

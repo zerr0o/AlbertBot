@@ -6,19 +6,27 @@
 use super::ui::{self, c, Kind};
 use super::Settings;
 use crate::config::Notifications;
+use crate::i18n::{language, tr, Language};
 use crate::theme::*;
 use gpui::{prelude::*, *};
-use gpui_component::{switch::Switch, Disableable as _, Sizable as _};
 
 /// Non lues affichées au plus ; le reste est compté.
 const SHOWN: usize = 8;
 
 const HOW: [&str; 5] = [
     "AlbertBot ne parle jamais de lui-même. Un appui bref sur la touche agent, ou « lis mes notifications », lit les notifications non lues. Échap interrompt la lecture : ce qui n'a pas été lu reste non lu.",
-    "Les alertes des missions sont groupées : plusieurs missions terminées donnent une seule notification.",
-    "L'agenda signale chaque rendez-vous dix minutes avant. Ces alertes lisent l'agenda sans rien y créer, modifier ni supprimer.",
+    "Les notifications locales sont activées par défaut. Les alertes des missions sont groupées. Le bandeau suit les missions en cours même sans notifications.",
+    "L’agenda est désactivé par défaut. Activez-le pour autoriser sa lecture par MCP et recevoir une alerte dix minutes avant chaque rendez-vous.",
     "« Rappelle-moi dans deux minutes » crée un rappel AlbertBot, sans événement d'agenda. Il exige les notifications activées. Un rendez-vous demandé explicitement passe par l'agenda (MCP).",
     "De 22 h à 8 h, aucun bip, sauf avec « Bip aussi la nuit ». En mode Ne pas déranger, jamais de bip. Jamais de voix automatique : les notifications attendent dans la liste.",
+];
+
+const HOW_EN: [&str; 5] = [
+    "AlbertBot never speaks on its own. A short press on the agent key, or \"read my notifications\", reads unread notifications. Esc stops reading: anything not read stays unread.",
+    "Local notifications are on by default. Mission alerts are grouped. The overlay tracks active missions even with notifications off.",
+    "Calendar checks are off by default. Turn them on to allow read-only access via MCP and get an alert ten minutes before each appointment.",
+    "\"Remind me in two minutes\" creates an AlbertBot reminder, with no calendar event. It requires notifications to be on. An explicitly requested appointment goes through the calendar (MCP).",
+    "From 10 PM to 8 AM, no beep, unless \"Beep at night too\" is on. In Do Not Disturb mode, never a beep. Never an automatic voice: notifications wait in the list.",
 ];
 
 /// « Bip aussi la nuit » n'a de sens que si les notifications et le bip sont actifs.
@@ -33,17 +41,17 @@ fn may_test_chime(playing: bool, synthesizing: bool, previewing: bool) -> bool {
 
 /// Libellé du bouton de pause et valeur à passer à `inbox::suspend`.
 fn pause_action(suspended: bool) -> (&'static str, bool) {
-    if suspended { ("Reprendre", false) } else { ("Suspendre une heure", true) }
+    if suspended { (tr("Reprendre", "Resume"), false) } else { (tr("Suspendre une heure", "Pause for one hour"), true) }
 }
 
 /// État en un mot, d'après les réglages appliqués.
 fn state(enabled: bool, suspended: bool, unread: usize) -> (u32, String) {
     match (enabled, suspended, unread) {
-        (false, ..) => (FAINT, "Désactivées".into()),
-        (true, true, _) => (AMBER, "Suspendues pour une heure".into()),
-        (true, false, 0) => (GREEN, "Actives · aucune non lue".into()),
-        (true, false, 1) => (GREEN, "Actives · 1 non lue".into()),
-        (true, false, n) => (GREEN, format!("Actives · {n} non lues")),
+        (false, ..) => (FAINT, tr("Désactivées", "Off").into()),
+        (true, true, _) => (AMBER, tr("Suspendues pour une heure", "Paused for one hour").into()),
+        (true, false, 0) => (GREEN, tr("Actives · aucune non lue", "On · none unread").into()),
+        (true, false, 1) => (GREEN, tr("Actives · 1 non lue", "On · 1 unread").into()),
+        (true, false, n) => (GREEN, crate::tr_fmt!("Actives · {n} non lues", "On · {n} unread")),
     }
 }
 
@@ -64,7 +72,7 @@ fn switch_row(
     ui::setting_row(
         title,
         about,
-        Switch::new(id).small().checked(checked).disabled(disabled).on_click(cx.listener(
+        ui::toggle(id, checked, disabled, cx.listener(
             move |this, checked: &bool, _, cx| {
                 apply(&mut this.cfg.notifications, *checked);
                 cx.notify();
@@ -80,7 +88,13 @@ fn inbox(cx: &mut Context<Settings>) -> Div {
     let (color, word) = state(true, suspended, lines.len());
     let (label, hour) = pause_action(suspended);
     let (shown, more) = visible(&lines);
-    ui::section("Non lues", Some("Liste en lecture seule. Ces boutons agissent tout de suite, sans « Appliquer »."))
+    ui::section(
+        tr("Non lues", "Unread"),
+        Some(tr(
+            "Liste en lecture seule. Ces boutons agissent tout de suite, sans « Appliquer ».",
+            "Read-only list. These buttons act at once, without \"Apply\".",
+        )),
+    )
         .child(
             div()
                 .flex()
@@ -92,7 +106,7 @@ fn inbox(cx: &mut Context<Settings>) -> Div {
                     cx.notify();
                 })))
                 .when(!lines.is_empty(), |d| {
-                    d.child(ui::button("n-read", "Tout marquer comme lu", Kind::Secondary).on_click(cx.listener(
+                    d.child(ui::button("n-read", tr("Tout marquer comme lu", "Mark all as read"), Kind::Secondary).on_click(cx.listener(
                         |_, _, _, cx| {
                             crate::inbox::mark_all_read();
                             cx.notify();
@@ -121,7 +135,7 @@ fn inbox(cx: &mut Context<Settings>) -> Div {
                     })),
             )
         })
-        .when(more > 0, |d| d.child(ui::help(format!("Et {more} de plus, lues ensuite dans l'ordre."))))
+        .when(more > 0, |d| d.child(ui::help(crate::tr_fmt!("Et {more} de plus, lues ensuite dans l'ordre.", "And {more} more, read next in order."))))
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
@@ -130,15 +144,20 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     // Les actions immédiates suivent les réglages appliqués, pas ceux en cours d'édition.
     let live = crate::config::get().notifications.enabled;
     div()
-        .child(ui::page_title("Notifications", "Missions · agenda · écoute à la demande"))
+        .child(ui::page_title("Notifications", tr("Missions · agenda · écoute à la demande", "Missions · calendar · listen on demand")))
         .child(
-            ui::section("Fonctionnement", None)
-                .child(div().flex().flex_col().gap(px(6.)).children(HOW.iter().map(|&t| ui::help(t)))),
+            ui::section(tr("Fonctionnement", "How it works"), None).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(if matches!(language(), Language::En) { HOW_EN } else { HOW }.iter().map(|&t| ui::help(t))),
+            ),
         )
         .child(switch_row(
             cx,
             "n-enabled",
-            ("Notifications", "Désactivé : rien n'est collecté ni signalé. Effet après « Appliquer »."),
+            ("Notifications", tr("Désactivé : rien n'est collecté ni signalé. Effet après « Appliquer ».", "Off: nothing is collected or announced. Takes effect after \"Apply\".")),
             n.enabled,
             false,
             |n, v| n.enabled = v,
@@ -146,7 +165,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(switch_row(
             cx,
             "n-missions",
-            ("Missions", "Fin ou échec d'une tâche de fond, groupés en une alerte."),
+            ("Missions", tr("Fin ou échec d'une tâche de fond, groupés en une alerte.", "End or failure of a background task, grouped in one alert.")),
             n.missions,
             off,
             |n, v| n.missions = v,
@@ -154,7 +173,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(switch_row(
             cx,
             "n-agenda",
-            ("Agenda", "Rendez-vous à venir, dix minutes avant. Lecture seule."),
+            (tr("Agenda", "Calendar"), tr("Rendez-vous à venir, dix minutes avant. Lecture seule.", "Upcoming appointments, ten minutes ahead. Read-only.")),
             n.agenda,
             off,
             |n, v| n.agenda = v,
@@ -162,7 +181,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(switch_row(
             cx,
             "n-sound",
-            ("Bip", "Bip discret à l'arrivée d'une notification, de 8 h à 22 h."),
+            (tr("Bip", "Beep"), tr("Bip discret à l'arrivée d'une notification, de 8 h à 22 h.", "Soft beep when a notification arrives, from 8 AM to 10 PM.")),
             n.sound,
             off,
             |n, v| n.sound = v,
@@ -170,15 +189,21 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(switch_row(
             cx,
             "n-night",
-            ("Bip aussi la nuit", "Bip aussi de 22 h à 8 h. Jamais de voix ; le mode Ne pas déranger reste muet."),
+            (
+                tr("Bip aussi la nuit", "Beep at night too"),
+                tr(
+                    "Bip aussi de 22 h à 8 h. Jamais de voix ; le mode Ne pas déranger reste muet.",
+                    "Beep from 10 PM to 8 AM too. Never a voice; Do Not Disturb mode stays silent.",
+                ),
+            ),
             n.night_sound,
             night_locked(n),
             |n, v| n.night_sound = v,
         ))
         .child(ui::setting_row(
-            "Tester le bip",
-            "Joue le bip une fois. N'enregistre rien et n'active pas les alertes.",
-            ui::button("n-chime", "Tester le bip", Kind::Secondary).on_click(cx.listener(|this, _, _, _| {
+            tr("Tester le bip", "Test beep"),
+            tr("Joue le bip une fois. N'enregistre rien et n'active pas les alertes.", "Plays the beep once. Saves nothing and does not turn on alerts."),
+            ui::button("n-chime", tr("Tester le bip", "Test beep"), Kind::Secondary).on_click(cx.listener(|this, _, _, _| {
                 let speaker = &this.voice.speaker;
                 let previewing = matches!(speaker.preview_status(), Ok(Some(_)));
                 if may_test_chime(speaker.playing(), speaker.synthesizing(), previewing) {
@@ -188,7 +213,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         ))
         .when(live, |d| d.child(inbox(cx)))
         .when(!live && n.enabled, |d| {
-            d.child(div().pt(px(14.)).border_t_1().border_color(c(LINE)).child(ui::status(AMBER, "Appliquer pour activer les notifications")))
+            d.child(div().pt(px(14.)).border_t_1().border_color(c(LINE)).child(ui::status(AMBER, tr("Appliquer pour activer les notifications", "Apply to turn on notifications"))))
         })
 }
 
@@ -238,10 +263,10 @@ mod tests {
 
     #[test]
     fn night_switch_needs_notifications_and_sound() {
-        let on = Notifications { enabled: true, ..Default::default() };
+        let on = Notifications::default();
         assert!(!night_locked(&on));
         assert!(night_locked(&Notifications { sound: false, ..on.clone() }));
-        assert!(night_locked(&Notifications::default()));
+        assert!(night_locked(&Notifications { enabled: false, ..on }));
         // Désactivé par défaut : aucun bip de nuit sans choix explicite.
         assert!(!Notifications::default().night_sound);
     }

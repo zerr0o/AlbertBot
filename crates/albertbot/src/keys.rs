@@ -1,5 +1,6 @@
 //! Déclencheurs : une touche, un bouton de souris ou une combinaison tenue
 //! (« Ctrl gauche+Maj gauche »). Noms lisibles ↔ touches surveillées.
+use crate::i18n::Language;
 use crate::rawinput::MouseButton;
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender};
@@ -23,46 +24,62 @@ impl From<MouseButton> for Trigger {
     }
 }
 
-/// Noms des touches qui en ont un ; les modificateurs d'abord, c'est aussi
-/// l'ordre d'écriture d'une combinaison.
-const NAMED: &[(&str, Trigger)] = &[
-    ("Ctrl gauche", Trigger::Key(0xA2)),
-    ("Ctrl droit", Trigger::Key(0xA3)),
-    ("Maj gauche", Trigger::Key(0xA0)),
-    ("Maj droite", Trigger::Key(0xA1)),
-    ("Alt gauche", Trigger::Key(0xA4)),
-    ("Alt droit", Trigger::Key(0xA5)),
-    ("Win gauche", Trigger::Key(0x5B)),
-    ("Win droit", Trigger::Key(0x5C)),
-    ("Souris précédent", Trigger::Button(5)),
-    ("Souris suivant", Trigger::Button(6)),
-    ("Clic molette", Trigger::Button(4)),
-    ("Espace", Trigger::Key(0x20)),
-    ("Tab", Trigger::Key(0x09)),
-    ("Entrée", Trigger::Key(0x0D)),
-    ("Verr maj", Trigger::Key(0x14)),
-    ("Pause", Trigger::Key(0x13)),
-    ("Arrêt défil", Trigger::Key(0x91)),
-    ("Insert", Trigger::Key(0x2D)),
-    ("Suppr", Trigger::Key(0x2E)),
+/// Nom enregistré (FR), libellé anglais et touche. Les modificateurs d'abord.
+const NAMED: &[(&str, &str, Trigger)] = &[
+    ("Ctrl gauche", "Left Ctrl", Trigger::Key(0xA2)),
+    ("Ctrl droit", "Right Ctrl", Trigger::Key(0xA3)),
+    ("Maj gauche", "Left Shift", Trigger::Key(0xA0)),
+    ("Maj droite", "Right Shift", Trigger::Key(0xA1)),
+    ("Alt gauche", "Left Alt", Trigger::Key(0xA4)),
+    ("Alt droit", "Right Alt", Trigger::Key(0xA5)),
+    ("Win gauche", "Left Win", Trigger::Key(0x5B)),
+    ("Win droit", "Right Win", Trigger::Key(0x5C)),
+    ("Souris précédent", "Mouse back", Trigger::Button(5)),
+    ("Souris suivant", "Mouse forward", Trigger::Button(6)),
+    ("Clic molette", "Middle click", Trigger::Button(4)),
+    ("Espace", "Space", Trigger::Key(0x20)),
+    ("Tab", "Tab", Trigger::Key(0x09)),
+    ("Entrée", "Enter", Trigger::Key(0x0D)),
+    ("Verr maj", "Caps Lock", Trigger::Key(0x14)),
+    ("Pause", "Pause", Trigger::Key(0x13)),
+    ("Arrêt défil", "Scroll Lock", Trigger::Key(0x91)),
+    ("Insert", "Insert", Trigger::Key(0x2D)),
+    ("Suppr", "Delete", Trigger::Key(0x2E)),
 ];
 
-/// Nom d'une touche : nom propre, F1 à F24, lettre, chiffre, sinon son code.
+/// Nom stable pour le TOML, même quand la capture se fait en anglais.
 pub fn name(t: Trigger) -> String {
-    if let Some((n, _)) = NAMED.iter().find(|(_, x)| *x == t) {
-        return n.to_string();
+    key_name(t, Language::Fr)
+}
+
+fn key_name(t: Trigger, lang: Language) -> String {
+    if let Some(&(fr, en, _)) = NAMED.iter().find(|(_, _, x)| *x == t) {
+        return match lang { Language::Fr => fr, Language::En => en }.into();
     }
     match t {
         Trigger::Key(vk @ 0x70..=0x87) => format!("F{}", vk - 0x6F),
         Trigger::Key(vk @ (0x30..=0x39 | 0x41..=0x5A)) => (vk as u8 as char).to_string(),
+        Trigger::Key(vk) if lang == Language::En => format!("Key {vk}"),
+        Trigger::Button(b) if lang == Language::En => format!("Button {b}"),
         Trigger::Key(vk) => format!("Touche {vk}"),
         Trigger::Button(b) => format!("Bouton {b}"),
     }
 }
 
+/// Affichage uniquement : ne jamais réécrire une combinaison inconnue.
+pub fn label(chord: &str) -> String {
+    let lang = crate::i18n::language();
+    if lang == Language::En {
+        if let Some(keys) = parse_chord(chord) {
+            return keys.into_iter().map(|t| key_name(t, lang)).collect::<Vec<_>>().join("+");
+        }
+    }
+    chord.to_string()
+}
+
 pub fn parse(text: &str) -> Option<Trigger> {
     let text = text.trim();
-    if let Some((_, t)) = NAMED.iter().find(|(n, _)| n.eq_ignore_ascii_case(text)) {
+    if let Some((_, _, t)) = NAMED.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(text)) {
         return Some(*t);
     }
     let upper = text.to_ascii_uppercase();
@@ -86,7 +103,7 @@ pub fn parse_chord(text: &str) -> Option<Vec<Trigger>> {
 
 /// Écrit une combinaison, modificateurs d'abord.
 pub fn chord_name(keys: &HashSet<Trigger>) -> String {
-    let rank = |t: &Trigger| NAMED.iter().position(|(_, x)| x == t).unwrap_or(usize::MAX);
+    let rank = |t: &Trigger| NAMED.iter().position(|(_, _, x)| x == t).unwrap_or(usize::MAX);
     let mut sorted: Vec<Trigger> = keys.iter().copied().collect();
     sorted.sort_by_key(|t| (rank(t), *t));
     sorted.into_iter().map(name).collect::<Vec<_>>().join("+")
@@ -165,6 +182,29 @@ mod tests {
         assert_eq!(parse("f13"), Some(Trigger::Key(0x7C)));
         assert_eq!(parse("inconnue"), None);
         assert_eq!(parse_chord("Ctrl gauche+inconnue"), None);
+    }
+
+    #[test]
+    fn switching_shortcut_labels_preserves_saved_names() {
+        use crate::config::{Config, TEST_CONFIG};
+        let mut cfg = Config::default();
+        let saved = "Ctrl gauche+Win gauche";
+        let chord = set(&["Win gauche", "Ctrl gauche"]);
+        assert_eq!(label(saved), saved);
+        cfg.language = Language::En;
+        TEST_CONFIG.sync_scope(cfg.into(), || {
+            assert_eq!(label(saved), "Left Ctrl+Left Win");
+            assert_eq!(label("Souris suivant"), "Mouse forward");
+            assert_eq!(label("Maj droite+Touche 222+F8"), "Right Shift+Key 222+F8");
+            assert_eq!(label("Ctrl gauche+custom"), "Ctrl gauche+custom");
+            assert_eq!(chord_name(&chord), saved);
+            assert!(active(&[saved.into()], &chord));
+            for &(fr, en, t) in NAMED {
+                assert_eq!(label(fr), en);
+                assert_eq!(name(t), fr);
+            }
+        });
+        assert_eq!(label(saved), saved);
     }
 
     #[test]

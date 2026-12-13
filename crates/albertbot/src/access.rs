@@ -1,5 +1,5 @@
-//! Dossiers autorisés : l'agent y agit sans confirmation. Ailleurs, chaque
-//! action demande une confirmation vocale.
+//! Ces autorisations concernent uniquement les outils de fichiers. Elles ne
+//! couvrent ni PowerShell, ni l'écran, ni les appels MCP.
 use std::path::{Component, Path, PathBuf};
 
 /// Chemin absolu, sans `.` ni `..`, liens résolus pour la partie qui existe.
@@ -46,7 +46,7 @@ pub fn is_allowed(path: &Path, allowed_dirs: &[String]) -> bool {
 }
 
 /// Dossiers autorisés : ceux des réglages, plus le dossier de travail et le
-/// dossier des skills fournis avec AlbertBot, toujours autorisés.
+/// dossier des skills fournis avec AlbertBot. Les écritures sensibles restent protégées.
 pub fn allowed(cfg_dirs: &[String]) -> Vec<String> {
     let builtin = [crate::config::work_dir(), crate::config::skills_dir()];
     cfg_dirs.iter().cloned().chain(builtin.iter().map(|d| d.display().to_string())).collect()
@@ -56,37 +56,6 @@ pub fn allowed(cfg_dirs: &[String]) -> Vec<String> {
 /// celui fourni avec AlbertBot.
 pub fn work_dir(cfg_dirs: &[String]) -> PathBuf {
     cfg_dirs.first().map(PathBuf::from).unwrap_or_else(crate::config::work_dir)
-}
-
-/// Vrai si une commande PowerShell peut toucher autre chose que son dossier
-/// courant : chemin absolu ou UNC hors des dossiers autorisés, remontée `..`,
-/// dossier personnel, variable d'environnement.
-/// ponytail: heuristique sur le texte, pas un bac à sable. Une commande qui
-/// construit un chemin (concaténation, appel .NET) passe au travers. Pour une
-/// vraie barrière : exécuter dans un conteneur ou sous un compte restreint.
-pub fn shell_leaves_allowed(command: &str, allowed_dirs: &[String]) -> bool {
-    let lower = command.to_lowercase();
-    if ["..", "~", "$env:", "$home", "\\\\", "%"].iter().any(|m| lower.contains(m)) {
-        return true;
-    }
-    let bytes = command.as_bytes();
-    for i in 1..bytes.len() {
-        let drive = bytes[i] == b':'
-            && bytes[i - 1].is_ascii_alphabetic()
-            && (i < 2 || !bytes[i - 2].is_ascii_alphanumeric())
-            && matches!(bytes.get(i + 1), Some(b'\\' | b'/'));
-        if !drive {
-            continue;
-        }
-        let end = command[i..]
-            .find(|c: char| matches!(c, '"' | '\'' | ';' | '|' | ')' | '\n') || c.is_whitespace())
-            .map_or(command.len(), |n| i + n);
-        let path = resolve(&command[i - 1..end], Path::new(""));
-        if !is_allowed(&path, allowed_dirs) {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -110,22 +79,6 @@ mod tests {
         assert!(!is_allowed(&resolve(&root.join("ok-voisin/x").display().to_string(), &base), &allowed));
         assert!(!is_allowed(&resolve("C:/Windows/System32/drivers/etc/hosts", &base), &allowed));
         assert!(!is_allowed(&resolve("a.txt", &base), &[]));
-        std::fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn shell_heuristic_flags_paths_outside() {
-        let root = sandbox("shell");
-        // Chemin tel qu'un utilisateur l'écrit : sans le préfixe canonique `\\?\`.
-        let ok = root.join("ok").display().to_string().replace(r"\\?\", "");
-        let allowed = vec![ok.clone()];
-        assert!(!shell_leaves_allowed("Get-ChildItem | Sort-Object Length", &allowed));
-        assert!(!shell_leaves_allowed(&format!("Get-Content '{ok}\\a.txt'"), &allowed));
-        assert!(!shell_leaves_allowed("Invoke-WebRequest https://example.com -OutFile page.html", &allowed));
-        assert!(shell_leaves_allowed("Remove-Item C:\\Windows\\Temp -Recurse", &allowed));
-        assert!(shell_leaves_allowed("Get-Content ..\\secret.txt", &allowed));
-        assert!(shell_leaves_allowed("ls $env:USERPROFILE", &allowed));
-        assert!(shell_leaves_allowed("ls ~", &allowed));
         std::fs::remove_dir_all(root).ok();
     }
 }

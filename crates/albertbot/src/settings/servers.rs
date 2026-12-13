@@ -3,12 +3,11 @@
 use super::ui::{self, c, Kind};
 use super::{field, field_on, input, line, set, tokio, unique_name, Settings};
 use crate::config::McpServer;
+use crate::i18n::tr;
 use crate::theme::*;
 use crate::tools::mcp;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::switch::Switch;
-use gpui_component::Sizable;
 use std::collections::BTreeMap;
 
 pub enum Probe {
@@ -40,12 +39,23 @@ fn lines(s: InputState) -> InputState {
     s.auto_grow(2, 8)
 }
 
+/// Placeholders traduits : nom, arguments, variables, URL.
+fn hints() -> [&'static str; 4] {
+    [
+        tr("nom", "name"),
+        tr("-y @modelcontextprotocol/server-filesystem C:/travail", "-y @modelcontextprotocol/server-filesystem C:/work"),
+        tr("CLE=valeur", "KEY=value"),
+        tr("https://exemple.com/mcp", "https://example.com/mcp"),
+    ]
+}
+
 impl Servers {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
+        let [name, args, env, url] = hints();
         Self {
             selected: String::new(),
             http: false,
-            name: field_on(window, cx, "nom", line, |s, ev, v, window, cx| {
+            name: field_on(window, cx, name, line, |s, ev, v, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     rename(s, v, window, cx);
                 }
@@ -55,17 +65,17 @@ impl Servers {
                     m.command = v.trim().to_string();
                 }
             }),
-            args: field(window, cx, "-y @modelcontextprotocol/server-filesystem C:/travail", lines, |s, v| {
+            args: field(window, cx, args, lines, |s, v| {
                 if let Some(m) = current(s) {
                     m.args = parse_args(v);
                 }
             }),
-            env: field(window, cx, "CLE=valeur", lines, |s, v| {
+            env: field(window, cx, env, lines, |s, v| {
                 if let Some(m) = current(s) {
                     m.env = parse_pairs(v, '=');
                 }
             }),
-            url: field(window, cx, "https://exemple.com/mcp", line, |s, v| {
+            url: field(window, cx, url, line, |s, v| {
                 if let Some(m) = current(s) {
                     m.url = v.trim().to_string();
                 }
@@ -138,6 +148,14 @@ fn toggle(list: &mut Vec<String>, tool: &str) {
     }
 }
 
+/// Réapplique les placeholders après un changement de langue.
+pub fn placeholders(s: &Settings, window: &mut Window, cx: &mut App) {
+    let f = &s.servers;
+    for (state, text) in [&f.name, &f.args, &f.env, &f.url].into_iter().zip(hints()) {
+        state.update(cx, |i, cx| i.set_placeholder(text, window, cx));
+    }
+}
+
 pub fn select(s: &mut Settings, name: Option<String>, window: &mut Window, cx: &mut Context<Settings>) {
     let name = name
         .filter(|n| s.cfg.mcp.contains_key(n))
@@ -162,7 +180,7 @@ fn rename(s: &mut Settings, new: &str, window: &mut Window, cx: &mut Context<Set
         return;
     }
     if new.is_empty() || s.cfg.mcp.contains_key(new) {
-        s.note = format!("Nom refusé : « {new} » est vide ou déjà pris.");
+        s.note = crate::tr_fmt!("Nom refusé : « {new} » est vide ou déjà pris.", "Name rejected: \"{new}\" is empty or already used.");
         set(&s.servers.name, old, window, cx);
         return;
     }
@@ -230,7 +248,7 @@ fn state_color(s: &Settings, name: &str) -> u32 {
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let list = div()
-        .w(px(208.))
+        .when(!s.compact, |d| d.w(px(208.)))
         .flex_none()
         .flex()
         .flex_col()
@@ -244,12 +262,13 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     div()
                         .text_size(px(TEXT_CAPTION))
                         .text_color(c(FAINT))
-                        .child(if m.enabled { "activé" } else { "désactivé" }),
+                        .child(if m.enabled { tr("activé", "enabled") } else { tr("désactivé", "disabled") }),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| select(this, Some(n.clone()), window, cx)))
         }))
-        .child(div().pt(px(8.)).child(ui::button("s-add", "Ajouter un serveur", Kind::Secondary).on_click(
-            cx.listener(|this, _, window, cx| {
+        .child(div().pt(px(8.)).child(ui::button("s-add", tr("Ajouter un serveur", "Add server"), Kind::Secondary).on_click(
+            cx.listener(|this, e: &ClickEvent, window, cx| {
+                if e.click_count() != 1 { return; }
                 let name = unique_name(&this.cfg.mcp, "serveur");
                 this.cfg.mcp.insert(name.clone(), McpServer::default());
                 select(this, Some(name), window, cx);
@@ -257,52 +276,59 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         )));
 
     let detail = if s.servers.selected.is_empty() {
-        div().child(ui::help("Aucun serveur. Ajoutez-en un pour donner de nouveaux outils à AlbertBot."))
+        div().child(ui::help(tr(
+            "Aucun serveur. Ajoutez-en un pour donner de nouveaux outils à AlbertBot.",
+            "No servers. Add one to give AlbertBot new tools.",
+        )))
     } else {
         render_detail(s, cx)
     };
 
     div()
-        .child(ui::page_title("Serveurs MCP", "Outils externes · stdio ou HTTP · liste blanche"))
+        .child(ui::page_title(tr("Serveurs MCP", "MCP servers"), tr("Outils externes · stdio ou HTTP · liste blanche", "External tools · stdio or HTTP · allowlist")))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(12.)).flex_wrap()
                 .pb(px(14.))
-                .child(ui::button("s-refresh", "Reconnecter les serveurs", Kind::Secondary).on_click(cx.listener(
-                    |this, _, _, cx| {
+                .child(ui::button("s-refresh", tr("Reconnecter les serveurs", "Reconnect servers"), Kind::Secondary).on_click(cx.listener(
+                    |this, e: &ClickEvent, _, cx| {
+                        if e.click_count() != 1 { return; }
                         crate::orchestrator::refresh();
-                        this.note = "Serveurs reconnectés avec les réglages appliqués.".into();
+                        this.note = tr("Reconnexion demandée avec les réglages appliqués.", "Reconnection requested with the applied settings.").into();
                         cx.notify();
                     },
                 )))
-                .child(ui::button("s-discover", "Actualiser la découverte", Kind::Secondary).on_click(cx.listener(
-                    |this, _, _, cx| {
+                .child(ui::button("s-discover", tr("Actualiser la découverte", "Refresh discovery"), Kind::Secondary).on_click(cx.listener(
+                    |this, e: &ClickEvent, _, cx| {
+                        if e.click_count() != 1 { return; }
                         for name in enabled(&this.cfg.mcp) {
                             test(this, name, cx);
                         }
                         cx.notify();
                     },
                 )))
-                .child(div().flex_1().min_w(px(0.)).child(ui::help(
+                .child(div().flex_1().min_w(px(0.)).child(ui::help(tr(
                     "Actualiser : relit les outils de chaque serveur dans cette fenêtre. Reconnecter : relance les serveurs utilisés par AlbertBot.",
-                ))),
+                    "Refresh: reloads the tools of each server in this window. Reconnect: restarts the servers that AlbertBot uses.",
+                )))),
         )
         .child(
             div()
                 .flex()
-                .gap(px(28.))
+                .when(s.compact, |d| d.flex_col())
+                .gap(px(20.))
                 .py(px(18.))
                 .border_t_1()
                 .border_color(c(LINE))
                 .child(list)
-                .child(div().flex_1().min_w(px(0.)).child(detail)),
+                .child(div().when(!s.compact, |d| d.flex_1()).min_w(px(0.)).child(detail)),
         )
 }
 
-fn lines_input(state: &Entity<InputState>) -> Input {
-    Input::new(state).font_family(FONT_MONO).text_size(px(TEXT_UI))
+fn lines_input(state: &Entity<InputState>) -> Div {
+    ui::input_target(Input::new(state).font_family(FONT_MONO).text_size(px(TEXT_UI)))
 }
 
 fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
@@ -314,17 +340,14 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .items_center()
         .gap(px(8.))
         .child(
-            Switch::new("s-enabled")
-                .small()
-                .checked(m.enabled)
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            ui::toggle("s-enabled", m.enabled, false, cx.listener(|this, checked: &bool, _, cx| {
                     if let Some(m) = current(this) {
                         m.enabled = *checked;
                     }
                     cx.notify();
                 })),
         )
-        .child(div().text_color(c(MUTED)).child("Activé"));
+        .child(div().text_color(c(MUTED)).child(tr("Activé", "Enabled")));
 
     let kind = ui::segmented([("stdio", false), ("HTTP", true)].map(|(text, http)| {
         ui::segment(SharedString::from(format!("type-{text}")), text, f.http == http)
@@ -337,33 +360,44 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
             .flex_col()
             .gap(px(18.))
             .child(ui::block("URL").child(input(&f.url, true)))
-            .child(ui::block("En-têtes").child(lines_input(&f.headers)).child(ui::help("Un par ligne : Nom: valeur.")))
+            .child(
+                ui::block(tr("En-têtes", "Headers"))
+                    .child(lines_input(&f.headers))
+                    .child(ui::help(tr("Un par ligne : Nom: valeur.", "One per line: Name: value."))),
+            )
     } else {
         div()
             .flex()
             .flex_col()
             .gap(px(18.))
             .child(
-                ui::block("Commande")
+                ui::block(tr("Commande", "Command"))
                     .child(input(&f.command, true))
-                    .child(ui::help("Lancée par cmd /C : npx, uvx et les scripts .cmd fonctionnent.")),
+                    .child(ui::help(tr(
+                        "Lancée par cmd /C : npx, uvx et les scripts .cmd fonctionnent.",
+                        "Run by cmd /C: npx, uvx and .cmd scripts work.",
+                    ))),
             )
-            .child(ui::block("Arguments").child(lines_input(&f.args)).child(ui::help(
+            .child(ui::block("Arguments").child(lines_input(&f.args)).child(ui::help(tr(
                 "Un par ligne, ou séparés par des espaces. Guillemets pour un argument qui contient des espaces.",
-            )))
+                "One per line, or separated by spaces. Use quotes for an argument that contains spaces.",
+            ))))
             .child(
-                ui::block("Variables d'environnement")
+                ui::block(tr("Variables d'environnement", "Environment variables"))
                     .child(lines_input(&f.env))
-                    .child(ui::help("Une par ligne : CLE=valeur.")),
+                    .child(ui::help(tr("Une par ligne : CLE=valeur.", "One per line: KEY=value."))),
             )
     };
 
     let probe = f.probes.get(&f.selected);
     let outcome = match probe {
-        None => ui::status(FAINT, "Pas encore testé"),
-        Some(Probe::Running) => ui::status(BLUE, "Connexion…"),
-        Some(Probe::Done(t)) => ui::status(GREEN, format!("Connecté · {} outil{}", t.len(), if t.len() > 1 { "s" } else { "" })),
-        Some(Probe::Failed(e)) => ui::status(RED, format!("Échec · {e}")),
+        None => ui::status(FAINT, tr("Pas encore testé", "Not tested yet")),
+        Some(Probe::Running) => ui::status(BLUE, tr("Connexion…", "Connecting…")),
+        Some(Probe::Done(t)) => {
+            let pl = if t.len() > 1 { "s" } else { "" };
+            ui::status(GREEN, crate::tr_fmt!("Connecté · {} outil{pl}", "Connected · {} tool{pl}", t.len()))
+        }
+        Some(Probe::Failed(e)) => ui::status(RED, crate::tr_fmt!("Échec · {e}", "Failed · {e}")),
     };
     let running = matches!(probe, Some(Probe::Running));
 
@@ -374,13 +408,16 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
     };
     for name in &m.tools {
         if !tools.iter().any(|(n, _)| n == name) {
-            tools.push((name.clone(), "Absent du dernier test".into()));
+            tools.push((name.clone(), tr("Absent du dernier test", "Missing from the last test").into()));
         }
     }
     let summary = match (m.tools.len(), tools.len()) {
-        (_, 0) => "Testez le serveur pour lister ses outils.".to_string(),
-        (0, n) => format!("Aucune case cochée : les {n} outils sont exposés."),
-        (k, n) => format!("{k} outil{} exposé{} sur {n}.", if k > 1 { "s" } else { "" }, if k > 1 { "s" } else { "" }),
+        (_, 0) => tr("Testez le serveur pour lister ses outils.", "Test the server to list its tools.").to_string(),
+        (0, n) => crate::tr_fmt!("Aucune case cochée : les {n} outils sont exposés.", "No box checked: all {n} tools are exposed."),
+        (k, n) => {
+            let pl = if k > 1 { "s" } else { "" };
+            crate::tr_fmt!("{k} outil{pl} exposé{pl} sur {n}.", "{k} of {n} tool{pl} exposed.")
+        }
     };
 
     div()
@@ -392,14 +429,14 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 .flex()
                 .items_end()
                 .gap(px(16.))
-                .child(ui::block("Nom").flex_1().child(input(&f.name, false)))
+                .child(ui::block(tr("Nom", "Name")).flex_1().child(input(&f.name, false)))
                 .child(enabled),
         )
         .child(ui::block("Type").child(div().flex().child(kind)))
         .child(transport)
         .child(
             div().flex().items_center().gap(px(12.)).child(
-                ui::button("s-test", "Tester", Kind::Secondary).on_click(cx.listener(move |this, _, _, cx| {
+                ui::button("s-test", tr("Tester", "Test"), Kind::Secondary).on_click(cx.listener(move |this, _, _, cx| {
                     if !running {
                         test(this, this.servers.selected.clone(), cx);
                         cx.notify();
@@ -409,8 +446,11 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
             .child(div().flex_1().min_w(px(0.)).child(outcome)),
         )
         .child(
-            ui::block("Outils exposés")
-                .child(ui::status(AMBER, "Chaque outil exposé allonge le prompt et ralentit la première réponse."))
+            ui::block(tr("Outils exposés", "Exposed tools"))
+                .child(ui::status(AMBER, tr(
+                    "Chaque outil exposé allonge le prompt et ralentit la première réponse.",
+                    "Each exposed tool makes the prompt longer and slows the first response.",
+                )))
                 .child(ui::help(summary))
                 .child(div().flex().flex_col().gap(px(2.)).children(tools.into_iter().map(|(name, description)| {
                     let checked = m.tools.contains(&name);
@@ -428,7 +468,9 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 }))),
         )
         .child(div().child(
-            ui::button("s-remove", "Supprimer le serveur", Kind::Danger).on_click(cx.listener(|this, _, window, cx| {
+            ui::button("s-remove", tr("Supprimer le serveur", "Remove server"), Kind::Danger).on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                if e.click_count() != 1 { return; }
+                this.page_focus.focus(window);
                 let name = this.servers.selected.clone();
                 this.cfg.mcp.remove(&name);
                 this.servers.probes.remove(&name);

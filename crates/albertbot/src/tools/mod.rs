@@ -21,50 +21,70 @@ pub enum Output {
     Image(String, String),
 }
 
-/// Ce dont un outil a besoin pendant un tour.
+/// Une instance par tour. Un refus est terminal, un accord n’est jamais mémorisé.
 pub struct Ctx {
-    /// Levé quand le tour est annulé (Échap, nouvelle demande).
     pub cancel: Arc<AtomicBool>,
-    pub confirm: Arc<Confirm>,
-    /// L'utilisateur a déjà dit oui pendant cette tâche : les actions
-    /// suivantes hors des dossiers autorisés ne redemandent pas.
-    pub granted: AtomicBool,
-    // Une tâche de fond ne peut pas ouvrir une question vocale spontanée.
+    confirm: Arc<Confirm>,
     background: bool,
     blocked: AtomicBool,
 }
 
 impl Ctx {
     pub fn new(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
-        Self { cancel, confirm, granted: AtomicBool::new(false), background: false, blocked: AtomicBool::new(false) }
+        Self { cancel, confirm, background: false, blocked: AtomicBool::new(false) }
     }
 
     pub(crate) fn background(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
         Self { background: true, ..Self::new(cancel, confirm) }
     }
 
-    pub(crate) fn blocked(&self) -> bool {
-        self.blocked.load(Ordering::Relaxed)
+    pub(crate) fn blocked(&self) -> bool { self.blocked.load(Ordering::Acquire) }
+
+    // Fermer aussi la fenêtre entre l’erreur CPAL et l’annulation du tour.
+    // Les missions indépendantes n’utilisent pas la session vocale.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || (!self.background && self.confirm.audio_failed())
     }
 
-    /// Demande une confirmation, sauf si elle a déjà été donnée pour cette tâche.
+    pub(crate) fn stopped(&self) -> bool { self.blocked() || self.cancelled() }
+
+    pub(crate) fn deny(&self) { self.blocked.store(true, Ordering::Release); }
+
+    /// Évaluer l'autorisation à chaque itération, jamais au début du lot. Les
+    /// appels sautés gardent le résultat `tool` exigé par le protocole.
+    pub(crate) fn batch<'a>(&'a self, calls: &'a [crate::llm::ToolCall])
+        -> impl Iterator<Item = Result<&'a crate::llm::ToolCall, Value>> + 'a {
+        calls.iter().map(move |call| {
+            if self.stopped() {
+                Err(crate::llm::tool_result(call, crate::i18n::tr(
+                    "Non exécuté : opération refusée ou annulée.", "Skipped: operation denied or cancelled.")))
+            } else {
+                Ok(call)
+            }
+        })
+    }
+
+    /// Refus terminal pour toute opération qui ne peut pas être présentée ou autorisée.
+    pub(crate) async fn require(&self, spoken: &str, shown: &str) -> Result<()> {
+        if !self.confirm(spoken, shown).await {
+            bail!(crate::i18n::tr("Action non confirmée. Ne pas réessayer.", "Action not confirmed. Do not retry."));
+        }
+        Ok(())
+    }
+
     pub async fn confirm(&self, spoken: &str, shown: &str) -> bool {
-        if self.background {
-            self.blocked.store(true, Ordering::Relaxed);
+        // Ni question spontanée en arrière-plan, ni accord obtenu après Échap.
+        if self.stopped() || self.background || !self.confirm.ask(spoken, shown).await || self.stopped() {
+            self.deny();
             return false;
         }
-        if self.granted.load(Ordering::Relaxed) {
-            return true;
-        }
-        let yes = self.confirm.ask(spoken, shown).await;
-        self.granted.store(yes, Ordering::Relaxed);
-        yes
+        true
     }
 }
 
 pub struct Registry {
-    schemas: Vec<Value>,
-    desktop: Arc<Desktop>,
+    /// Absent quand le pilotage de l’écran est désactivé.
+    desktop: Option<Arc<Desktop>>,
     files: files::Files,
     mcp: mcp::Hub,
     log_path: std::path::PathBuf,
@@ -88,14 +108,33 @@ impl Registry {
     /// les erreurs de connexion : un serveur en panne n'empêche pas le démarrage.
     pub async fn new(cfg: &Config, desktop: Arc<Desktop>, log_path: std::path::PathBuf) -> (Self, Vec<String>) {
         let (mcp, errors) = mcp::Hub::connect(&cfg.mcp).await;
+        let files = files::Files::new(&cfg.files);
+        let desktop = cfg.agent.computer_use.then_some(desktop);
+        (Self { desktop, files, mcp, log_path, agenda_wake: Arc::default() }, errors)
+    }
+
+    /// Vrai registre sans bureau ni MCP : seul `root/ok` (créé par l’appelant)
+    /// est autorisé, toute autre cible demande confirmation.
+    #[cfg(test)]
+    pub(crate) fn simulated(root: &std::path::Path) -> Self {
+        Self {
+            desktop: None, files: files::Files::simulated(&root.join("ok")), mcp: mcp::Hub::default(),
+            log_path: root.join("latency.jsonl"), agenda_wake: Arc::default(),
+        }
+    }
+
+    /// Reconstruire les libellés dans la langue active sans rouvrir les serveurs.
+    pub fn schemas(&self) -> Vec<Value> {
         let mut schemas = vec![schema(
             "get_time",
-            "Renvoie la date, le jour de la semaine, l'heure locale et le décalage UTC en vigueur.",
+            crate::i18n::tr("Renvoie la date, le jour de la semaine, l’heure locale et le décalage UTC.",
+                "Returns the date, weekday, local time and UTC offset."),
             json!({ "type": "object", "properties": {} }),
         )];
         schemas.push(schema(
             "log_read",
-            "Lit le journal d'AlbertBot depuis son démarrage : demandes, appels d'outils avec arguments et résultats, erreurs, latences. last = nombre d'événements les plus récents (100 par défaut). contains = ne garde que les lignes qui contiennent ce texte.",
+            crate::i18n::tr("Lit le journal de diagnostic de cette session. last : nombre d’événements récents (100 par défaut). contains : filtre par texte.",
+                "Reads this session’s diagnostics. last: recent event count (default 100). contains: filter by text."),
             json!({ "type": "object", "properties": {
                 "last": { "type": "integer", "minimum": 1 },
                 "contains": { "type": "string" }
@@ -103,27 +142,23 @@ impl Registry {
         ));
         schemas.push(schema(
             "settings_reload",
-            "Recharge les réglages d'AlbertBot depuis son fichier, à la fin de la réponse en cours : fournisseur, touches, voix, serveurs MCP (reconnexion et nouvelle liste d'outils). À appeler après avoir modifié le fichier de réglages.",
+            crate::i18n::tr("Après accord, recharge les réglages non sensibles à la fin de la réponse. Les permissions, fournisseurs et serveurs requièrent une intervention dans Réglages.",
+                "With approval, reload non-sensitive settings after this reply. Permissions, providers and servers can only be changed in Settings."),
             json!({ "type": "object", "properties": {} }),
         ));
-        if cfg.agent.computer_use {
+        if self.desktop.is_some() {
             schemas.extend(computer::schemas());
         }
         schemas.extend(files::schemas());
         schemas.push(shell::spec());
-        schemas.extend(mcp.schemas());
-        let files = files::Files::new(&cfg.files);
-        (Self { schemas, desktop, files, mcp, log_path, agenda_wake: Arc::default() }, errors)
-    }
-
-    pub fn schemas(&self) -> &[Value] {
-        &self.schemas
+        schemas.extend(self.mcp.schemas());
+        schemas
     }
 
     /// Le modèle a fini de piloter l'écran : retire la bordure orange et
     /// relâche les touches tenues.
     pub fn release_desktop(&self) {
-        self.desktop.release();
+        if let Some(desktop) = &self.desktop { desktop.release(); }
     }
 
     /// Lecture seule de l'agenda pour les rappels autonomes : réponse JSON
@@ -138,35 +173,40 @@ impl Registry {
         self.agenda_wake.clone()
     }
 
-    pub fn names(&self) -> Vec<String> {
-        self.schemas
-            .iter()
-            .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
-            .collect()
-    }
-
     pub async fn execute(&self, name: &str, args: Value, ctx: &Ctx) -> Result<Output> {
+        if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
         match name {
             "get_time" => Ok(Output::Text(local_time())),
             "settings_reload" => {
-                let text = std::fs::read_to_string(crate::config::path())?;
-                let cfg = Config::parse(&text).map_err(|e| anyhow::anyhow!("fichier de réglages invalide, rien n'est rechargé : {e}"))?;
+                let cfg = Config::load(&crate::config::path())?.ok_or_else(|| anyhow::anyhow!(crate::i18n::tr(
+                    "Fichier de réglages absent. Aucun changement.", "Settings file not found. No changes made."
+                )))?;
+                let live = crate::config::get();
+                // Ni un fichier écrit par un outil, ni son rechargement ne donnent de nouveaux droits.
+                if !cfg.same_protected_settings(&live) {
+                    ctx.deny();
+                    bail!(crate::i18n::tr(
+                        "Modification sensible refusée. Faites ce changement dans Réglages puis cliquez sur Appliquer.",
+                        "Sensitive change refused. Make the change in Settings and click Apply."
+                    ));
+                }
+                ctx.require(
+                    crate::i18n::tr("Recharger les réglages et reconnecter les serveurs ?", "Reload settings and reconnect servers?"),
+                    crate::i18n::tr("Recharger le fichier des réglages et reconnecter les serveurs MCP ?", "Reload the settings file and reconnect MCP servers?")
+                ).await?;
                 crate::orchestrator::apply_config_after_turn(cfg);
-                Ok(Output::Text("réglages valides : ils seront rechargés à la fin de cette réponse".into()))
+                Ok(Output::Text(crate::i18n::tr("Réglages valides : ils seront rechargés à la fin de cette réponse.", "Valid settings: they will reload after this reply.").into()))
             }
             "log_read" => {
                 let text = std::fs::read_to_string(&self.log_path)?;
                 Ok(Output::Text(log_tail(&text, args["last"].as_u64().unwrap_or(100) as usize, args["contains"].as_str())))
             }
             n if n.starts_with("computer_") => {
-                // Captures et pauses bloquantes : hors du runtime async.
-                let desktop = self.desktop.clone();
-                let cancel = ctx.cancel.clone();
-                let name = name.to_string();
-                tokio::task::spawn_blocking(move || {
-                    computer::execute(&desktop, &name, &args, &|| cancel.load(Ordering::Relaxed))
-                })
-                .await?
+                let Some(desktop) = &self.desktop else {
+                    ctx.deny();
+                    bail!(crate::i18n::tr("Contrôle du PC désactivé.", "Computer use is off."));
+                };
+                computer::dispatch(desktop.clone(), n, args, ctx).await
             }
             n if n.starts_with("file_") => self.files.execute(name, &args, ctx).await.map(Output::Text),
             "shell" => shell::execute(&self.files, &args, ctx).await.map(Output::Text),
@@ -176,11 +216,12 @@ impl Registry {
                 if heure::guarded(n) {
                     heure::check_agenda(&args).map_err(anyhow::Error::msg)?;
                 }
+                self.mcp.authorize(n, &args, ctx).await?;
                 let result = self.mcp.call(n, args).await;
                 after_mcp_call(&self.mcp, &self.agenda_wake, n, result.is_ok());
                 result.map(Output::Text)
             }
-            other => bail!("outil inconnu : {other}"),
+            other => bail!(crate::tr_fmt!("outil inconnu : {other}", "unknown tool: {other}")),
         }
     }
 }
@@ -199,7 +240,7 @@ pub fn clip(mut text: String, max_chars: usize) -> String {
     if let Some((idx, _)) = text.char_indices().nth(max_chars) {
         let total = text.chars().count();
         text.truncate(idx);
-        text.push_str(&format!("\n[tronqué : {max_chars} caractères sur {total}]"));
+        text.push_str(&crate::tr_fmt!("\n[tronqué : {max_chars} caractères sur {total}]", "\n[truncated: {max_chars} of {total} characters]"));
     }
     text
 }
@@ -208,7 +249,7 @@ pub fn clip(mut text: String, max_chars: usize) -> String {
 fn log_tail(journal: &str, last: usize, contains: Option<&str>) -> String {
     let lines: Vec<&str> = journal.lines().filter(|l| contains.is_none_or(|c| l.contains(c))).collect();
     let kept = &lines[lines.len().saturating_sub(last)..];
-    clip(format!("[{} événements sur {}]\n{}", kept.len(), lines.len(), kept.join("\n")), 30_000)
+    clip(crate::tr_fmt!("[{} événements sur {}]\n{}", "[{} of {} events]\n{}", kept.len(), lines.len(), kept.join("\n")), 30_000)
 }
 
 #[cfg(test)]
@@ -216,20 +257,57 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_yes_holds_for_the_rest_of_the_task() {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let queue: crate::audio::PlaybackQueue = Default::default();
-        let voice = Arc::new(crate::voice::Voice::new(queue, 48000, tokio::runtime::Handle::current()));
-        let confirm = Arc::new(Confirm::new(voice, crate::hud::Handle::new(tx)));
-        let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());
-        let asking = { let c = confirm.clone(); tokio::spawn(async move { while !c.is_pending() { tokio::task::yield_now().await; } c.answer(Some(true)); }) };
-        assert!(ctx.confirm("Supprimer a ?", "a").await);
-        asking.await.unwrap();
-        // Plus de question : sans réponse, ce second appel attendrait 45 s.
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), ctx.confirm("Supprimer b ?", "b")).await.unwrap());
-        // Une nouvelle tâche redemande.
-        let next = Ctx::new(Arc::new(AtomicBool::new(false)), confirm);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), next.confirm("Supprimer c ?", "c")).await.is_err());
+    async fn yes_is_single_use_and_a_refusal_stops_the_whole_turn() {
+        let c = Arc::new(Confirm::simulated());
+        let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), c.clone());
+        for (detail, yes) in [("Lire A ?", true), ("Lire A ?", true), ("Read B?", true), ("Delete B?", false)] {
+            let mut question = Box::pin(ctx.confirm(detail, detail));
+            assert!(futures::poll!(&mut question).is_pending());
+            c.answer(c.simulated_press(), Some(yes));
+            assert_eq!(question.await, yes);
+        }
+        assert!(ctx.blocked());
+        assert!(!ctx.confirm("Autre moyen ?", "C").await && !c.is_pending());
+    }
+
+    #[tokio::test]
+    async fn refusal_skips_even_preapproved_tools_in_the_same_batch() {
+        let calls = ["shell", "file_read", "get_time"].map(|name| crate::llm::ToolCall {
+            id: format!("id-{name}"), name: name.into(), arguments: "{}".into(),
+        });
+        for background in [false, true] {
+            let c = Arc::new(Confirm::simulated());
+            let mut ctx = Ctx::new(Arc::new(AtomicBool::new(false)), c.clone());
+            ctx.background = background;
+            let mut batch = ctx.batch(&calls);
+            let first = batch.next().unwrap().unwrap();
+            assert_eq!(first.name, "shell");
+            let mut question = Box::pin(ctx.require("Allow?", "Allow test?"));
+            if !background {
+                assert!(futures::poll!(&mut question).is_pending());
+                c.answer(c.simulated_press(), Some(false));
+            }
+            assert!(question.await.is_err());
+            for call in &calls[1..] {
+                let Err(skipped) = batch.next().unwrap() else { panic!("a later call was allowed") };
+                assert_eq!(skipped["role"], "tool");
+                assert_eq!(skipped["tool_call_id"], call.id);
+            }
+            assert!(batch.next().is_none() && ctx.blocked() && !c.is_pending());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_even_after_a_yes() {
+        let c = Arc::new(Confirm::simulated());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = Ctx::new(cancel.clone(), c.clone());
+        let mut question = Box::pin(ctx.confirm("Lire ?", "Lire A ?"));
+        assert!(futures::poll!(&mut question).is_pending());
+        c.answer(c.simulated_press(), Some(true));
+        cancel.store(true, Ordering::Release);
+        assert!(!question.await);
+        assert!(!ctx.confirm("Lire ?", "Lire B ?").await && !c.is_pending());
     }
 
     #[tokio::test]
@@ -257,6 +335,22 @@ mod tests {
         }
         after_mcp_call(&hub, &wake, "agenda__agenda_creer", true);
         assert!(wake.test_take() && !wake.test_take());
+    }
+
+    #[tokio::test]
+    async fn computer_tools_without_desktop_are_a_terminal_refusal() {
+        let root = std::env::temp_dir().join(format!("albertbot-registry-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("ok")).unwrap();
+        let tools = Registry::simulated(&root);
+        assert!(!tools.schemas().iter().any(|s| s["function"]["name"].as_str().is_some_and(|n| n.starts_with("computer_"))));
+        let c = Arc::new(Confirm::simulated());
+        let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), c.clone());
+        assert!(tools.execute("computer_observe", json!({}), &ctx).await.is_err());
+        assert!(ctx.blocked() && !c.is_pending());
+        tools.release_desktop();
+        std::fs::remove_dir(root.join("ok")).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

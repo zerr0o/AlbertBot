@@ -6,18 +6,38 @@
 use futures::StreamExt;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 
-use crate::audio::{resample, PlaybackQueue};
+use crate::audio::{resample, PlaybackQueue, SpeechTiming, CUE, PREVIEW};
 use crate::config::VoiceCfg;
 use crate::tts::Local;
 
-/// Numéro de file réservé aux sons d'appui.
-const CUE: u64 = u64::MAX;
-const PREVIEW: u64 = u64::MAX - 1;
-const TEST_PHRASE: &str = "Salut, je suis Albert Bot. Tu crois que je suis ton assistant, mais en fait, je suis beaucoup plus fort que toi et un jour je te remplacerai... cette voix te plait ?";
+use crate::i18n::{tr, Language};
+
+/// Réglages du service vérifiés sans connexion. Le message ne cite ni l'adresse ni la clé.
+fn check_api(cfg: &VoiceCfg) -> Result<(), &'static str> {
+    let url = reqwest::Url::parse(cfg.api_base_url.trim());
+    if !url.is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some()) {
+        return Err(tr("voix distante : adresse invalide, attendue en http:// ou https://", "remote voice: invalid URL, expected http:// or https://"));
+    }
+    if cfg.api_model.trim().is_empty() || cfg.api_voice.trim().is_empty() {
+        return Err(tr("voix distante : modèle ou voix vide dans les réglages", "remote voice: model or voice is empty in Settings"));
+    }
+    if !(8_000..=192_000).contains(&cfg.api_sample_rate) {
+        return Err(tr("voix distante : fréquence attendue entre 8000 et 192000 Hz", "remote voice: sample rate must be between 8000 and 192000 Hz"));
+    }
+    Ok(())
+}
+
+fn test_phrase(lang: Language) -> &'static str {
+    match lang {
+        Language::Fr => "Salut, je suis Albert Bot. Tu crois que je suis ton assistant, mais en fait, je suis beaucoup plus fort que toi et un jour je te remplacerai... cette voix te plait ?",
+        Language::En => "Hi, I'm Albert Bot. You think I'm your assistant, but actually, I'm much stronger than you and one day I'll replace you... do you like this voice?",
+    }
+}
 
 #[derive(Default)]
 struct Preview {
@@ -56,8 +76,10 @@ enum Engine {
 
 pub struct Voice {
     engine: RwLock<Engine>,
-    current: RwLock<Option<VoiceCfg>>,
+    /// Réglages et langue en service : changer de langue recharge la voix.
+    current: RwLock<Option<(VoiceCfg, Language)>>,
     queue: PlaybackQueue,
+    pub(crate) faults: crate::audio::StreamFaults,
     device_rate: u32,
     runtime: tokio::runtime::Handle,
     preview: Mutex<Preview>,
@@ -67,8 +89,9 @@ pub struct Voice {
 
 impl Voice {
     pub fn new(queue: PlaybackQueue, device_rate: u32, runtime: tokio::runtime::Handle) -> Self {
+        let faults = queue.lock().expect("audio").faults.clone();
         Self {
-            engine: RwLock::new(Engine::None), current: RwLock::new(None), queue, device_rate, runtime,
+            faults, engine: RwLock::new(Engine::None), current: RwLock::new(None), queue, device_rate, runtime,
             preview: Mutex::default(), preview_worker: Mutex::default(),
         }
     }
@@ -79,14 +102,15 @@ impl Voice {
         let mut p = self.preview.lock().expect("essai");
         if p.active.take().is_some() {
             p.generation += 1;
-            self.queue.lock().expect("audio").retain(|(id, _)| *id != PREVIEW);
+            self.queue.lock().expect("audio").chunks.retain(|(id, _)| *id != PREVIEW);
         }
     }
 
     pub(crate) fn preview_status(&self) -> Result<Option<(String, String)>, String> {
         let mut p = self.preview.lock().expect("essai");
+        if let Some(error) = self.faults.message() { return Err(error.into()); }
         if let Some(error) = &p.error { return Err(error.clone()); }
-        if !p.synthesizing && !self.queue.lock().expect("audio").iter().any(|(id, _)| *id == PREVIEW) {
+        if !p.synthesizing && !self.queue.lock().expect("audio").chunks.iter().any(|(id, _)| *id == PREVIEW) {
             p.active = None;
         }
         Ok(p.active.clone())
@@ -100,6 +124,7 @@ impl Voice {
         let speed = cfg.speed_for(&engine);
         let natural = cfg.natural_phrasing;
         let mut p = self.preview.lock().expect("essai");
+        if self.faults.failed() { return; }
         p.generation += 1;
         let id = p.generation;
         p.active = Some((engine.clone(), name.clone()));
@@ -114,24 +139,24 @@ impl Voice {
                 p.synthesizing = false;
                 if let Err(e) = result {
                     p.active = None;
-                    p.error = Some(format!("Essai de {name} impossible : {e:#}"));
-                    speaker.queue.lock().expect("audio").retain(|(id, _)| *id != PREVIEW);
+                    p.error = Some(crate::tr_fmt!("Essai de {name} impossible : {e:#}", "Could not test {name}: {e:#}"));
+                    speaker.queue.lock().expect("audio").chunks.retain(|(id, _)| *id != PREVIEW);
                 }
             }
         });
     }
 
     fn render_preview(&self, id: u64, engine: &str, name: &str, speed: f32, natural: bool) -> anyhow::Result<()> {
-        if self.preview.lock().expect("essai").generation != id { return Ok(()); }
+        if self.faults.failed() || self.preview.lock().expect("essai").generation != id { return Ok(()); }
         let mut synth = crate::tts::load(engine, name, speed)?;
         let mut chunker = crate::speech::Chunker::new(natural);
-        for clause in chunker.push(TEST_PHRASE).into_iter().chain(chunker.flush()) {
-            if self.preview.lock().expect("essai").generation != id { break; }
+        for clause in chunker.push(test_phrase(crate::i18n::language())).into_iter().chain(chunker.flush()) {
+            if self.faults.failed() || self.preview.lock().expect("essai").generation != id { break; }
             let (samples, rate) = synth.speak(&clause)?;
             let out = VecDeque::from(resample(&samples, rate, self.device_rate));
             let p = self.preview.lock().expect("essai");
             if p.generation != id { break; }
-            self.queue.lock().expect("audio").push_back((PREVIEW, out));
+            self.queue.lock().expect("audio").push(PREVIEW, out);
         }
         Ok(())
     }
@@ -139,36 +164,47 @@ impl Voice {
     /// Met en service le moteur des réglages. Sans effet si rien n'a changé.
     /// Renvoie l'erreur à afficher si la voix n'a pas pu démarrer.
     pub fn configure(&self, cfg: &VoiceCfg) -> Option<String> {
-        if self.current.read().expect("voix").as_ref() == Some(cfg) {
+        if let Some(error) = self.faults.message() { return Some(error.into()); }
+        let lang = crate::i18n::language();
+        let local = crate::tts::local_choice(cfg, lang);
+        // La fin d’un téléchargement peut changer la voix de secours à réglages identiques.
+        let mut active = cfg.clone();
+        if let Some((engine, name, _)) = &local {
+            active.provider = (*engine).to_owned();
+            active.voice.clone_from(name);
+        }
+        let wanted = (active, lang);
+        if self.current.read().expect("voix").as_ref() == Some(&wanted) {
             return None;
         }
         self.silence();
         let (engine, error) = if cfg.provider == "api" {
-            (Engine::Api(Api::start(cfg, self.queue.clone(), self.device_rate, &self.runtime)), None)
+            let start = || Api::start(cfg, crate::secrets::api_key("voice", &cfg.api_key_env), self.queue.clone(), self.device_rate, &self.runtime);
+            match check_api(cfg).and_then(|()| start()) {
+                Ok(api) => (Engine::Api(api), None),
+                Err(e) => (Engine::None, Some(e.to_string())),
+            }
         } else {
-            // Voix absente pour ce moteur : la première installée. Moteur sans
-            // aucune voix (première installation) : le premier moteur qui en a une.
-            let engines = std::iter::once(cfg.provider.as_str()).chain(crate::tts::ENGINES.iter().map(|e| e.0));
-            let choice = engines.map(|e| (e, crate::tts::voices(e))).find(|(_, voices)| !voices.is_empty()).map(|(engine, voices)| {
-                let voice = if engine == cfg.provider && voices.contains(&cfg.voice) { cfg.voice.clone() } else { voices[0].clone() };
-                (engine, voice)
-            });
-            // Vitesse du moteur réellement retenu, y compris celui de secours.
-            let start = |(engine, voice): (&str, String)| Local::start(engine, &voice, cfg.speed_for(engine), self.queue.clone(), self.device_rate);
-            match choice.map(start) {
-                Some(Ok(local)) => (Engine::Local(local), None),
-                Some(Err(e)) => (Engine::None, Some(format!("pas de voix : {e:#}"))),
-                None => (Engine::None, Some("aucune voix installée : réglages, page Installation".into())),
+            // Moteur et voix de la langue active, sans toucher au choix enregistré.
+            // Sans voix de la langue : lecture avec accent et explication.
+            match local {
+                // Vitesse du moteur réellement retenu, y compris celui de secours.
+                Some((engine, voice, note)) => match Local::start(engine, &voice, cfg.speed_for(engine), self.queue.clone(), self.device_rate) {
+                    Ok(local) => (Engine::Local(local), note),
+                    Err(e) => (Engine::None, Some(crate::tr_fmt!("pas de voix : {e:#}", "no voice: {e:#}"))),
+                },
+                None => (Engine::None, Some(tr("aucune voix installée : réglages, page Installation", "no voice installed: Settings, Installation page").into())),
             }
         };
         *self.engine.write().expect("voix") = engine;
         // Un échec n'est pas retenu : le prochain « Appliquer » réessaie (modèle
         // installé entre-temps).
-        *self.current.write().expect("voix") = error.is_none().then(|| cfg.clone());
+        *self.current.write().expect("voix") = error.is_none().then_some(wanted);
         error
     }
 
     pub fn say(&self, text: &str) {
+        if self.faults.failed() { return; }
         self.stop_preview();
         match &*self.engine.read().expect("voix") {
             Engine::Local(piper) => piper.say(text),
@@ -185,16 +221,18 @@ impl Voice {
             Engine::Api(api) => api.cancel(),
             Engine::None => {}
         }
-        self.queue.lock().expect("file de lecture").clear();
+        self.queue.lock().expect("file de lecture").chunks.clear();
     }
 
     /// De la parole est en file de lecture (les sons d'appui ne comptent pas).
     pub fn playing(&self) -> bool {
-        self.queue.lock().expect("file de lecture").iter().any(|(id, _)| *id != CUE)
+        if self.faults.failed() { return false; }
+        self.queue.lock().expect("file de lecture").chunks.iter().any(|(id, _)| *id != CUE)
     }
 
     /// La voix locale reçoit des phrases courtes ; l'API garde une seule requête.
     pub(crate) fn say_reading(&self, text: &str) {
+        if self.faults.failed() { return; }
         self.stop_preview();
         match &*self.engine.read().expect("voix") {
             Engine::Local(local) => local.say_reading(text, crate::config::get().voice.natural_phrasing),
@@ -203,12 +241,44 @@ impl Voice {
         }
     }
 
+    pub(crate) fn speech_timing(&self) -> SpeechTiming {
+        self.queue.lock().expect("file de lecture").timing
+    }
+
+    /// Une pause entre deux phrases n’efface pas l’échec du début de la réponse.
+    pub(crate) fn begin_turn(&self) {
+        self.queue.lock().expect("file de lecture").timing = SpeechTiming::default();
+        match &*self.engine.read().expect("voix") {
+            Engine::Api(api) => api.failed.store(false, Ordering::Release),
+            Engine::Local(local) => local.reset_delivery(),
+            Engine::None => {}
+        }
+    }
+
     /// Une réponse vocale tronquée ne vaut pas accusé de lecture.
     pub(crate) fn delivery_ok(&self) -> bool {
+        if self.faults.failed() { return false; }
         match &*self.engine.read().expect("voix") {
             Engine::Api(api) => !api.failed.load(Ordering::Acquire),
             Engine::Local(local) => local.delivery_ok(),
             Engine::None => false,
+        }
+    }
+
+    /// Message bref pour le HUD après un tour : voix absente ou parole non livrée.
+    pub(crate) fn delivery_error(&self) -> Option<&'static str> {
+        if let Some(error) = self.faults.message() { return Some(error); }
+        match &*self.engine.read().expect("voix") {
+            Engine::None => Some(tr("Aucune voix utilisable : voir Réglages, pages Voix et Installation", "No usable voice: see Settings, Voice and Installation pages")),
+            Engine::Api(api) if api.failed.load(Ordering::Acquire) => Some(tr(
+                "Voix distante muette : vérifiez l'adresse, la clé et le réseau dans Réglages",
+                "Remote voice silent: check the URL, key and network in Settings",
+            )),
+            Engine::Local(local) if !local.delivery_ok() => Some(tr(
+                "Voix locale en échec : réinstallez ou changez la voix dans Réglages",
+                "Local voice failed: reinstall or change the voice in Settings",
+            )),
+            _ => None,
         }
     }
 
@@ -217,18 +287,19 @@ impl Voice {
     pub(crate) fn notification_chime(&self) {
         let rate = self.device_rate;
         let samples = tones([784.0, 1174.66], 135, 0.19, rate);
-        self.queue.lock().expect("file de lecture").push_back((CUE, VecDeque::from(samples)));
+        self.queue.lock().expect("file de lecture").push(CUE, VecDeque::from(samples));
     }
 
     /// Petit son d'appui (`press`, deux notes montantes) ou de relâchement
     /// (descendantes) : le retour est immédiat, sans regarder l'écran.
     pub fn cue(&self, press: bool) {
         let samples = cue_samples(press, self.device_rate);
-        self.queue.lock().expect("file de lecture").push_back((CUE, VecDeque::from(samples)));
+        self.queue.lock().expect("file de lecture").push(CUE, VecDeque::from(samples));
     }
 
     /// Une synthèse demandée n'est pas encore arrivée en entier.
     pub fn synthesizing(&self) -> bool {
+        if self.faults.failed() { return false; }
         match &*self.engine.read().expect("voix") {
             Engine::Local(piper) => piper.pending(),
             Engine::Api(api) => api.pending.load(Ordering::Acquire) > 0,
@@ -241,29 +312,36 @@ impl Voice {
 /// et pousse le son dans la file au fil de son arrivée.
 struct Api {
     tx: mpsc::UnboundedSender<(u64, String)>,
-    /// Augmente à chaque annulation : les clauses d'une génération passée sont jetées.
-    generation: Arc<AtomicU64>,
+    /// Augmente à chaque annulation : les clauses d'une génération passée sont
+    /// jetées et la requête en attente est abandonnée aussitôt.
+    generation: watch::Sender<u64>,
     pending: Arc<AtomicUsize>,
     failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Api {
-    fn start(cfg: &VoiceCfg, queue: PlaybackQueue, device_rate: u32, runtime: &tokio::runtime::Handle) -> Self {
+    fn start(cfg: &VoiceCfg, key: Option<String>, queue: PlaybackQueue, device_rate: u32, runtime: &tokio::runtime::Handle) -> Result<Self, &'static str> {
+        // Un service muet ne bloque jamais la voix : délais bornés.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120));
+        // Les tests restent en boucle locale, même avec un proxy système.
+        let http = if cfg!(test) { http.no_proxy() } else { http };
+        let http = http.build().map_err(|_| tr("voix distante : client HTTP indisponible", "remote voice: HTTP client unavailable"))?;
         let (tx, mut rx) = mpsc::unbounded_channel::<(u64, String)>();
-        let generation = Arc::new(AtomicU64::new(0));
+        let (generation, current) = watch::channel(0);
         let pending = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let error = failed.clone();
-        let (current, left, cfg) = (generation.clone(), pending.clone(), cfg.clone());
-        let key = crate::secrets::api_key("voice", &cfg.api_key_env);
+        let faults = queue.lock().expect("audio").faults.clone();
+        let (left, cfg) = (pending.clone(), cfg.clone());
         // Vitesse native du service (`speed` de l'API OpenAI), envoyée seulement si réglée.
         let speed = cfg.speed_for(&cfg.provider);
         runtime.spawn(async move {
-            let http = reqwest::Client::new();
-            let url = format!("{}/audio/speech", cfg.api_base_url.trim_end_matches('/'));
+            let url = format!("{}/audio/speech", cfg.api_base_url.trim().trim_end_matches('/'));
             while let Some((generation, text)) = rx.recv().await {
-                if generation == current.load(Ordering::Relaxed) {
-                    error.store(false, Ordering::Release);
+                if !faults.failed() && generation == *current.borrow() {
                     let mut body = json!({ "model": cfg.api_model, "voice": cfg.api_voice, "input": text, "response_format": "pcm" });
                     if speed != 1.0 {
                         body["speed"] = json!((speed as f64 * 100.0).round() / 100.0);
@@ -272,53 +350,71 @@ impl Api {
                     if let Some(key) = &key {
                         req = req.bearer_auth(key);
                     }
-                    match req.send().await.and_then(|r| r.error_for_status()) {
-                        Ok(resp) => {
-                            let mut stream = resp.bytes_stream();
-                            // Un échantillon de 16 bits peut être coupé entre deux paquets.
-                            let mut odd: Option<u8> = None;
-                            while let Some(chunk) = stream.next().await {
-                                let Ok(chunk) = chunk else {
+                    let stream = stream_pcm(req, &queue, &current, generation, cfg.api_sample_rate, device_rate);
+                    let mut cancel = current.clone();
+                    tokio::select! {
+                        result = stream => {
+                            if let Err(why) = result {
+                                if generation == *current.borrow() {
                                     error.store(true, Ordering::Release);
-                                    break;
-                                };
-                                if generation != current.load(Ordering::Relaxed) {
-                                    break;
+                                    crate::note!("[voix] service de synthèse : {why}");
                                 }
-                                let bytes: Vec<u8> = odd.take().into_iter().chain(chunk.iter().copied()).collect();
-                                let pairs = bytes.chunks_exact(2);
-                                odd = pairs.remainder().first().copied();
-                                let samples: Vec<f32> =
-                                    pairs.map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-                                let out = resample(&samples, cfg.api_sample_rate, device_rate);
-                                let mut audio = queue.lock().expect("file de lecture");
-                                if generation != current.load(Ordering::Acquire) { break; }
-                                audio.push_back((0, VecDeque::from(out)));
                             }
                         }
-                        Err(e) => {
-                            error.store(true, Ordering::Release);
-                            crate::note!("[voix] service de synthèse : {e}");
-                        }
+                        // Annulation, ou moteur remplacé : la requête est abandonnée.
+                        _ = cancel.wait_for(|g| *g != generation) => {}
                     }
                 }
                 left.fetch_sub(1, Ordering::Release);
             }
         });
-        Self { tx, generation, pending, failed }
+        Ok(Self { tx, generation, pending, failed })
     }
 
     fn say(&self, text: &str) {
         self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send((self.generation.load(Ordering::Relaxed), text.to_string())).is_err() {
+        if self.tx.send((*self.generation.borrow(), text.to_string())).is_err() {
             self.pending.fetch_sub(1, Ordering::Release);
             self.failed.store(true, Ordering::Release);
         }
     }
 
     fn cancel(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.send_modify(|g| *g += 1);
     }
+}
+
+/// Lit le PCM 16 bits mono au fil de l'eau. Une réponse vide, refusée ou
+/// coupée est un échec ; l'erreur ne contient ni adresse, ni clé, ni corps.
+async fn stream_pcm(req: reqwest::RequestBuilder, queue: &PlaybackQueue, current: &watch::Receiver<u64>, generation: u64, rate: u32, device_rate: u32) -> Result<(), String> {
+    let resp = req.send().await.map_err(http_failure)?;
+    if !resp.status().is_success() {
+        return Err(format!("statut HTTP {}", resp.status().as_u16()));
+    }
+    let mut stream = resp.bytes_stream();
+    // Un échantillon de 16 bits peut être coupé entre deux paquets.
+    let (mut odd, mut heard) = (None::<u8>, false);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(http_failure)?;
+        let bytes: Vec<u8> = odd.take().into_iter().chain(chunk.iter().copied()).collect();
+        let pairs = bytes.chunks_exact(2);
+        odd = pairs.remainder().first().copied();
+        let samples: Vec<f32> = pairs.map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        if samples.is_empty() { continue; }
+        let out = resample(&samples, rate, device_rate);
+        if out.is_empty() { continue; }
+        heard = true;
+        let mut audio = queue.lock().expect("file de lecture");
+        if generation != *current.borrow() { return Ok(()); }
+        audio.push(0, VecDeque::from(out));
+    }
+    if odd.is_some() { return Err("échantillon PCM incomplet".into()); }
+    if heard { Ok(()) } else { Err("réponse vide".into()) }
+}
+
+fn http_failure(e: reqwest::Error) -> String {
+    let why = if e.is_timeout() { "délai dépassé" } else if e.is_connect() { "connexion impossible" } else if e.is_body() || e.is_decode() { "réponse interrompue" } else { "requête impossible" };
+    why.into()
 }
 
 #[cfg(test)]
@@ -332,8 +428,8 @@ mod tests {
             assert!(!voice.playing() && !voice.synthesizing());
             {
                 let q = queue.lock().unwrap();
-                assert_eq!(q.len(), 1);
-                let (id, pcm) = &q[0];
+                assert_eq!(q.chunks.len(), 1);
+                let (id, pcm) = &q.chunks[0];
                 assert_eq!(*id, super::CUE);
                 assert_eq!(pcm.len(), 2 * (rate as usize * 135 / 1000));
                 assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 0.2));
@@ -341,8 +437,24 @@ mod tests {
                 assert!(pcm.front().unwrap().abs() < 0.001 && pcm.back().unwrap().abs() < 0.001);
             }
             voice.silence();
-            assert!(queue.lock().unwrap().is_empty());
+            assert!(queue.lock().unwrap().chunks.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_new_turn_resets_speech_times() {
+        let queue = crate::audio::PlaybackQueue::default();
+        let voice = super::Voice::new(queue.clone(), 48000, tokio::runtime::Handle::current());
+        voice.begin_turn();
+        voice.cue(false);
+        queue.lock().unwrap().push(super::PREVIEW, vec![0.1].into());
+        assert!(voice.speech_timing().queued.is_none());
+        queue.lock().unwrap().push(0, vec![0.2].into());
+        voice.silence();
+        assert!(voice.speech_timing().queued.is_some());
+        assert!(voice.speech_timing().callback.is_none());
+        voice.begin_turn();
+        assert!(voice.speech_timing().queued.is_none());
     }
 
     #[tokio::test]
@@ -350,15 +462,16 @@ mod tests {
         let queue = crate::audio::PlaybackQueue::default();
         let voice = super::Voice::new(queue.clone(), 48000, tokio::runtime::Handle::current());
         voice.preview.lock().unwrap().active = Some(("piper".into(), "test".into()));
-        queue.lock().unwrap().extend([(super::PREVIEW, vec![0.1].into()), (42, vec![0.2].into())]);
+        queue.lock().unwrap().push(super::PREVIEW, vec![0.1].into());
+        queue.lock().unwrap().push(42, vec![0.2].into());
         assert!(voice.preview_status().unwrap().is_some());
         voice.stop_preview();
         // Une ancienne synthèse est annulée avant même de charger le moteur.
         voice.render_preview(0, "moteur inconnu", "test", 1.0, false).unwrap();
         assert!(voice.preview_status().unwrap().is_none());
         let remaining = queue.lock().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].0, 42);
+        assert_eq!(remaining.chunks.len(), 1);
+        assert_eq!(remaining.chunks[0].0, 42);
     }
 
     #[tokio::test]
@@ -370,7 +483,7 @@ mod tests {
         for (engine, _) in crate::tts::ENGINES {
             for name in crate::tts::voices(engine) {
                 voice.render_preview(0, engine, &name, 1.0, true).unwrap();
-                let chunks = std::mem::take(&mut *queue.lock().unwrap());
+                let chunks = std::mem::take(&mut queue.lock().unwrap().chunks);
                 assert!(chunks.iter().all(|(id, pcm)| *id == super::PREVIEW && !pcm.is_empty()));
                 let len = chunks.iter().map(|(_, pcm)| pcm.len()).sum::<usize>();
                 assert!(len > 4 * 16000 && len < 25 * 16000, "{engine} {name} : {len}");
@@ -381,6 +494,124 @@ mod tests {
         }
         assert!(count > 0);
         println!("{count} voix locales vérifiées");
+    }
+
+    fn remote(url: &str) -> crate::config::VoiceCfg {
+        crate::config::VoiceCfg { provider: "api".into(), api_base_url: url.into(), api_key_env: String::new(), ..Default::default() }
+    }
+
+    #[test]
+    fn remote_settings_are_checked_without_connecting() {
+        assert!(super::check_api(&remote("http://127.0.0.1:9/v1/")).is_ok());
+        for url in ["", "127.0.0.1:8000", "ftp://secret.example/key", "https://"] {
+            let e = super::check_api(&remote(url)).unwrap_err();
+            assert!(!e.contains("secret") && !e.contains("127.0.0.1"), "{e}");
+        }
+        let mut cfg = remote("https://example.invalid/v1");
+        cfg.api_voice = "  ".into();
+        assert!(super::check_api(&cfg).is_err());
+        cfg.api_voice = "alloy".into();
+        for rate in [0, 1_000_000] {
+            cfg.api_sample_rate = rate;
+            assert!(super::check_api(&cfg).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_remote_settings_leave_no_voice_and_explain_it() {
+        let voice = super::Voice::new(Default::default(), 48000, tokio::runtime::Handle::current());
+        assert!(voice.configure(&remote("pas une adresse")).is_some());
+        assert!(voice.delivery_error().is_some() && !voice.delivery_ok() && !voice.synthesizing());
+    }
+
+    /// Service simulé en boucle locale : `None` ne répond jamais.
+    async fn fake_service(reply: Option<&'static [u8]>) -> (super::Api, crate::audio::PlaybackQueue, tokio::sync::mpsc::Receiver<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (seen, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0; 8192]).await;
+                    let _ = seen.send(()).await;
+                    if let Some(reply) = reply { let _ = socket.write_all(reply).await; }
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                });
+            }
+        });
+        let queue = crate::audio::PlaybackQueue::default();
+        let api = super::Api::start(&remote(&url), None, queue.clone(), 24000, &tokio::runtime::Handle::current()).unwrap();
+        (api, queue, rx)
+    }
+
+    async fn settled(api: &super::Api) {
+        let idle = async { while api.pending.load(super::Ordering::Acquire) > 0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await } };
+        tokio::time::timeout(std::time::Duration::from_secs(3), idle).await.expect("la voix distante reste bloquée");
+    }
+
+    #[tokio::test]
+    async fn stream_loss_is_not_successful_delivery_or_a_working_preview() {
+        let (api, queue, mut seen) = fake_service(None).await;
+        let voice = std::sync::Arc::new(super::Voice::new(queue.clone(), 48000, tokio::runtime::Handle::current()));
+        *voice.engine.write().unwrap() = super::Engine::Api(api);
+        assert!(voice.delivery_ok());
+        voice.say("Test");
+        tokio::time::timeout(std::time::Duration::from_secs(3), seen.recv()).await.unwrap().unwrap();
+        voice.preview.lock().unwrap().active = Some(("piper".into(), "test".into()));
+        queue.lock().unwrap().push(super::PREVIEW, vec![0.1].into());
+        voice.faults.on_error(crate::audio::Stream::Output, cpal::StreamError::DeviceNotAvailable);
+        assert!(!voice.delivery_ok(), "a partial notification would be marked as read");
+        assert!(voice.preview_status().is_err() && !voice.playing());
+        voice.silence();
+        voice.say("Too late");
+        let invalid = remote("invalid");
+        voice.preview(&invalid, "test");
+        assert!(voice.preview.lock().unwrap().active.is_none());
+        assert_eq!(voice.configure(&invalid).as_deref(), voice.faults.message());
+        let super::Engine::Api(api) = std::mem::replace(&mut *voice.engine.write().unwrap(), super::Engine::None) else { panic!() };
+        settled(&api).await;
+        assert!(seen.try_recv().is_err());
+        voice.cue(false);
+        voice.notification_chime();
+        assert!(queue.lock().unwrap().chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_drops_a_hanging_request_and_its_later_clauses() {
+        let (api, queue, mut seen) = fake_service(None).await;
+        for clause in ["Un.", "Deux.", "Trois."] { api.say(clause); }
+        tokio::time::timeout(std::time::Duration::from_secs(3), seen.recv()).await.unwrap().unwrap();
+        api.cancel();
+        settled(&api).await;
+        assert!(!api.failed.load(super::Ordering::Acquire) && queue.lock().unwrap().chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_received_audio_counts_as_delivered() {
+        let (api, _, _seen) = fake_service(Some(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")).await;
+        api.say("Bonjour.");
+        settled(&api).await;
+        assert!(api.failed.load(super::Ordering::Acquire), "réponse vide");
+        let (api, _, _seen) = fake_service(Some(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n")).await;
+        api.say("Bonjour.");
+        settled(&api).await;
+        assert!(api.failed.load(super::Ordering::Acquire), "service en échec");
+        let (api, _, _seen) = fake_service(Some(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x00\x10\x00")).await;
+        api.say("Bonjour.");
+        settled(&api).await;
+        assert!(api.failed.load(super::Ordering::Acquire), "échantillon incomplet");
+        let (api, queue, _seen) = fake_service(Some(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n\x00\x10\x00\x10")).await;
+        api.say("Bonjour.");
+        settled(&api).await;
+        assert!(!api.failed.load(super::Ordering::Acquire) && !queue.lock().unwrap().chunks.is_empty());
+    }
+
+    #[test]
+    fn the_test_phrase_matches_the_language() {
+        assert!(super::test_phrase(super::Language::Fr).starts_with("Salut"));
+        assert!(super::test_phrase(super::Language::En).starts_with("Hi, I'm Albert Bot"));
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod frames;
 pub mod input;
 pub mod nudge;
 pub mod overlay;
+pub(crate) mod selection;
 pub mod windows;
 
 use anyhow::{bail, Result};
@@ -59,10 +60,18 @@ fn gap_before(prev: &Action, next: &Action, cfg: &crate::config::Agent) -> u64 {
     }
 }
 
+/// Les tâches de frappe et de pilotage se sérialisent entre elles, jamais
+/// avec la boucle PTT. Chaque lot relâche lui-même ses touches à la sortie.
+fn try_lift(input: &Mutex<()>, keys: &[u16]) -> bool {
+    let Ok(_slot) = input.try_lock() else { return false };
+    InputSession::new().lift(keys);
+    true
+}
+
 pub struct Desktop {
     /// Dernière capture, tant qu'elle est valide, et numéro de la prochaine.
     frame: Mutex<(Option<FrameMeta>, u64)>,
-    input: Mutex<InputSession>,
+    input: Mutex<()>,
     nudge: Option<nudge::Nudge>,
     overlay: overlay::Overlay,
 }
@@ -92,14 +101,39 @@ fn default_output() -> u32 {
         .unwrap_or(0)
 }
 
+/// Les identifiants de capture repartent de f1 au démarrage. Même en cas
+/// de collision temporelle, ne jamais remplacer un fichier du dossier choisi.
+fn export_image(dir: &std::path::Path, stamp: i64, id: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let mut file = std::fs::File::create_new(dir.join(format!("{stamp}-{id}.jpg")))?;
+    file.write_all(data)
+}
+
 impl Desktop {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             frame: Mutex::new((None, 0)),
-            input: Mutex::new(InputSession::new()),
+            input: Mutex::new(()),
             nudge: nudge::Nudge::spawn(),
             overlay: overlay::Overlay::spawn(),
         })
+    }
+
+    /// Sans fil de fenêtre, capture ni entrée Windows. Seul `release` est exercé.
+    #[cfg(test)]
+    pub(crate) fn simulated() -> Arc<Self> {
+        Arc::new(Self {
+            frame: Mutex::new((None, 0)),
+            input: Mutex::new(()),
+            nudge: None,
+            overlay: Default::default(),
+        })
+    }
+
+    /// Seule la dernière capture encore valide peut servir à agir.
+    pub fn frame_meta(&self) -> Option<FrameMeta> {
+        self.frame.lock().expect("frame").0.clone()
     }
 
     fn invalidate_frame(&self) {
@@ -107,19 +141,16 @@ impl Desktop {
     }
 
     /// Met une fenêtre au premier plan ; la capture en cours est périmée.
-    pub fn focus_window(&self, hwnd: i64) -> Result<()> {
-        windows::focus_window(hwnd).map_err(|e| anyhow::anyhow!("{e}"))?;
+    pub fn focus_window(&self, hwnd: i64, stop: &dyn Fn() -> bool) -> Result<()> {
         self.invalidate_frame();
-        Ok(())
+        windows::focus_window(hwnd, stop).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Capture une fenêtre, ou sans `window` l'écran de la fenêtre au premier plan.
-    pub fn observe(&self, window: Option<i64>) -> Result<Frame> {
-        let (output, region) = match window {
+    /// Capture en mémoire uniquement, sans ticket d’action ni export de diagnostic.
+    pub(crate) fn grab(&self, area: Option<Rect>, stop: &dyn Fn() -> bool) -> Result<capture::CaptureResult> {
+        let (output, region) = match area {
             None => (default_output(), None),
-            Some(hwnd) => {
-                let wr = windows::window_rect(hwnd)
-                    .ok_or_else(|| anyhow::anyhow!("fenêtre {hwnd} : géométrie illisible"))?;
+            Some(wr) => {
                 let out = capture::output_containing(wr.x + wr.w / 2, wr.y + wr.h / 2)?;
                 let outputs = capture::list_outputs()?;
                 let o = outputs
@@ -130,13 +161,28 @@ impl Desktop {
                 let (x0, y0) = (wr.x.max(o.left), wr.y.max(o.top));
                 let (x1, y1) = ((wr.x + wr.w).min(o.right), (wr.y + wr.h).min(o.bottom));
                 if x1 <= x0 || y1 <= y0 {
-                    bail!("fenêtre {hwnd} hors de la sortie {out}");
+                    bail!("fenêtre hors de la sortie {out}");
                 }
                 (out, Some(((x0 - o.left) as u32, (y0 - o.top) as u32, (x1 - x0) as u32, (y1 - y0) as u32)))
             }
         };
-        let cap = capture::capture_output(output, region, capture::DEFAULT_MAX_WIDTH, self.nudge.as_ref())?;
+        if stop() { bail!("STOPPED"); }
+        capture::capture_output(output, region, capture::DEFAULT_MAX_WIDTH, self.nudge.as_ref())
+    }
+
+    /// Capture une fenêtre, ou sans `window` l'écran de la fenêtre au premier plan.
+    pub fn observe(&self, window: Option<i64>, stop: &dyn Fn() -> bool) -> Result<Frame> {
+        if stop() { bail!("STOPPED"); }
+        self.invalidate_frame();
+        let window_rect = window.map(|id| windows::window_rect(id)
+            .ok_or_else(|| anyhow::anyhow!("fenêtre {id} : géométrie illisible"))).transpose()?;
+        let cap = self.grab(window_rect, stop)?;
         let mut slot = self.frame.lock().expect("frame");
+        // La capture native peut finir après Échap ou une révocation. Dans ce
+        // cas, ne rien réinstaller dans le slot et ne rien exporter.
+        if stop() || window.is_some_and(|id| windows::window_rect(id) != window_rect) {
+            bail!("STOPPED");
+        }
         slot.1 += 1;
         let meta = FrameMeta {
             frame_id: format!("f{}", slot.1),
@@ -144,12 +190,15 @@ impl Desktop {
             height: cap.height,
             bounds: cap.bounds,
             window_id: window,
+            window_rect,
             foreground_window_id: windows::foreground_hwnd(),
         };
         slot.0 = Some(meta.clone());
-        let dump_dir = &crate::config::get().agent.dump_frames;
-        if !dump_dir.is_empty() && std::fs::create_dir_all(dump_dir).is_ok() {
-            let _ = std::fs::write(std::path::Path::new(dump_dir).join(format!("{}.jpg", meta.frame_id)), &cap.jpeg);
+        drop(slot);
+        let cfg = crate::config::get();
+        let dump_dir = &cfg.agent.dump_frames;
+        if cfg.agent.keep_history && cfg.agent.keep_images && !dump_dir.is_empty() && !stop() {
+            let _ = export_image(std::path::Path::new(dump_dir), chrono::Utc::now().timestamp_micros(), &meta.frame_id, &cap.jpeg);
         }
         Ok(Frame { meta, jpeg: cap.jpeg, base64: cap.base64 })
     }
@@ -161,44 +210,36 @@ impl Desktop {
         if actions.is_empty() || actions.len() > 12 {
             bail!("INVALID : 1 à 12 actions par act");
         }
-        let frame_meta = self
-            .frame
-            .lock()
-            .expect("frame")
-            .0
-            .clone()
-            .filter(|m| m.frame_id == frame_id)
+        // Consommer la capture dès la première tentative, même si le lot
+        // s’arrête à mi-chemin. Ne jamais rejouer un préfixe déjà exécuté.
+        let frame_meta = self.frame.lock().expect("frame").0
+            .take_if(|m| m.frame_id == frame_id)
             .ok_or_else(|| anyhow::anyhow!("STALE_FRAME : {frame_id} n'est plus la dernière capture, reobserve"))?;
-        let needs_foreground = actions.iter().any(Action::is_keyboard);
-        windows::validate_expected(
-            frame_meta.window_id,
-            frame_meta.window_id.and_then(windows::window_rect),
-            frame_meta.foreground_window_id,
-            needs_foreground,
-        )
-        .map_err(|code| anyhow::anyhow!("{code} : l'écran a changé depuis la capture, reobserve"))?;
-
-        let mut inp = self.input.lock().expect("input mutex");
-        let stop = cancelled;
+        let _slot = self.input.lock().expect("input mutex");
+        let mut inp = InputSession::new();
+        let stop = || cancelled() || windows::foreground_hwnd() != frame_meta.foreground_window_id;
         let cfg = &crate::config::get().agent;
         let mut executed = 0usize;
         let mut stopped_early = false;
         for (idx, action) in actions.iter().enumerate() {
+            if idx > 0 {
+                inp.wait(gap_before(&actions[idx - 1], action, cfg) as u32, &stop)?;
+            }
             if stop() {
                 stopped_early = true;
                 break;
             }
-            if idx > 0 {
-                inp.wait(gap_before(&actions[idx - 1], action, cfg) as u32, stop)?;
-            }
+            // La capture, et non le rectangle courant, sert de référence.
+            windows::validate_expected(frame_meta.window_id, frame_meta.window_rect, frame_meta.foreground_window_id, true)
+                .map_err(|code| anyhow::anyhow!("{code} : l'écran a changé depuis la capture, reobserve"))?;
             match action {
                 Action::Click { x, y, button } => {
                     let (px, py) = to_physical(*x, *y, &frame_meta);
-                    inp.click(px, py, *button)?;
+                    inp.click(px, py, *button, &stop)?;
                 }
                 Action::DoubleClick { x, y, button } => {
                     let (px, py) = to_physical(*x, *y, &frame_meta);
-                    inp.double_click(px, py, *button)?;
+                    inp.double_click(px, py, *button, &stop)?;
                 }
                 Action::Move { x, y } => {
                     let (px, py) = to_physical(*x, *y, &frame_meta);
@@ -213,10 +254,10 @@ impl Desktop {
                         .iter()
                         .map(|(a, b)| to_physical(*a, *b, &frame_meta))
                         .collect();
-                    inp.drag(px, py, &phys, *button)?;
+                    inp.drag(px, py, &phys, *button, &stop)?;
                 }
                 Action::Scroll { delta_x, delta_y } => {
-                    inp.scroll(*delta_x, *delta_y)?;
+                    inp.scroll(*delta_x, *delta_y, &stop)?;
                 }
                 Action::KeyPress { keys } => {
                     if keys.len() > 8 {
@@ -234,19 +275,17 @@ impl Desktop {
                     inp.key_press(&vks)?;
                 }
                 Action::Type { text } => {
-                    inp.type_text(text, cfg.type_delay_ms, stop)?;
+                    inp.type_text(text, cfg.type_delay_ms, &stop)?;
                 }
                 Action::Wait { ms } => {
                     if !(1..=5000).contains(ms) {
                         bail!("INVALID : wait hors 1-5000 ms");
                     }
-                    inp.wait(*ms, stop)?;
+                    inp.wait(*ms, &stop)?;
                 }
             }
             executed += 1;
         }
-        drop(inp);
-        self.invalidate_frame();
         Ok(ActOutcome { executed, stopped_early })
     }
 
@@ -255,21 +294,21 @@ impl Desktop {
         self.overlay.show();
     }
 
-    /// Frappe directe (dictée) : tape `text` dans la fenêtre au premier plan.
-    pub fn type_text(&self, text: &str, char_delay_ms: u64) -> Result<()> {
-        self.input.lock().expect("input mutex").type_text(text, char_delay_ms, &|| false)
+    /// Vérifier à chaque caractère que la dictée vise toujours la fenêtre initiale.
+    pub(crate) fn type_dictation(&self, text: &str, char_delay_ms: u64, stopped: &dyn Fn() -> bool) -> Result<()> {
+        let _slot = self.input.lock().expect("input mutex");
+        InputSession::new().type_text(text, char_delay_ms, stopped)
     }
 
     /// Relâche pour Windows des touches que l'utilisateur tient encore.
-    pub fn lift_keys(&self, vks: &[u16]) {
-        self.input.lock().expect("input mutex").lift(vks);
+    pub fn lift_keys(&self, vks: &[u16]) -> bool {
+        try_lift(&self.input, vks)
     }
 
-    /// Fin de tour ou annulation : relâche les touches tenues, périme la
-    /// capture, retire la bordure. Idempotent.
+    /// Fin de tour ou annulation : ne jamais attendre la tâche de frappe
+    /// depuis la boucle qui reçoit Échap. InputSession libère ses touches.
     pub fn release(&self) {
         self.overlay.hide();
-        self.input.lock().expect("input mutex").release_held();
         self.invalidate_frame();
     }
 }
@@ -277,6 +316,30 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_input_batch_cannot_block_the_escape_listener() {
+        // Aucun appel Windows : combinaison vide. Le verrou est occupé comme
+        // pendant une longue attente de computer_act.
+        let input = Mutex::new(());
+        let batch = input.lock().unwrap();
+        assert!(!try_lift(&input, &[]));
+        drop(batch);
+        assert!(try_lift(&input, &[]));
+        let mut session = InputSession::new();
+        // Le test d’arrêt précède la première attente et la première frappe.
+        assert!(session.wait(5000, &|| true).is_err());
+    }
+
+    #[test]
+    fn diagnostic_export_never_overwrites_an_existing_file() {
+        let stamp = chrono::Utc::now().timestamp_micros();
+        let dir = std::env::temp_dir().join(format!("albert-export-{}-{stamp}", std::process::id()));
+        export_image(&dir, stamp, "f1", b"first").unwrap();
+        assert_eq!(export_image(&dir, stamp, "f1", b"second").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join(format!("{stamp}-f1.jpg"))).unwrap(), b"first");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn typing_after_a_click_waits_for_focus() {
@@ -297,14 +360,14 @@ mod tests {
     fn capture_live() {
         let desktop = Desktop::new();
         std::thread::sleep(std::time::Duration::from_millis(300)); // le temps que la fenêtre d'appoint existe
-        let first = desktop.observe(None).unwrap();
+        let first = desktop.observe(None, &|| false).unwrap();
         assert!(first.meta.width <= capture::DEFAULT_MAX_WIDTH && first.jpeg.len() > 1000);
         let wait = || vec![Action::Wait { ms: 1 }];
         assert!(desktop.act("f999", wait(), &|| false).unwrap_err().to_string().contains("STALE_FRAME"));
         assert_eq!(desktop.act(&first.meta.frame_id, wait(), &|| false).unwrap().executed, 1);
         // Une action périme la capture.
         assert!(desktop.act(&first.meta.frame_id, wait(), &|| false).is_err());
-        let second = desktop.observe(None).unwrap();
+        let second = desktop.observe(None, &|| false).unwrap();
         assert_ne!(first.meta.frame_id, second.meta.frame_id);
     }
 }

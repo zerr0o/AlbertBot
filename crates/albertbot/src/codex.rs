@@ -2,7 +2,7 @@
 //! `codex login` a rangés dans `~/.codex/auth.json` et l'API « Responses » du
 //! service Codex. Le format diffère de l'API Chat Completions : ce module
 //! traduit dans les deux sens.
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -15,7 +15,7 @@ const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /// Vrai si ce fournisseur est l'abonnement ChatGPT et non une API à clé.
 pub fn is_codex(base_url: &str) -> bool {
-    base_url.contains("chatgpt.com/backend-api/codex")
+    base_url.trim_end_matches('/') == BASE_URL
 }
 
 fn auth_path() -> PathBuf {
@@ -32,15 +32,22 @@ pub struct Auth {
 
 /// Relit le fichier à chaque appel : Codex renouvelle lui-même ses jetons.
 pub fn auth() -> Result<Auth> {
-    let path = auth_path();
-    let auth_err = |m: String| anyhow::Error::from(ProviderError::new("auth", None, m));
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| auth_err(format!("{} illisible : lancez `codex login` avec votre compte ChatGPT", path.display())))?;
-    let v: Value = serde_json::from_str(&text).map_err(|_| auth_err("auth.json de Codex invalide".into()))?;
+    parse_auth(std::fs::read_to_string(auth_path()))
+}
+
+/// Une session absente n'a pas expiré. N'afficher ni le chemin ni les données.
+fn parse_auth(text: std::io::Result<String>) -> Result<Auth> {
+    let missing = || ProviderError::new("not_configured", None, "");
+    let invalid = || ProviderError::new("auth", None, "");
+    let text = text.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => missing(),
+        _ => invalid(),
+    })?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
     let token = |k: &str| v["tokens"][k].as_str().map(str::to_string).filter(|s| !s.is_empty());
     match (token("access_token"), token("account_id")) {
         (Some(access_token), Some(account_id)) => Ok(Auth { access_token, account_id }),
-        _ => Err(auth_err("Codex n'est pas connecté avec un compte ChatGPT : lancez `codex login`".into())),
+        _ => Err(missing().into()),
     }
 }
 
@@ -93,13 +100,13 @@ pub fn headers(req: reqwest::RequestBuilder, auth: &Auth) -> reqwest::RequestBui
 
 /// Modèles offerts par l'abonnement.
 pub async fn models() -> Result<Vec<String>> {
-    let http = reqwest::Client::new();
+    let session = auth()?;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
     let url = format!("{BASE_URL}/models?client_version=1.0.0");
-    let resp = headers(http.get(url), &auth()?).send().await?;
-    if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status());
-    }
-    let body: Value = resp.json().await?;
+    let body: Value = headers(http.get(url), &session).send().await?.error_for_status()?.json().await?;
     Ok(body["models"].as_array().into_iter().flatten().filter_map(|m| m["slug"].as_str().map(str::to_string)).collect())
 }
 
@@ -318,7 +325,36 @@ mod tests {
     #[test]
     fn only_the_subscription_url_is_codex() {
         assert!(is_codex(BASE_URL));
+        assert!(is_codex(&format!("{BASE_URL}/")));
         assert!(!is_codex("https://api.openai.com/v1"));
+        assert!(!is_codex(&format!("{BASE_URL}/models")));
+        assert!(!is_codex("https://example.test/chatgpt.com/backend-api/codex"));
+        assert!(!is_codex("http://chatgpt.com/backend-api/codex"));
+    }
+
+    #[test]
+    fn missing_session_guides_both_languages_without_profile_access() {
+        use crate::config::{Config, TEST_CONFIG};
+        use crate::i18n::Language;
+        use std::io::{Error, ErrorKind};
+        for (language, page) in [(Language::Fr, "Modèle"), (Language::En, "Model")] {
+            let cfg = Config { language, ..Default::default() };
+            TEST_CONFIG.sync_scope(cfg.into(), || {
+                for (input, code) in [
+                    (Err(Error::new(ErrorKind::NotFound, "private-marker")), "not_configured"),
+                    (Ok("{}".into()), "not_configured"),
+                    (Err(Error::new(ErrorKind::PermissionDenied, "private-marker")), "auth"),
+                    (Ok("private-marker".into()), "auth"),
+                ] {
+                    let err = parse_auth(input).err().unwrap();
+                    assert!(!format!("{err:#}").contains("private-marker"));
+                    let failure = crate::llm::failure(&err);
+                    assert_eq!((failure.code, failure.retry), (code, false));
+                    assert!(failure.spoken.contains(page));
+                    assert!(!failure.spoken.contains("private-marker"));
+                }
+            });
+        }
     }
 
     /// Appel réel à l'abonnement : `cargo test --lib codex_live -- --ignored --nocapture`.

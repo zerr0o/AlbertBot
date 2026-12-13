@@ -7,12 +7,13 @@ pub mod supertonic;
 
 use anyhow::{bail, Result};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 
 use crate::audio::{resample, PlaybackQueue};
+use crate::i18n::Language;
 
 /// Un moteur de synthèse : texte → échantillons mono et leur fréquence.
 pub trait Synth: Send {
@@ -26,15 +27,31 @@ fn dir(engine: &str) -> PathBuf {
     crate::config::root().join("models").join(engine)
 }
 
-/// Noms des fichiers d'un dossier de `models/<engine>`, triés.
-fn files(sub: &str) -> Vec<String> {
-    let mut names: Vec<String> =
-        std::fs::read_dir(dir(sub)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+/// Ne pas compter les répertoires ou fichiers de taille nulle comme des voix.
+fn present(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Noms des fichiers d'un dossier, triés.
+fn files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| present(&e.path()))
+        .map(|e| e.file_name().to_string_lossy().to_string()).collect();
     names.sort();
     names
 }
 
-/// Voix installées d'un moteur.
+/// Contrôle rapide sans hachage, compatible avec les dossiers manuels.
+fn complete(dir: &Path, names: &[&str]) -> bool {
+    names.iter().all(|n| present(&dir.join(n)))
+}
+
+/// Nom affiché d'un moteur.
+pub fn engine_name(engine: &str) -> &str {
+    ENGINES.iter().find(|e| e.0 == engine).map_or(engine, |e| e.1)
+}
+
+/// Voix installées et utilisables d'un moteur.
 pub fn voices(engine: &str) -> Vec<String> {
     match engine {
         "piper" => piper::voices(),
@@ -44,6 +61,62 @@ pub fn voices(engine: &str) -> Vec<String> {
     }
 }
 
+/// La voix lit-elle la langue sans accent ? Supertonic 3 est multilingue.
+pub fn speaks(engine: &str, voice: &str, lang: Language) -> bool {
+    match engine {
+        "supertonic" => true,
+        "kokoro" => kokoro::speaks(voice, lang),
+        "piper" => piper::speaks(voice, lang),
+        _ => false,
+    }
+}
+
+/// Voix de la langue active : le choix enregistré s'il convient, sinon la
+/// première installée de cette langue. Le choix enregistré n'est pas modifié,
+/// il revient au retour à sa langue.
+pub fn pick(engine: &str, chosen: &str, installed: &[String], lang: Language) -> Option<String> {
+    if installed.iter().any(|v| v == chosen) && speaks(engine, chosen, lang) {
+        return Some(chosen.to_string());
+    }
+    installed.iter().find(|v| speaks(engine, v, lang)).cloned()
+}
+
+/// Explication et action quand un moteur n'a aucune voix de la langue active.
+pub fn missing_voice(engine: &str, lang: Language) -> String {
+    let name = engine_name(engine);
+    let fix = match (engine, lang) {
+        ("kokoro", Language::Fr) => "téléchargez ff_siwis dans Réglages › Installation",
+        ("kokoro", Language::En) => "download af_heart in Settings › Installation",
+        (_, Language::Fr) => "ajoutez une voix fr_FR (.onnx et .onnx.json) dans models/piper",
+        (_, Language::En) => "add an en_US or en_GB voice (.onnx and .onnx.json) to models/piper",
+    };
+    match lang {
+        Language::Fr => format!("Aucune voix {name} française installée : lecture avec un accent. Pour corriger, {fix}, ou choisissez Supertonic 3."),
+        Language::En => format!("No English {name} voice installed: reading with an accent. To fix it, {fix}, or choose Supertonic 3."),
+    }
+}
+
+/// Voix à utiliser dans la langue active : (moteur, voix, avertissement).
+/// Jamais de remplacement silencieux du service en ligne : `None`, comme sans voix.
+pub(crate) fn local_choice(cfg: &crate::config::VoiceCfg, lang: Language) -> Option<(&'static str, String, Option<String>)> {
+    if cfg.provider == "api" {
+        return None;
+    }
+    choose(&cfg.provider, &cfg.voice, &ENGINES.map(|e| (e.0, voices(e.0))), lang)
+}
+
+/// Le moteur demandé s'il a une voix de la langue, sinon un autre moteur qui
+/// en a une ; sinon une voix avec accent et l'explication. `installed` : voix par moteur.
+pub(crate) fn choose(provider: &str, chosen: &str, installed: &[(&'static str, Vec<String>)], lang: Language) -> Option<(&'static str, String, Option<String>)> {
+    let order: Vec<_> = installed.iter().filter(|e| e.0 == provider).chain(installed.iter().filter(|e| e.0 != provider)).collect();
+    let saved = |engine: &str| if engine == provider { chosen } else { "" };
+    order.iter().find_map(|(engine, voices)| pick(engine, saved(engine), voices, lang).map(|v| (*engine, v, None))).or_else(|| {
+        let (engine, voices) = order.into_iter().find(|e| !e.1.is_empty())?;
+        let voice = voices.iter().find(|v| *v == saved(engine)).unwrap_or(&voices[0]).clone();
+        Some((*engine, voice, Some(missing_voice(engine, lang))))
+    })
+}
+
 /// `speed` : multiplicateur absolu de vitesse, appliqué par le contrôle de
 /// durée propre au moteur (la hauteur de la voix ne change pas).
 pub(crate) fn load(engine: &str, voice: &str, speed: f32) -> Result<Box<dyn Synth>> {
@@ -51,7 +124,7 @@ pub(crate) fn load(engine: &str, voice: &str, speed: f32) -> Result<Box<dyn Synt
         "piper" => Box::new(piper::Piper::load(voice, speed)?),
         "kokoro" => Box::new(kokoro::Kokoro::load(voice, speed)?),
         "supertonic" => Box::new(supertonic::Supertonic::load(voice, speed)?),
-        other => bail!("moteur de voix inconnu : {other}"),
+        other => bail!(crate::tr_fmt!("moteur de voix inconnu : {other}", "unknown voice engine: {other}")),
     })
 }
 
@@ -74,7 +147,7 @@ impl Local {
         let (current, left, error) = (generation.clone(), pending.clone(), failed.clone());
         std::thread::Builder::new().name("voix".into()).spawn(move || {
             // Premier appel lent (initialisations) : fait hors conversation.
-            let _ = synth.speak("bonjour");
+            let _ = synth.speak(crate::i18n::tr("bonjour", "hello"));
             for (generation, text) in rx {
                 if generation == current.load(Ordering::Relaxed) {
                     match synth.speak(&text) {
@@ -84,7 +157,7 @@ impl Local {
                             let mut audio = queue.lock().expect("file de lecture");
                             if generation == current.load(Ordering::Acquire) {
                                 if out.is_empty() { error.store(true, Ordering::Release); }
-                                else { audio.push_back((generation, VecDeque::from(out))); }
+                                else { audio.push(generation, VecDeque::from(out)); }
                             }
                         }
                         Ok(_) => {}
@@ -118,6 +191,10 @@ impl Local {
         }
     }
 
+    pub(crate) fn reset_delivery(&self) {
+        self.failed.store(false, Ordering::Release);
+    }
+
     pub(crate) fn delivery_ok(&self) -> bool {
         !self.failed.load(Ordering::Acquire)
     }
@@ -143,6 +220,70 @@ fn a_long_reading_preserves_the_end_and_detects_a_missing_clause() {
     drop(rx);
     local.say_reading("Bilan indisponible.", true);
     assert!(!local.delivery_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn the_voice_follows_the_language_without_losing_the_saved_choice() {
+    let kokoro: Vec<String> = ["af_heart", "ff_siwis"].map(String::from).to_vec();
+    assert_eq!(pick("kokoro", "ff_siwis", &kokoro, Language::Fr).as_deref(), Some("ff_siwis"));
+    assert_eq!(pick("kokoro", "ff_siwis", &kokoro, Language::En).as_deref(), Some("af_heart"));
+    assert_eq!(pick("kokoro", "af_heart", &kokoro, Language::Fr).as_deref(), Some("ff_siwis"));
+    assert_eq!(pick("kokoro", "ff_siwis", &kokoro[1..], Language::En), None);
+    let piper: Vec<String> = ["en_US-lessac-medium", "fr_FR-siwis-medium", "fr_FR-upmc-medium"].map(String::from).to_vec();
+    assert_eq!(pick("piper", "fr_FR-upmc-medium", &piper, Language::Fr).as_deref(), Some("fr_FR-upmc-medium"));
+    assert_eq!(pick("piper", "fr_FR-upmc-medium", &piper, Language::En).as_deref(), Some("en_US-lessac-medium"));
+    assert_eq!(pick("supertonic", "F4", &["F1".to_string(), "F4".to_string()], Language::En).as_deref(), Some("F4"));
+    for (lang, words) in [(Language::Fr, ["Kokoro française", "ff_siwis"]), (Language::En, ["English Kokoro", "af_heart"])] {
+        let text = missing_voice("kokoro", lang);
+        assert!(words.iter().all(|w| text.contains(w)), "{text}");
+    }
+    assert!(missing_voice("piper", Language::En).contains("en_US"));
+}
+
+#[cfg(test)]
+#[test]
+fn only_complete_voices_are_listed() {
+    let root = std::env::temp_dir().join(format!("albertbot-tts-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+    std::fs::create_dir(&root).unwrap();
+    let touch = |path: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"sample").unwrap();
+    };
+    for f in ["piper/fr_FR-a.onnx", "piper/fr_FR-a.onnx.json", "piper/fr_FR-b.onnx", "kokoro/voices/ff_siwis.bin", "kokoro/model.onnx", "supertonic/voice_styles/F1.json"] {
+        touch(f);
+    }
+    std::fs::write(root.join("piper/fr_FR-b.onnx.json"), b"").unwrap();
+    std::fs::create_dir(root.join("kokoro/voices/empty.bin")).unwrap();
+    assert_eq!(piper::voices_in(&root.join("piper")), ["fr_FR-a"]);
+    assert!(kokoro::voices_in(&root.join("kokoro")).is_empty() && supertonic::voices_in(&root.join("supertonic")).is_empty());
+    touch("kokoro/tokenizer.json");
+    for f in ["tts.json", "unicode_indexer.json", "duration_predictor.onnx", "text_encoder.onnx", "vector_estimator.onnx"] {
+        touch(&format!("supertonic/{f}"));
+    }
+    assert_eq!(kokoro::voices_in(&root.join("kokoro")), ["ff_siwis"]);
+    assert!(supertonic::voices_in(&root.join("supertonic")).is_empty());
+    touch("supertonic/vocoder.onnx");
+    assert_eq!(supertonic::voices_in(&root.join("supertonic")), ["F1"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+#[test]
+fn the_choice_prefers_the_engine_then_the_language_then_an_accent() {
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let all = [("piper", list(&["en_US-lessac-medium"])), ("kokoro", list(&["af_heart", "ff_siwis"])), ("supertonic", list(&[]))];
+    assert_eq!(choose("kokoro", "af_heart", &all, Language::En), Some(("kokoro", "af_heart".to_string(), None)));
+    assert_eq!(choose("piper", "en_US-lessac-medium", &all, Language::Fr), Some(("kokoro", "ff_siwis".to_string(), None)));
+    let english = [("piper", list(&["en_US-a", "en_US-b"])), ("kokoro", list(&["af_heart"])), ("supertonic", list(&[]))];
+    let (engine, voice, note) = choose("piper", "en_US-b", &english, Language::Fr).unwrap();
+    assert_eq!((engine, voice.as_str()), ("piper", "en_US-b"));
+    assert_eq!(note, Some(missing_voice("piper", Language::Fr)));
+    assert_eq!(choose("supertonic", "F1", &english, Language::Fr).unwrap().0, "piper");
+    assert_eq!(choose("piper", "x", &[("piper", Vec::new())], Language::Fr), None);
+    let api = crate::config::VoiceCfg { provider: "api".into(), ..Default::default() };
+    assert_eq!(local_choice(&api, Language::Fr), None);
 }
 
 /// Contrôle réel d'un moteur, sans oreille : il dit une phrase, la

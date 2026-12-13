@@ -10,12 +10,20 @@ use parakeet_rs::ort::{self, session::Session, value::Tensor};
 use serde_json::Value;
 
 use super::Synth;
+use crate::i18n::Language;
 
 /// Pas de débruitage : 8 par défaut chez Supertone ; plus = plus net mais plus lent.
 const STEPS: usize = 8;
 /// Vitesse de parole par défaut chez Supertone.
 pub const DEFAULT_SPEED: f32 = 1.05;
-const LANG: &str = "fr";
+
+/// Balise de langue attendue par le modèle.
+fn tag(lang: Language) -> &'static str {
+    match lang {
+        Language::Fr => "fr",
+        Language::En => "en",
+    }
+}
 
 pub struct Supertonic {
     duration: Session,
@@ -35,10 +43,12 @@ pub struct Supertonic {
     rng: u64,
     /// Vitesse de parole : divise la durée prédite (1,05 par défaut).
     speed: f32,
+    /// Langue active au chargement ; un changement de langue recharge la voix.
+    lang: Language,
 }
 
 fn json(path: &std::path::Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("{} illisible", path.display()))?;
+    let text = std::fs::read_to_string(path).with_context(|| crate::tr_fmt!("{} illisible", "{} unreadable", path.display()))?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -50,7 +60,7 @@ fn style(v: &Value) -> Result<(Vec<usize>, Vec<f32>)> {
             other => out.extend(other.as_f64().map(|x| x as f32)),
         }
     }
-    let dims = v["dims"].as_array().context("style sans dimensions")?.iter().filter_map(|d| d.as_u64().map(|d| d as usize)).collect();
+    let dims = v["dims"].as_array().context(crate::i18n::tr("style sans dimensions", "style without dimensions"))?.iter().filter_map(|d| d.as_u64().map(|d| d as usize)).collect();
     let mut data = Vec::new();
     flatten(&v["data"], &mut data);
     Ok((dims, data))
@@ -78,7 +88,7 @@ fn nfkd(text: &str) -> String {
 }
 
 /// Nettoyage du texte, comme `_preprocess_text` de la référence, puis balise de langue.
-fn preprocess(text: &str) -> String {
+fn preprocess(text: &str, lang: Language) -> String {
     let emoji = |c: char| {
         matches!(c as u32, 0x1F600..=0x1F64F | 0x1F300..=0x1F5FF | 0x1F680..=0x1F6FF | 0x1F700..=0x1FAFF | 0x2600..=0x27BF | 0x1F1E6..=0x1F1FF)
     };
@@ -108,7 +118,8 @@ fn preprocess(text: &str) -> String {
     if !text.ends_with(|c| ".!?;:,'\")]}…。」』】〉》›»".contains(c)) {
         text.push('.');
     }
-    format!("<{LANG}>{text}</{LANG}>")
+    let tag = tag(lang);
+    format!("<{tag}>{text}</{tag}>")
 }
 
 /// Identifiants des caractères ; les inconnus de l'index sont omis.
@@ -120,17 +131,17 @@ impl Supertonic {
     pub fn load(voice: &str, speed: f32) -> Result<Self> {
         let dir = super::dir("supertonic");
         let cfg = json(&dir.join("tts.json"))?;
-        let get = |a: &str, b: &str| cfg[a][b].as_u64().map(|v| v as usize).with_context(|| format!("tts.json : {a}.{b} absent"));
+        let get = |a: &str, b: &str| cfg[a][b].as_u64().map(|v| v as usize).with_context(|| crate::tr_fmt!("tts.json : {a}.{b} absent", "tts.json: {a}.{b} missing"));
         let compress = get("ttl", "chunk_compress_factor")?;
         let indexer = json(&dir.join("unicode_indexer.json"))?
             .as_array()
-            .context("unicode_indexer.json invalide")?
+            .context(crate::i18n::tr("unicode_indexer.json invalide", "invalid unicode_indexer.json"))?
             .iter()
             .map(|v| v.as_i64().unwrap_or(-1))
             .collect();
-        let voice_style = json(&dir.join("voice_styles").join(format!("{voice}.json"))).with_context(|| format!("voix Supertonic {voice} introuvable"))?;
+        let voice_style = json(&dir.join("voice_styles").join(format!("{voice}.json"))).with_context(|| crate::tr_fmt!("voix Supertonic {voice} introuvable", "Supertonic voice {voice} not found"))?;
         let session = |name: &str| -> Result<Session> {
-            Ok(Session::builder(&crate::stt::onnx()?)?.commit_from_file(dir.join(name)).with_context(|| format!("chargement de models/supertonic/{name}"))?)
+            Ok(Session::builder(&crate::stt::onnx()?)?.commit_from_file(dir.join(name)).with_context(|| crate::tr_fmt!("chargement de models/supertonic/{name}", "loading models/supertonic/{name}"))?)
         };
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         Ok(Self {
@@ -146,6 +157,7 @@ impl Supertonic {
             channels: get("ttl", "latent_dim")? * compress,
             rng: seed | 1,
             speed,
+            lang: crate::i18n::language(),
         })
     }
 
@@ -168,7 +180,7 @@ fn tensor(t: &(Vec<usize>, Vec<f32>)) -> Result<Tensor<f32>> {
 
 impl Synth for Supertonic {
     fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
-        let ids = text_ids(&self.indexer, &preprocess(text));
+        let ids = text_ids(&self.indexer, &preprocess(text, self.lang));
         let n = ids.len();
         let ids = || Tensor::<i64>::from_array(([1, n], ids.clone().into_boxed_slice()));
         let text_mask = || Tensor::<f32>::from_array(([1, 1, n], vec![1.0f32; n].into_boxed_slice()));
@@ -215,9 +227,17 @@ impl Synth for Supertonic {
     }
 }
 
-/// Voix installées : fichiers `.json` de `models/supertonic/voice_styles`.
+/// Voix installées : fichiers `.json` de `models/supertonic/voice_styles`, si les réseaux et réglages sont là.
 pub fn voices() -> Vec<String> {
-    super::files("supertonic/voice_styles").into_iter().filter_map(|f| f.strip_suffix(".json").map(str::to_string)).collect()
+    voices_in(&super::dir("supertonic"))
+}
+
+pub(super) fn voices_in(dir: &std::path::Path) -> Vec<String> {
+    const FILES: [&str; 6] = ["tts.json", "unicode_indexer.json", "duration_predictor.onnx", "text_encoder.onnx", "vector_estimator.onnx", "vocoder.onnx"];
+    if !super::complete(dir, &FILES) {
+        return Vec::new();
+    }
+    super::files(&dir.join("voice_styles")).into_iter().filter_map(|f| f.strip_suffix(".json").map(str::to_string)).collect()
 }
 
 #[cfg(test)]
@@ -226,8 +246,9 @@ mod tests {
 
     #[test]
     fn text_is_decomposed_cleaned_and_tagged() {
-        assert_eq!(preprocess("  Ça  va — bien ?"), "<fr>C\u{327}a va - bien?</fr>");
-        assert_eq!(preprocess("l’été"), "<fr>l'e\u{301}te\u{301}.</fr>");
+        assert_eq!(preprocess("  Ça  va — bien ?", Language::Fr), "<fr>C\u{327}a va - bien?</fr>");
+        assert_eq!(preprocess("l’été", Language::Fr), "<fr>l'e\u{301}te\u{301}.</fr>");
+        assert_eq!(preprocess("It’s  fine — e.g., now", Language::En), "<en>It's fine - for example, now.</en>");
     }
 
     #[test]

@@ -4,7 +4,9 @@
 use super::install::{percent, size};
 use super::ui::{self, c, Kind};
 use super::Settings;
-use crate::models::{self, State, AUTO, TRANSCRIPTIONS};
+use crate::i18n::tr;
+use crate::models::{self, State, AUTO, transcriptions, hardware};
+use crate::stt::Load;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 
@@ -14,39 +16,42 @@ fn selectable(value: &str, current: &str, installed: impl Fn(&str) -> bool) -> b
     value == AUTO || value == current || installed(value)
 }
 
-/// Ligne d'état : moteur réellement utilisé par le réglage, ou l'erreur.
+/// Distinguer les fichiers présents du chargement réel, et la cible du matériel observé.
+pub(super) fn description(pack: &models::Pack, load: Option<Load>) -> (u32, String) {
+    let name = transcriptions().iter().find(|t| t.0 == pack.id).map_or(tr(pack.name, pack.name_en), |t| tr(t.1 .0, t.1 .1));
+    let (color, state) = match load {
+        None => (MUTED, tr("Sélection", "Selection")),
+        Some(Load::Preparing) => (BLUE, tr("Préparation", "Preparing")),
+        Some(Load::Slow) => (AMBER, tr("Chargement long", "Slow load")),
+        Some(Load::Loaded) => (GREEN, tr("Chargé", "Loaded")),
+        Some(Load::Failed) => (RED, tr("Échec du chargement", "Load failed")),
+    };
+    (color, format!("{state} · {} · {name}", hardware(pack.id)))
+}
+
 fn summary(choice: &str, installed: impl Fn(&str) -> bool) -> (u32, String) {
     match models::resolve_transcription(choice, installed) {
-        Ok(p) => {
-            let name = TRANSCRIPTIONS.iter().find(|t| t.0 == p.id).map_or(p.name, |t| t.1);
-            (GREEN, format!("Moteur utilisé : {name}"))
-        }
+        Ok(p) => description(p, crate::stt::status(p.id)),
         Err(e) => (AMBER, format!("{e:#}")),
     }
 }
 
-/// Matériel en un mot, pour l'étiquette de l'option.
-fn hardware(value: &str) -> &'static str {
-    match value {
-        AUTO => "",
-        id if cfg!(feature = "cuda") && id.starts_with("whisper-") => "GPU",
-        _ => "CPU",
-    }
-}
+type Text = (&'static str, &'static str);
 
-fn option_row(s: &Settings, cx: &mut Context<Settings>, (value, name, about): (&'static str, &'static str, &'static str)) -> Div {
+fn option_row(s: &Settings, cx: &mut Context<Settings>, (value, name, about): (&'static str, Text, Text)) -> Div {
+    let (name, about) = (tr(name.0, name.1), tr(about.0, about.1));
     let current = s.cfg.audio.transcription.trim();
     // Ancien fichier ou valeur inconnue : c'est le choix automatique qui s'applique.
-    let known = TRANSCRIPTIONS.iter().any(|t| t.0 == current);
+    let known = transcriptions().iter().any(|t| t.0 == current);
     let chosen = value == current || (value == AUTO && !known);
     let can = selectable(value, current, models::installed);
     let state = if value == AUTO { State::Installed } else { models::state(value) };
     let side = match &state {
         _ if value == AUTO => div(),
-        State::Installed => div().child(ui::status(GREEN, "Installé")),
-        State::Downloading(done, total) => div().child(ui::status(BLUE, format!("Téléchargement · {} %", percent(*done, *total)))),
+        State::Installed => div().child(ui::status(GREEN, tr("Installé", "Installed"))),
+        State::Downloading(done, total) => div().child(ui::status(BLUE, crate::tr_fmt!("Téléchargement · {} %", "Downloading · {}%", percent(*done, *total)))),
         State::Missing | State::Failed(_) => {
-            let label = if matches!(state, State::Failed(_)) { "Réessayer" } else { "Télécharger" };
+            let label = if matches!(state, State::Failed(_)) { tr("Réessayer", "Retry") } else { tr("Télécharger", "Download") };
             let weight = models::pack(value).map(|p| size(p.size())).unwrap_or_default();
             div().flex().items_center().gap(px(10.)).child(ui::mono(weight).text_color(c(FAINT))).child(
                 ui::button(SharedString::from(format!("tr-dl-{value}")), label, Kind::Secondary).on_click(cx.listener(
@@ -74,9 +79,9 @@ fn option_row(s: &Settings, cx: &mut Context<Settings>, (value, name, about): (&
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(8.)).flex_wrap()
                         .child(div().font_weight(FontWeight::MEDIUM).text_color(c(if can { TEXT } else { MUTED })).child(name))
-                        .when(!tag.is_empty(), |d| d.child(ui::mono(tag).text_color(c(FAINT)))),
+                        .when(!tag.is_empty(), |d| d.child(ui::mono(tag).text_color(c(MUTED)))),
                 )
                 .child(ui::help(about))
                 .when_some(
@@ -94,22 +99,32 @@ fn option_row(s: &Settings, cx: &mut Context<Settings>, (value, name, about): (&
                 cx.notify();
             }))
         })
-        .when(!can, |d| d.cursor_default());
+        .when(!can, |d| d.tab_stop(false).cursor_default());
     div().child(row)
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let (color, word) = summary(&s.cfg.audio.transcription, models::installed);
     div()
-        .child(ui::page_title("Transcription", "Moteur · carte graphique ou processeur"))
+        .child(ui::page_title("Transcription", if crate::cuda::available() {
+            tr("CUDA détecté · Whisper essaie le GPU NVIDIA, puis le CPU si l’initialisation échoue.",
+               "CUDA detected · Whisper tries the NVIDIA GPU, then the CPU if initialization fails.")
+        } else {
+            tr("CPU · Aucune accélération CUDA disponible. Préférez Parakeet INT8 pour la rapidité.",
+               "CPU · CUDA acceleration unavailable. Choose Parakeet INT8 for speed.")
+        }))
         .child(
             ui::section(
-                "Moteur",
-                Some("Un moteur non installé ne peut être choisi qu'après son téléchargement. « Appliquer » enregistre le choix et recharge la transcription, sans redémarrer."),
+                tr("Moteur", "Engine"),
+                Some(tr(
+                    "Un moteur non installé ne peut être choisi qu'après son téléchargement. « Appliquer » enregistre le choix et recharge la transcription, sans redémarrer.",
+                    "You can choose an engine only after you download it. \"Apply\" saves the choice and reloads transcription without a restart.",
+                )),
             )
-            .child(div().flex().flex_col().gap(px(2.)).children(TRANSCRIPTIONS.iter().map(|&t| option_row(s, cx, t)))),
+            .child(ui::status(color, word))
+            .when(color == RED, |d| d.child(ui::help(crate::stt::load_error())))
+            .child(div().flex().flex_col().gap(px(2.)).children(transcriptions().iter().map(|&t| option_row(s, cx, t)))),
         )
-        .child(div().pt(px(14.)).border_t_1().border_color(c(LINE)).child(ui::status(color, word)))
 }
 
 #[cfg(test)]
@@ -127,25 +142,59 @@ mod tests {
     }
 
     #[test]
-    fn summary_names_the_engine_in_use() {
+    fn installed_files_do_not_prove_transcription_is_running() {
+        use crate::i18n::Language;
+        for language in [Language::Fr, Language::En] {
+            let cfg = crate::config::Config { language, ..Default::default() };
+            crate::config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                let (color, line) = summary("whisper-large-v3-turbo-q5", |_| true);
+                assert_ne!(color, crate::theme::GREEN);
+                assert!(line.contains("Whisper Large-v3 Turbo Q5"));
+                assert!(line.contains(if crate::cuda::available() { "CUDA" } else { "CPU" }));
+            });
+        }
+    }
+
+    #[test]
+    fn hardware_and_load_are_separate_in_both_languages() {
+        use crate::{config::{Config, TEST_CONFIG}, i18n::Language, models::PACKS, stt::Load, theme::*};
+        for language in [Language::Fr, Language::En] {
+            TEST_CONFIG.sync_scope(Config { language, ..Default::default() }.into(), || {
+                for pack in PACKS.iter().filter(|p| p.transcription) {
+                    let gpu = pack.id.starts_with("whisper-") && crate::cuda::available();
+                    let tag = hardware(pack.id);
+                    if gpu {
+                        assert!(tag.contains("GPU") && tag.contains(if language == Language::Fr { "demandé" } else { "requested" }));
+                    } else { assert_eq!(tag, "CPU"); }
+                    for (state, expected) in [(Load::Preparing, BLUE), (Load::Slow, AMBER), (Load::Loaded, GREEN), (Load::Failed, RED)] {
+                        let (color, label) = super::description(pack, Some(state));
+                        assert!(label.contains(tag));
+                        assert_eq!(color, expected);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn summary_names_the_selected_engine() {
         let all = |_: &str| true;
-        assert!(summary("auto", all).1.contains("Whisper"));
+        assert!(summary("auto", all).1.contains(if crate::cuda::available() { "Whisper" } else { "Parakeet" }));
         assert!(summary("whisper-medium", all).1.contains("Whisper Medium"));
         assert_eq!(hardware("whisper-medium"), hardware("whisper-large-v3"));
         assert!(summary("parakeet-int8", all).1.contains("compressé"));
         assert!(summary("auto", |_: &str| false).1.contains("absent"));
-        assert_eq!((hardware("whisper-large-v3"), hardware("parakeet"), hardware("auto")), (if cfg!(feature = "cuda") { "GPU" } else { "CPU" }, "CPU", ""));
+        assert_eq!((hardware("whisper-large-v3"), hardware("parakeet"), hardware("auto")), (if crate::cuda::available() { "GPU CUDA demandé" } else { "CPU" }, "CPU", ""));
     }
 
     #[test]
-    fn q5_variants_are_named_and_use_the_gpu() {
+    fn q5_variants_follow_the_same_hardware_as_whisper() {
         let all = |_: &str| true;
         assert!(summary("whisper-large-v3-q5", all).1.ends_with("Whisper Large-v3 Q5"));
         assert!(summary("whisper-large-v3-turbo-q5", all).1.ends_with("Whisper Large-v3 Turbo Q5"));
         assert_eq!(hardware("whisper-large-v3-q5"), hardware("whisper-large-v3"));
         assert_eq!(hardware("whisper-large-v3-turbo-q5"), hardware("whisper-large-v3"));
-        // Auto garde large-v3 complet quand il est installé, sinon prend une variante Q5.
-        assert!(summary("auto", all).1.ends_with("Whisper Large-v3"));
+        assert!(summary("auto", |id| id.starts_with("whisper-")).1.ends_with("Whisper Large-v3"));
         assert!(summary("auto", |id: &str| id.ends_with("-q5")).1.ends_with("Whisper Large-v3 Q5"));
         let only_turbo = |id: &str| id == "whisper-large-v3-turbo-q5";
         assert!(selectable("whisper-large-v3-turbo-q5", "auto", only_turbo));

@@ -5,13 +5,18 @@
 //! JSON : le modèle ne les revoit que s'il en demande une avec `journal_read`.
 //! Seuls les 50 derniers tours sont gardés ; les plus anciens sont supprimés à
 //! chaque enregistrement, y compris après un redémarrage.
+//!
+//! Rien n'est écrit ni relu sans `keep_history` ; aucune capture sans
+//! `keep_images`. Changer la politique n'efface rien : seul `clear` supprime.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::i18n::tr;
 use crate::tools::Output;
 
 /// Tours gardés sur disque.
@@ -26,16 +31,41 @@ const PAGE_MAX: usize = 20_000;
 const MASK: &str = "[secret masqué]";
 
 static LOCK: Mutex<()> = Mutex::new(());
+/// Change à chaque changement de politique ou effacement : un tour commencé
+/// avant n'écrit plus rien.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn dir() -> PathBuf {
     crate::config::root().join("logs").join("turns")
 }
 
+/// Génération à lire au début du tour puis à passer à `record`.
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
+/// Politique changée : les enregistrements encore en attente sont abandonnés.
+pub(crate) fn invalidate() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Efface les tours et captures du journal, rien d'autre. Aucun tour commencé
+/// avant ne peut écrire ensuite.
+pub(crate) fn clear() -> Result<()> {
+    clear_in(&dir(), &GENERATION)
+}
+
 /// Enregistre un échange vocal complet (messages OpenAI sans le système).
 /// N'échoue jamais : une erreur d'écriture est seulement signalée sur stderr.
-pub fn record(turn: &[Value]) {
-    if let Err(e) = record_in(&dir(), turn) {
-        eprintln!("journal : tour non enregistré : {e:#}");
+pub fn record(turn: &[Value], generation: u64, keep_images: bool) {
+    let cfg = crate::config::get();
+    let agent = &cfg.agent;
+    if !agent.keep_history {
+        return;
+    }
+    if let Err(e) = record_in(&dir(), turn, keep_images && agent.keep_images, (&GENERATION, generation)) {
+        eprintln!("{}", crate::tr_fmt!("journal : tour non enregistré : {e:#}", "journal: turn not saved: {e:#}"));
     }
 }
 
@@ -43,10 +73,14 @@ pub fn record(turn: &[Value]) {
 pub fn schema() -> Value {
     crate::tools::schema(
         "journal_read",
-        "Lit le journal détaillé des 50 derniers échanges vocaux (hors contexte actuel) : messages exacts de l'utilisateur et de l'assistant, appels d'outils avec arguments et résultats, captures d'écran. \
+        tr("Lit le journal détaillé des 50 derniers échanges vocaux (hors contexte actuel) : messages exacts de l'utilisateur et de l'assistant, appels d'outils avec arguments et résultats, captures d'écran si elles sont conservées. \
 Sans turn : index compact, du plus récent au plus ancien (offset = tours sautés, limit = nombre de tours, contains = ne garde que les tours qui contiennent ce texte). \
 Avec turn (numéro de l'index ; -1 = dernier tour, -2 = l'avant-dernier) : texte du tour, paginé par offset et limit en caractères. \
 Avec turn et image (numéro de capture du tour) : renvoie cette capture.",
+        "Reads the detailed log of the last 50 voice exchanges (outside the current context): exact user and assistant messages, tool calls with arguments and results, screenshots if they are kept. \
+Without turn: compact index, newest first (offset = turns skipped, limit = number of turns, contains = keep only turns that contain this text). \
+With turn (index number; -1 = last turn, -2 = the one before): turn text, paginated by offset and limit in characters. \
+With turn and image (screenshot number in the turn): returns that screenshot."),
         json!({ "type": "object", "properties": {
             "turn": { "type": "integer" },
             "image": { "type": "integer", "minimum": 1 },
@@ -57,10 +91,15 @@ Avec turn et image (numéro de capture du tour) : renvoie cette capture.",
     )
 }
 
-/// Exécute `journal_read`. Les captures ne sont rendues que si le pilotage de
-/// l'écran est activé.
+/// Exécute `journal_read`, refusé sans `keep_history`. Les captures ne sont
+/// rendues qu'avec `keep_images` et le pilotage de l'écran.
 pub fn read(args: &Value) -> Result<Output> {
-    read_in(&dir(), args, crate::config::get().agent.computer_use)
+    let cfg = crate::config::get();
+    let agent = &cfg.agent;
+    if !agent.keep_history {
+        bail!(tr("Journal indisponible : l'historique n'est pas conservé.", "Journal unavailable: history is not kept."));
+    }
+    read_in(&dir(), args, agent.keep_images && agent.computer_use)
 }
 
 // ------------------------------------------------------------- enregistrement
@@ -107,6 +146,23 @@ fn scan(dir: &Path) -> (Vec<u64>, u64) {
     (turns, max)
 }
 
+/// Fichier du journal : tour, capture, ou reste d'une sauvegarde atomique de
+/// l'un d'eux. Rien d'autre n'est jamais effacé.
+fn is_journal_file(name: &str) -> bool {
+    file_id(name).is_some()
+        || name.split_once(".tmp-").is_some_and(|(stem, _)| {
+            (file_id(&format!("{stem}.json")).is_some() || file_id(&format!("{stem}.jpg")).is_some())
+                && crate::storage::is_temp_file(name, stem)
+        })
+}
+
+pub(crate) fn clear_in(dir: &Path, generation: &AtomicU64) -> Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    generation.fetch_add(1, Ordering::SeqCst);
+    crate::storage::remove_matching(dir, is_journal_file)
+        .with_context(|| crate::tr_fmt!("effacement de {}", "clearing {}", dir.display()))
+}
+
 /// Supprime les tours au-delà des `KEEP` plus récents, et leurs captures.
 fn purge(dir: &Path) {
     let (turns, _) = scan(dir);
@@ -114,13 +170,7 @@ fn purge(dir: &Path) {
         return;
     }
     let cutoff = turns[turns.len() - KEEP];
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            if file_id(&e.file_name().to_string_lossy()).is_some_and(|id| id < cutoff) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    let _ = crate::storage::remove_matching(dir, |name| file_id(name).is_some_and(|id| id < cutoff));
 }
 
 struct Image {
@@ -140,9 +190,26 @@ fn dimensions(img: &Image) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(&img.data)).with_guessed_format().ok()?.into_dimensions().ok()
 }
 
+/// Retire d'un texte toute image `data:image/…` encodée.
+fn drop_data_images(text: String) -> String {
+    // Les pièces jointes autorisées ont leurs propres fichiers. Ne garder
+    // aucune URI d'image dans des textes de conversation, d'outil ou de mission.
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    const PREFIX: &[u8] = b"data:image/";
+    while let Some(at) = rest.as_bytes().windows(PREFIX.len()).position(|s| s.eq_ignore_ascii_case(PREFIX)) {
+        out.push_str(&rest[..at]);
+        out.push_str(tr("[image non gardée]", "[image not kept]"));
+        let tail = &rest[at..];
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')')).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    if out.is_empty() { text } else { out + rest }
+}
+
 /// Remplace les images `data:` par une référence `{type: "image", n}` et
-/// masque les secrets du reste.
-fn strip(msg: &Value, images: &mut Vec<Image>) -> Value {
+/// masque les secrets du reste. Sans `keep_images`, aucune image n'est gardée.
+fn strip(msg: &Value, images: &mut Vec<Image>, keep_images: bool) -> Value {
     let mut msg = msg.clone();
     if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
         for part in parts.iter_mut() {
@@ -151,12 +218,13 @@ fn strip(msg: &Value, images: &mut Vec<Image>) -> Value {
             }
             let url = part.pointer("/image_url/url").and_then(Value::as_str).unwrap_or("").to_string();
             *part = match data_url(&url) {
+                _ if !keep_images => json!({ "type": "image", "n": 0, "note": tr("captures non conservées", "screenshots not kept") }),
                 Some((mime, data)) if images.len() < MAX_IMAGES => {
                     images.push(Image { mime, data });
                     json!({ "type": "image", "n": images.len() })
                 }
-                Some(_) => json!({ "type": "image", "n": 0, "note": "capture non gardée (trop de captures dans ce tour)" }),
-                None if url.starts_with("data:") => json!({ "type": "image", "n": 0, "note": "image illisible" }),
+                Some(_) => json!({ "type": "image", "n": 0, "note": tr("capture non gardée (trop de captures dans ce tour)", "screenshot not kept (too many in this turn)") }),
+                None if url.starts_with("data:") => json!({ "type": "image", "n": 0, "note": tr("image illisible", "unreadable image") }),
                 None => json!({ "type": "image", "n": 0, "url": redact(&url) }),
             };
         }
@@ -164,22 +232,26 @@ fn strip(msg: &Value, images: &mut Vec<Image>) -> Value {
     redact_value(&msg)
 }
 
-/// Enregistre le tour dans `dir` et renvoie son numéro.
-pub(crate) fn record_in(dir: &Path, turn: &[Value]) -> Result<u64> {
+/// Enregistre le tour dans `dir` et renvoie son numéro, ou `None` si la
+/// génération a changé depuis le début du tour (politique changée, effacement).
+pub(crate) fn record_in(dir: &Path, turn: &[Value], keep_images: bool, (current, generation): (&AtomicU64, u64)) -> Result<Option<u64>> {
     let messages: Vec<&Value> = turn.iter().filter(|m| m["role"] != "system").collect();
     if messages.is_empty() {
-        bail!("tour vide");
+        bail!(tr("tour vide", "empty turn"));
     }
     let mut images = Vec::new();
-    let messages: Vec<Value> = messages.iter().map(|m| strip(m, &mut images)).collect();
+    let messages: Vec<Value> = messages.iter().map(|m| strip(m, &mut images, keep_images)).collect();
 
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(dir).with_context(|| format!("création de {}", dir.display()))?;
-    let id = scan(dir).1.checked_add(1).context("numéro de tour trop grand")?;
+    if current.load(Ordering::SeqCst) != generation {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir).with_context(|| crate::tr_fmt!("création de {}", "creating {}", dir.display()))?;
+    let id = scan(dir).1.checked_add(1).context(tr("numéro de tour trop grand", "turn number too large"))?;
     let mut meta = Vec::new();
     for (i, img) in images.iter().enumerate() {
         let n = i as u64 + 1;
-        std::fs::write(image_path(dir, id, n, &img.mime), &img.data)?;
+        crate::storage::save_bytes(&image_path(dir, id, n, &img.mime), &img.data)?;
         let (w, h) = dimensions(img).unwrap_or((0, 0));
         meta.push(json!({ "n": n, "mime": img.mime, "bytes": img.data.len(), "width": w, "height": h }));
     }
@@ -192,7 +264,7 @@ pub(crate) fn record_in(dir: &Path, turn: &[Value]) -> Result<u64> {
     });
     crate::storage::save(&turn_path(dir, id), &doc)?;
     purge(dir);
-    Ok(id)
+    Ok(Some(id))
 }
 
 // ------------------------------------------------------------------- secrets
@@ -303,17 +375,19 @@ pub(crate) fn redact(text: &str) -> String {
         }
     }
     out.push_str(&text[last..]);
-    out
+    drop_data_images(out)
 }
 
 fn clip(text: String) -> String {
     match text.char_indices().nth(MAX_TEXT) {
-        Some((at, _)) => format!("{}… [coupé : {} caractères au total]", &text[..at], text.chars().count()),
+        Some((at, _)) => crate::tr_fmt!("{}… [coupé : {} caractères au total]", "{}… [cut: {} characters in total]", &text[..at], text.chars().count()),
         None => text,
     }
 }
 
-fn redact_value(v: &Value) -> Value {
+/// `redact` appliqué à chaque texte d'une valeur JSON ; les valeurs des clés
+/// sensibles (`token`, `password`…) sont masquées entièrement.
+pub(crate) fn redact_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(clip(redact(s))),
         Value::Array(a) => Value::Array(a.iter().map(redact_value).collect()),
@@ -335,7 +409,7 @@ fn redact_value(v: &Value) -> Value {
 // --------------------------------------------------------------------- lecture
 
 fn load(dir: &Path, id: u64) -> Result<Value> {
-    let text = std::fs::read_to_string(turn_path(dir, id)).with_context(|| format!("tour {id} introuvable"))?;
+    let text = std::fs::read_to_string(turn_path(dir, id)).with_context(|| crate::tr_fmt!("tour {id} introuvable", "turn {id} not found"))?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -349,8 +423,8 @@ fn content_text(content: &Value, images: &[Value]) -> String {
                 Some("image") => {
                     let n = p["n"].as_u64().unwrap_or(0);
                     match images.iter().find(|m| m["n"] == n) {
-                        Some(m) => format!("[capture #{n} : {}]", image_line(m)),
-                        None => format!("[image non gardée {}]", p["note"].as_str().or(p["url"].as_str()).unwrap_or("")),
+                        Some(m) => crate::tr_fmt!("[capture #{n} : {}]", "[screenshot #{n}: {}]", image_line(m)),
+                        None => crate::tr_fmt!("[image non gardée {}]", "[image not kept {}]", p["note"].as_str().or(p["url"].as_str()).unwrap_or("")),
                     }
                 }
                 _ => p.to_string(),
@@ -363,8 +437,9 @@ fn content_text(content: &Value, images: &[Value]) -> String {
 }
 
 fn image_line(m: &Value) -> String {
-    format!(
+    crate::tr_fmt!(
         "{}×{}, {} Ko, {}",
+        "{}×{}, {} KB, {}",
         m["width"].as_u64().unwrap_or(0),
         m["height"].as_u64().unwrap_or(0),
         m["bytes"].as_u64().unwrap_or(0).div_ceil(1024),
@@ -385,37 +460,42 @@ fn render(doc: &Value) -> String {
             names.insert(c["id"].as_str().unwrap_or("").to_string(), c["function"]["name"].as_str().unwrap_or("?").to_string());
         }
     }
-    let mut out = format!(
+    let mut out = crate::tr_fmt!(
         "Tour {id} — {} — {} messages, {calls} appels d'outils, {} captures\n",
+        "Turn {id} — {} — {} messages, {calls} tool calls, {} screenshots\n",
         doc["time"].as_str().unwrap_or("?"),
         messages.len(),
         images.len()
     );
     for m in &images {
-        out += &format!("capture #{} : {} — journal_read {{\"turn\":{id},\"image\":{}}}\n", m["n"], image_line(m), m["n"]);
+        out += &crate::tr_fmt!(
+            "capture #{} : {} — journal_read {{\"turn\":{id},\"image\":{}}}\n",
+            "screenshot #{}: {} — journal_read {{\"turn\":{id},\"image\":{}}}\n",
+            m["n"], image_line(m), m["n"]
+        );
     }
     for (i, m) in messages.iter().enumerate() {
         let n = i + 1;
         let text = content_text(&m["content"], &images);
         match m["role"].as_str().unwrap_or("?") {
-            "user" => out += &format!("\n[{n}] utilisateur :\n{text}\n"),
+            "user" => out += &crate::tr_fmt!("\n[{n}] utilisateur :\n{text}\n", "\n[{n}] user:\n{text}\n"),
             "assistant" => {
-                out += &format!("\n[{n}] assistant :\n");
+                out += &crate::tr_fmt!("\n[{n}] assistant :\n", "\n[{n}] assistant:\n");
                 if !text.is_empty() {
                     out += &format!("{text}\n");
                 }
                 for c in m["tool_calls"].as_array().into_iter().flatten() {
                     let args = &c["function"]["arguments"];
                     let args = args.as_str().map(str::to_string).unwrap_or_else(|| args.to_string());
-                    out += &format!("→ appel {} ({}) : {args}\n", c["function"]["name"].as_str().unwrap_or("?"), c["id"].as_str().unwrap_or(""));
+                    out += &crate::tr_fmt!("→ appel {} ({}) : {args}\n", "→ call {} ({}): {args}\n", c["function"]["name"].as_str().unwrap_or("?"), c["id"].as_str().unwrap_or(""));
                 }
             }
             "tool" => {
                 let call = m["tool_call_id"].as_str().unwrap_or("");
                 let name = names.get(call).map(String::as_str).or(m["name"].as_str()).unwrap_or("?");
-                out += &format!("\n[{n}] résultat {name} ({call}) :\n{text}\n");
+                out += &crate::tr_fmt!("\n[{n}] résultat {name} ({call}) :\n{text}\n", "\n[{n}] result {name} ({call}):\n{text}\n");
             }
-            role => out += &format!("\n[{n}] {role} :\n{text}\n"),
+            role => out += &crate::tr_fmt!("\n[{n}] {role} :\n{text}\n", "\n[{n}] {role}:\n{text}\n"),
         }
     }
     out
@@ -450,10 +530,11 @@ fn index(dir: &Path, turns: &[u64], args: &Value) -> Result<Output> {
             matching.push(doc);
         }
     }
-    let mut out = format!(
+    let mut out = crate::tr_fmt!(
         "Journal : {} tours gardés{}, {} affichés à partir du {}e plus récent.\n",
+        "Journal: {} turns kept{}, {} shown from the newest #{}.\n",
         turns.len(),
-        needle.as_ref().map(|n| format!(", {} contiennent « {n} »", matching.len())).unwrap_or_default(),
+        needle.as_ref().map(|n| crate::tr_fmt!(", {} contiennent « {n} »", ", {} contain \"{n}\"", matching.len())).unwrap_or_default(),
         matching.len().saturating_sub(offset).min(limit),
         offset + 1
     );
@@ -461,15 +542,16 @@ fn index(dir: &Path, turns: &[u64], args: &Value) -> Result<Output> {
         let ms = doc["messages"].as_array().map(Vec::len).unwrap_or(0);
         let calls: usize = doc["messages"].as_array().into_iter().flatten().filter_map(|m| m["tool_calls"].as_array()).map(Vec::len).sum();
         let imgs = doc["images"].as_array().map(Vec::len).unwrap_or(0);
-        out += &format!(
+        out += &crate::tr_fmt!(
             "#{} {} · {ms} messages, {calls} appels, {imgs} captures · « {} »\n",
+            "#{} {} · {ms} messages, {calls} calls, {imgs} screenshots · \"{}\"\n",
             doc["id"],
             doc["time"].as_str().unwrap_or("?"),
             first_request(doc)
         );
     }
     if matching.len() > offset.saturating_add(limit) {
-        out += &format!("plus anciens : offset={}\n", offset + limit);
+        out += &crate::tr_fmt!("plus anciens : offset={}\n", "older: offset={}\n", offset + limit);
     }
     Ok(Output::Text(out))
 }
@@ -478,30 +560,33 @@ pub(crate) fn read_in(dir: &Path, args: &Value, images_allowed: bool) -> Result<
     let (turns, _) = scan(dir);
     let Some(turn) = args["turn"].as_i64() else {
         if !args["image"].is_null() {
-            bail!("image demande aussi turn");
+            bail!(tr("image demande aussi turn", "image also requires turn"));
         }
         return index(dir, &turns, args);
     };
     let id = if turn < 0 {
-        *turns.iter().rev().nth((turn.unsigned_abs() - 1) as usize).context("ce tour n'est plus dans le journal")?
+        *turns.iter().rev().nth((turn.unsigned_abs() - 1) as usize).context(tr("ce tour n'est plus dans le journal", "this turn is no longer in the journal"))?
     } else {
         turn as u64
     };
     if !turns.contains(&id) {
-        bail!("tour {id} absent du journal (tours gardés : {})", range(&turns));
+        bail!(crate::tr_fmt!("tour {id} absent du journal (tours gardés : {})", "turn {id} not in the journal (turns kept: {})", range(&turns)));
     }
     let doc = load(dir, id)?;
     if let Some(n) = args["image"].as_u64() {
         if !images_allowed {
-            return Ok(Output::Text("Captures indisponibles : le pilotage de l'écran est désactivé.".into()));
+            return Ok(Output::Text(tr(
+                "Captures indisponibles : conservation des captures ou pilotage de l'écran désactivé.",
+                "Screenshots unavailable: screenshot keeping or screen control is disabled.",
+            ).into()));
         }
-        let meta = doc["images"].as_array().and_then(|a| a.iter().find(|m| m["n"] == n)).with_context(|| format!("le tour {id} n'a pas de capture #{n}"))?;
+        let meta = doc["images"].as_array().and_then(|a| a.iter().find(|m| m["n"] == n)).with_context(|| crate::tr_fmt!("le tour {id} n'a pas de capture #{n}", "turn {id} has no screenshot #{n}"))?;
         let mime = meta["mime"].as_str().unwrap_or("");
         if mime != "image/jpeg" {
-            bail!("capture #{n} au format {mime} : seules les captures JPEG peuvent être rendues");
+            bail!(crate::tr_fmt!("capture #{n} au format {mime} : seules les captures JPEG peuvent être rendues", "screenshot #{n} is {mime}: only JPEG screenshots can be returned"));
         }
-        let data = std::fs::read(image_path(dir, id, n, mime)).with_context(|| format!("fichier de la capture #{n} du tour {id} absent"))?;
-        let text = format!("capture #{n} du tour {id} : {}", image_line(meta));
+        let data = std::fs::read(image_path(dir, id, n, mime)).with_context(|| crate::tr_fmt!("fichier de la capture #{n} du tour {id} absent", "file of screenshot #{n} of turn {id} missing"))?;
+        let text = crate::tr_fmt!("capture #{n} du tour {id} : {}", "screenshot #{n} of turn {id}: {}", image_line(meta));
         return Ok(Output::Image(text, base64::engine::general_purpose::STANDARD.encode(data)));
     }
     let text = render(&doc);
@@ -512,17 +597,17 @@ pub(crate) fn read_in(dir: &Path, args: &Value, images_allowed: bool) -> Result<
     let end = offset + page.chars().count();
     let mut out = page;
     if end < total {
-        out += &format!("\n[caractères {offset}–{end} sur {total} ; suite : offset={end}]");
+        out += &crate::tr_fmt!("\n[caractères {offset}–{end} sur {total} ; suite : offset={end}]", "\n[characters {offset}–{end} of {total}; next: offset={end}]");
     } else if offset > 0 {
-        out += &format!("\n[fin du tour : caractères {offset}–{end} sur {total}]");
+        out += &crate::tr_fmt!("\n[fin du tour : caractères {offset}–{end} sur {total}]", "\n[end of turn: characters {offset}–{end} of {total}]");
     }
     Ok(Output::Text(out))
 }
 
 fn range(turns: &[u64]) -> String {
     match (turns.first(), turns.last()) {
-        (Some(a), Some(b)) => format!("{a} à {b}"),
-        _ => "aucun".into(),
+        (Some(a), Some(b)) => crate::tr_fmt!("{a} à {b}", "{a} to {b}"),
+        _ => tr("aucun", "none").into(),
     }
 }
 
@@ -534,6 +619,11 @@ mod tests {
         let d = std::env::temp_dir().join(format!("albertbot-journal-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// Génération locale au test : la génération partagée n'est jamais touchée.
+    fn rec(d: &Path, turn: &[Value]) -> u64 {
+        record_in(d, turn, true, (&AtomicU64::new(0), 0)).unwrap().unwrap()
     }
 
     fn text(o: Output) -> String {
@@ -568,17 +658,17 @@ mod tests {
         let d = temp("rotation");
         let b64 = jpeg();
         for i in 1..=55 {
-            assert_eq!(record_in(&d, &sample(i, &b64)).unwrap(), i as u64);
+            assert_eq!(rec(&d, &sample(i, &b64)), i as u64);
         }
         let (turns, _) = scan(&d);
         assert_eq!(turns, (6..=55).collect::<Vec<_>>());
         assert!(!d.join("000005-1.jpg").exists() && d.join("000006-1.jpg").exists());
         // Redémarrage : la numérotation repart du disque.
-        assert_eq!(record_in(&d, &sample(56, &b64)).unwrap(), 56);
+        assert_eq!(rec(&d, &sample(56, &b64)), 56);
         assert_eq!(scan(&d).0.len(), KEEP);
         // Un fichier étranger n'est ni lu ni supprimé.
         std::fs::write(d.join("notes.txt"), "x").unwrap();
-        record_in(&d, &sample(57, &b64)).unwrap();
+        rec(&d, &sample(57, &b64));
         assert!(d.join("notes.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -587,7 +677,7 @@ mod tests {
     fn captures_stay_out_of_the_text_and_come_back_on_demand() {
         let d = temp("image");
         let b64 = jpeg();
-        let id = record_in(&d, &sample(1, &b64)).unwrap();
+        let id = rec(&d, &sample(1, &b64));
         let stored = std::fs::read_to_string(turn_path(&d, id)).unwrap();
         assert!(!stored.contains(&b64) && !stored.contains("prompt système"));
         let full = text(read_in(&d, &json!({ "turn": id }), true).unwrap());
@@ -614,10 +704,10 @@ mod tests {
         let d = temp("pages");
         let b64 = jpeg();
         for i in 1..=30 {
-            record_in(&d, &sample(i, &b64)).unwrap();
+            rec(&d, &sample(i, &b64));
         }
         let long: String = (0..3000).map(|i| format!("ligne {i} é\n")).collect();
-        let id = record_in(&d, &[json!({ "role": "user", "content": "long" }), json!({ "role": "assistant", "content": long })]).unwrap();
+        let id = rec(&d, &[json!({ "role": "user", "content": "long" }), json!({ "role": "assistant", "content": long })]);
 
         let idx = text(read_in(&d, &json!({}), true).unwrap());
         assert!(idx.contains("31 tours gardés") && idx.contains("#31 ") && idx.contains("plus anciens : offset=20"));
@@ -658,8 +748,39 @@ mod tests {
         assert_eq!(v, json!({ "token": MASK, "args": format!("export OPENAI_API_KEY={MASK}") }));
 
         let d = temp("secrets");
-        record_in(&d, &[json!({ "role": "user", "content": format!("ma clé est {key}") })]).unwrap();
+        rec(&d, &[json!({ "role": "user", "content": format!("ma clé est {key}") })]);
         assert!(!std::fs::read_to_string(turn_path(&d, 1)).unwrap().contains(key));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn minimal_images_stale_turns_and_clear() {
+        let d = temp("privacy");
+        let b64 = jpeg();
+        let generation = AtomicU64::new(0);
+        let mut turn = sample(1, &b64);
+        turn.push(json!({ "role": "tool", "tool_call_id": "c2", "content": format!("vue data:image/jpeg;base64,{b64} fin") }));
+        let id = record_in(&d, &turn, false, (&generation, 0)).unwrap().unwrap();
+        let stored = std::fs::read_to_string(turn_path(&d, id)).unwrap();
+        assert!(!stored.contains(&b64) && !stored.contains("data:image") && stored.contains(" fin"), "{stored}");
+        assert!(!d.join("000001-1.jpg").exists());
+        assert!(text(read_in(&d, &json!({ "turn": id }), false).unwrap()).contains("0 captures"));
+
+        rec(&d, &sample(2, &b64));
+        let foreign = ["notes.txt", "000002.tmp", "12.json", "000002.tmp-x-1", "000002.tmp-+1-3", "000002.tmp-1-02", "config.tmp-1-2"];
+        for f in foreign.into_iter().chain(["000002.tmp-1-2", "000002-1.tmp-3-4"]) {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        clear_in(&d, &generation).unwrap();
+        // Un tour commencé avant l'effacement n'écrit plus rien.
+        assert_eq!(record_in(&d, &sample(3, &b64), true, (&generation, 0)).unwrap(), None);
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        let mut want: Vec<String> = foreign.map(String::from).to_vec();
+        want.sort();
+        assert_eq!(left, want);
+        assert_eq!(record_in(&d, &sample(4, &b64), true, (&generation, 1)).unwrap(), Some(1));
+        clear_in(&temp("absent"), &generation).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 }

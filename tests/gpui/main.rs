@@ -1,0 +1,367 @@
+//! Fenêtre GPUI hors écran. Le script run.ps1 importe les sources du projet et
+//! les vrais widgets. Pas de profil, d'identifiants, de requête ni de bureau.
+#![allow(dead_code, unused_imports)]
+use gpui::{prelude::*, *};
+use gpui_component::{Root, Theme, ThemeMode, input::{Input, InputState, InputEvent}};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap};
+mod hud;
+mod install;
+mod cuda { pub fn available() -> bool { cfg!(feature = "cuda") } }
+use install::{catalog as models, keys, stt, tts};
+mod transcription {
+    use super::{models::{self, hardware, transcriptions}, stt::Load, theme::*, tr};
+    include!("description.rs");
+}
+mod i18n;
+mod theme;
+mod ui;
+use config::{Config, Provider};
+use i18n::{tr, Language};
+use theme::*;
+use ui::{c, Kind};
+
+// Les coordonnées viennent du préaffichage : jamais de clic à une position codée en dur.
+thread_local! {
+    static LANGUAGE: Cell<Language> = Cell::new(Language::Fr);
+    static FIELD: Cell<Option<EntityId>> = Cell::new(None);
+    static INPUTS: RefCell<BTreeMap<EntityId, Bounds<Pixels>>> = RefCell::new(BTreeMap::new());
+    static ROWS: RefCell<Vec<Bounds<Pixels>>> = RefCell::new(Vec::new());
+    static COLUMN: Cell<Option<Bounds<Pixels>>> = Cell::new(None);
+    static BUTTON: Cell<Option<Bounds<Pixels>>> = Cell::new(None);
+    static WORDS: RefCell<Vec<(String, Bounds<Pixels>)>> = RefCell::new(Vec::new());
+}
+
+mod config {
+    use super::*;
+    pub fn language() -> Language { LANGUAGE.get() }
+    #[derive(Default, Clone)]
+    pub struct Provider { pub base_url: String, pub model: String, pub api_key_env: String }
+    #[derive(Default)]
+    pub struct Brain { pub provider: String, pub effort: String }
+    #[derive(Default)]
+    pub struct Config {
+        pub language: Language, pub brain: Brain, pub providers: BTreeMap<String, Provider>,
+        pub keys: install::Keys, pub audio: install::Audio, pub voice: install::Voice,
+    }
+    impl Config {
+        pub fn provider(&self) -> Option<&Provider> { self.providers.get(&self.brain.provider) }
+    }
+}
+mod secrets {
+    pub fn stored(_: &str) -> Option<String> { None }
+    pub fn store(_: &str, _: &str) { panic!("no real secret") }
+}
+fn store_secret(_: &str, _: &str) -> String { panic!("no real secret") }
+mod llm {
+    pub fn failure_message(_: &str) -> (&'static str, &'static str) { ("mock", "mock") }
+}
+mod codex {
+    // Même longueur que l'abonnement. Domaine réservé, jamais résolu.
+    pub const BASE_URL: &str = "https://chatgpt.invalid/mock/v1/codex";
+    pub fn is_codex(url: &str) -> bool { url.trim_end_matches('/') == BASE_URL }
+}
+
+pub struct Settings {
+    voice: install::Preview, model: model::Model, note: String, cfg: Config, compact: bool, external: bool, changed: bool,
+    path: std::path::PathBuf, page: Page, nav_scroll: ScrollHandle,
+    focus: FocusHandle, page_focus: FocusHandle, page_scroll: ScrollHandle,
+    load_error: Option<String>, save_error: Option<&'static str>,
+}
+fn go(_: &mut Settings, _: Page, _: &mut Window) { panic!("no real navigation") }
+impl Settings {
+    fn switch_language(&mut self, _: Language, _: &mut Window, _: &mut Context<Self>) { panic!("no real config") }
+    fn dirty(&self) -> bool { self.changed }
+    fn apply(&mut self) { panic!("no real config") }
+    fn reload_live(&mut self, _: &mut Window, _: &mut Context<Self>) { panic!("no real config") }
+}
+include!("settings.rs");
+mod model {
+    include!("provider.rs");
+
+    pub fn name(model: &Model) -> &Entity<InputState> { &model.name }
+    pub fn url(model: &Model) -> &Entity<InputState> { &model.url }
+    pub fn simulate(s: &mut Settings, lookup: Lookup) {
+        s.model.key_stored = true;
+        s.model.models = lookup;
+    }
+    pub fn check(s: &Settings, cx: &App, name: &str, expected: &str, scene: &[(f32, f32, char)]) {
+        let m = &s.model;
+        assert_eq!(m.selected, name, "wrong provider after click");
+        assert!(s.cfg.providers[name].base_url == expected, "draft changed");
+        let fields = [&m.name, &m.url, &m.model];
+        let [_, url, model] = fields.map(|id| crate::INPUTS.with(|i| i.borrow()[&id.entity_id()]));
+        let column = crate::COLUMN.get().unwrap();
+        let button = crate::BUTTON.get().unwrap();
+        let close = |a: Pixels, b: Pixels| f32::from(a - b).abs() <= 1.05;
+        assert!(column.size.width > px(460.) && close(url.left(), column.left()) && close(url.right(), column.right()));
+        assert!(close(model.left(), column.left()) && close(model.right() + px(8.), button.left()));
+        for (i, (field, value)) in fields.into_iter().zip([name, expected, "test-model"]).enumerate() {
+            assert!(field.read(cx).value().as_ref() == value, "wrong value in field {i}");
+            let b = crate::INPUTS.with(|inputs| inputs.borrow()[&field.entity_id()]);
+            let text = if value.is_empty() { hints()[1] } else { value };
+            assert!(super::painted(scene, b, text), "missing, clipped or overlapping glyphs: {name} field {i}, bounds {b:?}");
+        }
+        if matches!(&m.models, Lookup::Done(ids) if !ids.is_empty()) {
+            let b = crate::INPUTS.with(|i| i.borrow()[&m.search.entity_id()]);
+            assert!(close(b.left(), column.left()) && close(b.right(), column.right()));
+            assert!(super::painted(scene, b, hints()[4]), "missing search field: {b:?}");
+        }
+        let page = s.page_scroll.bounds();
+        crate::WORDS.with(|words| {
+            let words = words.borrow();
+            let has = |label: &str| words.iter().any(|(t, _)| t == label);
+            let (_, proof) = proof_text(provider_proof(s.cfg.providers.get(name), &m.models));
+            assert!(has(proof), "missing model status");
+            if s.cfg.brain.provider == name { assert!(has(tr("Fournisseur actif", "Active provider"))); }
+            // Ordre de préaffichage : erreur éventuelle, contenu défilant, pied.
+            let ((text, b), content) = words.split_last().unwrap();
+            assert!(b.top() >= page.bottom() && b.right() <= page.right());
+            super::wrapped(scene, *b, text);
+            let rows = if s.load_error.is_some() || s.save_error.is_some() {
+                let ((text, b), rows) = content.split_first().unwrap();
+                assert!(b.top() >= px(0.) && b.bottom() <= page.top() && b.right() <= page.right());
+                super::wrapped(scene, *b, text);
+                rows
+            } else { content };
+            for (text, b) in rows {
+                assert!(b.right() <= page.right() && b.size.height < px(29.) && b.size.width > px(0.), "invalid status: {b:?}");
+                if b.top() >= page.top() && b.bottom() <= page.bottom() {
+                    assert!(super::painted(scene, *b, text), "unreadable status: {b:?}");
+                } else {
+                    assert!(text != proof, "proof outside visible area: {b:?}");
+                }
+            }
+        });
+    }
+}
+
+fn painted(scene: &[(f32, f32, char)], bounds: Bounds<Pixels>, text: &str) -> bool {
+    let mut glyphs: Vec<_> = scene.iter().filter(|(x, y, _)| bounds.contains(&point(px(*x), px(*y)))).collect();
+    glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    glyphs.windows(2).all(|p| p[0].0 < p[1].0 && (p[1].1 - p[0].1).abs() <= 1.)
+        && glyphs.iter().map(|g| g.2).eq(text.chars())
+}
+
+// GPUI peut omettre l'espace à la coupure de ligne. Tous les autres signes
+// doivent être présents dans l'ordre de lecture et à l'intérieur du bloc.
+fn wrapped(scene: &[(f32, f32, char)], bounds: Bounds<Pixels>, text: &str) {
+    assert!(bounds.size.width > px(0.) && bounds.size.height <= px(96.), "invalid message {text:?}: {bounds:?}");
+    let mut glyphs: Vec<_> = scene.iter().filter(|(x, y, c)| !c.is_whitespace() && bounds.contains(&point(px(*x), px(*y)))).collect();
+    glyphs.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+    assert!(glyphs.iter().map(|g| g.2).eq(text.chars().filter(|c| !c.is_whitespace())), "clipped or overlapping message {text:?}: {bounds:?}");
+}
+
+fn begin_frame() {
+    let _ = Window::take_test_frames();
+    INPUTS.with(|i| i.borrow_mut().clear());
+    WORDS.with(|w| w.borrow_mut().clear());
+    COLUMN.set(None);
+    BUTTON.set(None);
+}
+
+fn frame() -> Vec<(f32, f32, char)> {
+    // Les bornes préaffichées doivent décrire exactement la scène du clic.
+    let mut frames = Window::take_test_frames();
+    assert_eq!(frames.len(), 1, "expected one frame");
+    frames.pop().unwrap()
+}
+
+include!("samples.rs");
+struct Messages(f32);
+impl Render for Messages {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let (color, message) = failure();
+        div().flex().flex_col().w(px(self.0)).gap(px(4.))
+            .child(ui::status(color, message))
+            .child(div().flex().flex_col().child(ui::status(RED, "ep".repeat(60))))
+            .child(mission())
+    }
+}
+
+fn messages(test: &mut TestAppContext) {
+    let (view, cx) = test.add_window_view(|_, _| Messages(528.));
+    cx.simulate_resize(size(px(760.), px(608.)));
+    cx.run_until_parked();
+    for width in [528., 365., 304.] {
+        begin_frame();
+        view.update_in(cx, |v, _, cx| { v.0 = width; cx.notify(); });
+        cx.run_until_parked();
+        let scene = frame();
+        WORDS.with(|words| {
+            let words = words.borrow();
+            assert_eq!(words.len(), 3);
+            let mut bottom = px(0.);
+            for (i, (text, b)) in words.iter().enumerate() {
+                assert!(b.top() >= bottom && b.right() <= px(width + 1.), "message overflow: {b:?} in {width}");
+                bottom = b.bottom();
+                if i == 2 {
+                    assert!(b.size.height <= px(ROW_H) && painted(&scene, *b, text), "mission label must fit one row");
+                } else {
+                    wrapped(&scene, *b, text);
+                }
+            }
+        });
+    }
+}
+
+const NAMES: [&str; 3] = ["basalt", "chatgpt", "chatgpt-2"];
+const LOCAL: &str = "http://127.0.0.1:8080/v1";
+// Le défilement déclenché par Reveal peut succéder à la trame du focus.
+// Ne pas appuyer une deuxième fois ni redessiner si le champ n'est pas visible.
+fn check_url(cx: &mut VisualTestContext, view: &Entity<Settings>, expected: &str) {
+    let scene = Window::take_test_frames().pop().expect("no frame after keyboard input");
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        let url = model::url(&v.model);
+        assert!(url.focus_handle(cx).is_focused(window), "URL lost focus");
+        assert!(url.read(cx).value().as_ref() == expected, "unexpected editor contents");
+        assert!(v.cfg.providers["chatgpt"].base_url == expected, "draft did not follow input");
+        let page = v.page_scroll.bounds();
+        let b = INPUTS.with(|i| i.borrow()[&url.entity_id()]);
+        assert!(v.page_scroll.offset().y < px(0.), "no reveal on small screen");
+        assert!(b.top() >= page.top() + px(23.) && b.bottom() <= page.bottom() - px(15.), "URL outside page: {b:?} vs {page:?}");
+        assert!(painted(&scene, b, expected), "wrong glyphs after keyboard input");
+    });
+}
+
+fn keyboard(cx: &mut VisualTestContext, view: &Entity<Settings>) {
+    cx.simulate_resize(size(px(760.), px(360.)));
+    view.update_in(cx, |v, w, cx| {
+        model::select(v, Some("chatgpt".into()), w, cx);
+        v.focus.focus(w);
+        v.page_scroll.set_offset(Point::default());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    let menu = cx.update(|w, cx| {
+        let s = view.read(cx);
+        assert!(!s.page_focus.contains_focused(w, cx) && !s.focus.is_focused(w));
+        let b = INPUTS.with(|i| i.borrow()[&model::url(&s.model).entity_id()]);
+        assert!(b.bottom() > s.page_scroll.bounds().bottom(), "test must start with URL off screen");
+        w.focused(cx).unwrap()
+    });
+    cx.simulate_keystrokes("f6");
+    assert!(cx.update(|w, cx| view.read(cx).page_focus.contains_focused(w, cx)), "F6 did not enter the page");
+    for _ in 0..20 {
+        begin_frame();
+        cx.simulate_keystrokes("tab");
+        if cx.update(|w, cx| model::url(&view.read(cx).model).focus_handle(cx).is_focused(w)) { break; }
+    }
+    check_url(cx, view, codex::BASE_URL);
+    cx.simulate_keystrokes("shift-tab");
+    assert!(cx.update(|w, cx| model::name(&view.read(cx).model).focus_handle(cx).is_focused(w)), "Shift+Tab did not return to name");
+    begin_frame();
+    cx.simulate_keystrokes("tab");
+    check_url(cx, view, codex::BASE_URL);
+    begin_frame();
+    cx.simulate_input("abc");
+    check_url(cx, view, &format!("{}abc", codex::BASE_URL));
+    cx.simulate_keystrokes("f6");
+    assert!(cx.update(|w, _| menu.is_focused(w)), "F6 did not return to the menu");
+}
+
+fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
+    LANGUAGE.set(lang);
+    let mut view = None;
+    let (_root, cx) = test.add_window_view(|window, cx| {
+        let s = cx.new(|cx| {
+            let mut cfg = Config { language: lang, ..Default::default() };
+            for name in NAMES {
+                cfg.providers.insert(name.into(), Provider {
+                    base_url: if name == "basalt" { LOCAL } else { codex::BASE_URL }.into(),
+                    model: "test-model".into(), ..Default::default()
+                });
+            }
+            cfg.brain.provider = "chatgpt".into();
+            let mut s = Settings {
+                voice: Default::default(), model: model::Model::new(window, cx), note: String::new(), cfg, compact: false,
+                path: "test.toml".into(), page: Page::Model, nav_scroll: ScrollHandle::new(),
+                focus: cx.focus_handle(), page_focus: cx.focus_handle(), page_scroll: ScrollHandle::new(),
+                load_error: None, save_error: None, external: false, changed: false,
+            };
+            model::select(&mut s, None, window, cx);
+            include!("focus.rs");
+            s
+        });
+        view = Some(s.clone());
+        Root::new(s, window, cx)
+    });
+    let view = view.unwrap();
+    let mut count = 0;
+    for (width, height) in [(1120., 780.), (1000., 650.), (990., 780.), (760., 780.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for active in ["chatgpt", "basalt"] {
+            view.update_in(cx, |v, _, cx| { v.cfg.brain.provider = active.into(); cx.notify(); });
+            cx.run_until_parked();
+            for draft in [codex::BASE_URL, "https://different.invalid/v1", "", codex::BASE_URL] {
+                // Le premier parcours est sans modification. Les suivants changent le
+                // brouillon de la troisième entrée par le vrai gestionnaire InputEvent.
+                if count != 0 {
+                    view.update_in(cx, |v, w, cx| set(model::url(&v.model), draft, w, cx));
+                    cx.run_until_parked();
+                }
+                let expected = [LOCAL, codex::BASE_URL, draft];
+                for index in [0, 1, 2, 0, 2, 1, 0, 2] {
+                    let point = ROWS.with(|rows| rows.borrow()[index].center());
+                    cx.simulate_mouse_move(point, None, Modifiers::default());
+                    cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
+                    cx.run_until_parked();
+                    begin_frame();
+                    // Ne pas forcer refresh, draw ou placeholders : contrôler dès le clic.
+                    cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
+                    cx.run_until_parked();
+                    let scene = frame();
+                    cx.update(|_, cx| model::check(view.read(cx), cx, NAMES[index], expected[index], &scene));
+                    count += 1;
+                }
+            }
+        }
+    }
+    // États simulés séparés : pas de clic « Lister » ni de stockage de clé.
+    cx.simulate_resize(size(px(760.), px(608.)));
+    for (name, url) in [("basalt", LOCAL), ("chatgpt", codex::BASE_URL)] {
+        view.update_in(cx, |v, w, cx| {
+            v.cfg.brain.provider = name.into();
+            model::select(v, Some(name.into()), w, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        use model::Lookup::*;
+        let results = [Running, Failed("auth", Some(401)), Done(vec![]), Done(vec!["test-model".into()])];
+        for (i, lookup) in results.into_iter().enumerate() {
+            let column = COLUMN.get().unwrap();
+            begin_frame();
+            view.update_in(cx, |v, _, cx| {
+                // Aligner la section sous le haut de la zone défilante, pas de coordonnées fixes.
+                let page = &v.page_scroll;
+                let dy = page.bounds().top() + px(36.) - column.top();
+                page.set_offset(page.offset() + point(px(0.), dy));
+                v.external = i == 0;
+                v.load_error = (i == 1).then(|| tr("Fichier incorrect à la ligne 12", "Invalid file on line 12").into());
+                v.save_error = (i == 2).then_some(tr("Enregistrement impossible", "Cannot save"));
+                v.changed = i == 3;
+                model::simulate(v, lookup);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let scene = frame();
+            cx.update(|_, cx| model::check(view.read(cx), cx, name, url, &scene));
+        }
+    }
+    keyboard(cx, &view);
+    install::check(cx, &view);
+    count
+}
+
+fn main() {
+    for lang in [Language::Fr, Language::En] {
+        let mut test = TestAppContext::single();
+        test.update(|cx| { gpui_component::init(cx); apply_theme(cx); });
+        let clicks = exercise(&mut test, lang);
+        assert_eq!(clicks, 256);
+        messages(&mut test);
+        hud::check(&mut test);
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 4 installation pages OK");
+    }
+}

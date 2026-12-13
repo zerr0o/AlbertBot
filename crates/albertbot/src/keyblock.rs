@@ -22,7 +22,7 @@ pub fn block(vks: &[u16]) {
 }
 
 pub fn clear() {
-    block(&[]);
+    if BLOCKED[0].load(Ordering::Relaxed) != 0 { block(&[]); }
 }
 
 unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {

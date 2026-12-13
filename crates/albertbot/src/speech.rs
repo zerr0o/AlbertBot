@@ -115,19 +115,16 @@ pub fn clean_for_tts(s: &str) -> String {
 /// Lit une réponse orale à une demande de confirmation. `None` = ni oui ni non
 /// clair, ou les deux. Dans le doute on ne confirme pas.
 pub fn yes_no(text: &str) -> Option<bool> {
-    const YES: &[&str] = &["oui", "ouais", "ok", "okay", "confirme", "confirmé", "vas-y", "d'accord", "yes"];
-    const NO: &[&str] = &["non", "annule", "annuler", "stop", "arrête", "surtout pas", "no"];
-    let t = text.to_lowercase();
-    let has = |list: &[&str]| {
-        list.iter().any(|w| {
-            t.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-'))
-                .any(|tok| tok == *w)
-                || (w.contains(' ') && t.contains(w))
-        })
-    };
-    match (has(YES), has(NO)) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
+    // Une phrase contenant « oui » ou « yes » peut aussi exprimer une réserve.
+    // N'accepter qu'une réponse complète : « oui, mais… » ne vaut pas accord.
+    let words = text.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    match words.as_str() {
+        "oui" | "ouais" | "ok" | "okay" | "confirme" | "confirmé" | "vas y" | "ok vas y"
+        | "d accord" | "oui vas y" | "oui je confirme" | "je confirme" | "yes" | "yes please"
+        | "yes go ahead" | "go ahead" | "i confirm" | "confirm" => Some(true),
+        "non" | "annule" | "non annule" | "annuler" | "stop" | "arrête" | "surtout pas"
+        | "no" | "no thanks" | "cancel" | "no cancel" | "cancel it" | "don t" | "do not" => Some(false),
         _ => None,
     }
 }
@@ -273,6 +270,11 @@ mod tests {
         assert_eq!(yes_no("oui euh non"), None);
         assert_eq!(yes_no("peut-être"), None);
         assert_eq!(yes_no("nonobstant"), None);
+        assert_eq!(yes_no("Yes, please!"), Some(true));
+        assert_eq!(yes_no("No, cancel."), Some(false));
+        for ambiguous in ["yes but wait", "yes no", "do not confirm", "oui, mais pas maintenant", "je n'ai pas dit oui"] {
+            assert_eq!(yes_no(ambiguous), None, "{ambiguous}");
+        }
     }
 
     fn tone(ms: usize, level: f32) -> Vec<f32> {

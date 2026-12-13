@@ -17,6 +17,7 @@ mod ui;
 mod voice;
 
 use crate::config::{self, Config};
+use crate::i18n::{tr, Language};
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -42,26 +43,33 @@ enum Page {
     Journal,
 }
 
-const PAGES: [(Page, &str); 12] = [
-    (Page::Install, "Installation"),
-    (Page::Transcription, "Transcription"),
-    (Page::Model, "Modèle"),
-    (Page::Subagents, "Sous-agents"),
-    (Page::Voice, "Voix"),
-    (Page::Notifications, "Notifications"),
-    (Page::Keys, "Touches"),
-    (Page::Tools, "Outils"),
-    (Page::Servers, "Serveurs MCP"),
-    (Page::Skills, "Skills"),
-    (Page::Behavior, "Comportement"),
-    (Page::Journal, "Journal"),
+const PAGES: [(Page, &str, &str); 12] = [
+    (Page::Install, "Installation", "Installation"),
+    (Page::Transcription, "Transcription", "Transcription"),
+    (Page::Model, "Modèle", "Model"),
+    (Page::Subagents, "Sous-agents", "Subagents"),
+    (Page::Voice, "Voix", "Voice"),
+    (Page::Notifications, "Notifications", "Notifications"),
+    (Page::Keys, "Touches", "Shortcuts"),
+    (Page::Tools, "Outils", "Tools"),
+    (Page::Servers, "Serveurs MCP", "MCP servers"),
+    (Page::Skills, "Skills", "Skills"),
+    (Page::Behavior, "Comportement", "Behavior"),
+    (Page::Journal, "Journal", "History"),
 ];
 
 pub struct Settings {
     path: PathBuf,
+    focus: FocusHandle,
+    page_focus: FocusHandle,
+    nav_scroll: ScrollHandle,
+    page_scroll: ScrollHandle,
+    compact: bool,
+    save_error: Option<&'static str>,
     cfg: Config,
     /// Dernier état appliqué : sert à détecter les modifications.
     saved: Config,
+    new_profile: bool,
     load_error: Option<String>,
     page: Page,
     /// Résultat de la dernière action.
@@ -125,20 +133,20 @@ pub fn line(s: InputState) -> InputState {
 }
 
 /// Rendu d'un champ : 32 px, texte 13 px ; `mono` pour chemins, URL et commandes.
-pub fn input(state: &Entity<InputState>, mono: bool) -> Input {
-    Input::new(state)
+pub fn input(state: &Entity<InputState>, mono: bool) -> Div {
+    ui::input_target(Input::new(state)
         .h(px(CONTROL_H))
         .text_size(px(TEXT_READ))
-        .when(mono, |i| i.font_family(FONT_MONO).text_size(px(TEXT_UI)))
+        .when(mono, |i| i.font_family(FONT_MONO).text_size(px(TEXT_UI))))
 }
 
 /// Enregistre une clé dans le gestionnaire d'identifiants Windows (vide :
 /// l'efface) et renvoie le message à afficher. La valeur n'est jamais réaffichée.
 pub fn store_secret(name: &str, key: &str) -> String {
     match crate::secrets::store(name, key) {
-        Ok(()) if key.is_empty() => "Clé effacée.".into(),
-        Ok(()) => "Clé enregistrée dans le gestionnaire d'identifiants Windows.".into(),
-        Err(e) => format!("La clé n'a pas pu être enregistrée : {e:#}"),
+        Ok(()) if key.is_empty() => tr("Clé effacée.", "Key removed.").into(),
+        Ok(()) => tr("Clé enregistrée dans le gestionnaire d'identifiants Windows.", "Key saved in Windows Credential Manager.").into(),
+        Err(e) => crate::tr_fmt!("La clé n'a pas pu être enregistrée : {e:#}", "Could not save the key: {e:#}"),
     }
 }
 
@@ -150,26 +158,28 @@ pub fn key_block(
     id: &'static str,
     store: fn(&mut Settings, bool, &mut Window, &mut Context<Settings>),
 ) -> Div {
-    let status = if stored { ui::status(GREEN, "Clé enregistrée") } else { ui::status(FAINT, "Aucune clé enregistrée") };
-    ui::block("Clé API")
+    let status = if stored { ui::status(GREEN, tr("Clé enregistrée", "Key saved")) } else { ui::status(FAINT, tr("Aucune clé enregistrée", "No saved key")) };
+    ui::block(tr("Clé API", "API key"))
         .child(status)
         .child(
             div()
                 .flex()
                 .gap(px(8.))
-                .child(div().flex_1().child(input(field, false)))
+                .child(input(field, false).flex_1().min_w(px(0.)))
                 .child(
-                    ui::button((id, 0usize), "Enregistrer la clé", Kind::Secondary)
+                    ui::button((id, 0usize), tr("Enregistrer la clé", "Save key"), Kind::Secondary)
                         .on_click(cx.listener(move |this, _, window, cx| store(this, false, window, cx))),
                 )
                 .when(stored, |d| {
                     d.child(
-                        ui::button((id, 1usize), "Effacer la clé", Kind::Danger)
-                            .on_click(cx.listener(move |this, _, window, cx| store(this, true, window, cx))),
+                        ui::button((id, 1usize), tr("Effacer la clé", "Remove key"), Kind::Danger)
+                            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                                if e.click_count() == 1 { store(this, true, window, cx); }
+                            })),
                     )
                 }),
         )
-        .child(ui::help("Rangée dans le gestionnaire d'identifiants Windows, jamais dans albertbot.toml. Effet immédiat."))
+        .child(ui::help(tr("Rangée dans le gestionnaire d'identifiants Windows, jamais dans albertbot.toml. Effet immédiat.", "Stored in Windows Credential Manager, never in albertbot.toml. Takes effect immediately.")))
 }
 
 /// Remplace le texte d'un champ (changement de sélection).
@@ -179,8 +189,11 @@ pub fn set(state: &Entity<InputState>, value: impl Into<SharedString>, window: &
 }
 
 /// Affiche une page après avoir relu ce qu'elle montre.
-fn go(s: &mut Settings, page: Page) {
-    if s.page == Page::Voice && page != Page::Voice {
+fn go(s: &mut Settings, page: Page, window: &mut Window) {
+    s.page_scroll.set_offset(Point::default());
+    s.page_focus.focus(window);
+    s.journal.confirm = None;
+    if matches!(s.page, Page::Voice | Page::Install) && s.page != page {
         s.voice.speaker.stop_preview();
     }
     s.page = page;
@@ -201,14 +214,32 @@ pub fn unique_name<V>(map: &BTreeMap<String, V>, base: &str) -> String {
         .expect("nom libre")
 }
 
+/// Une modification externe ne doit pas cocher un droit dans le brouillon
+/// que l’utilisateur s’apprête à appliquer depuis une autre page.
+fn draft(file: Option<Config>, live: &Config) -> Config {
+    file.filter(|cfg| cfg.same_protected_settings(live)).unwrap_or_else(|| live.clone())
+}
+
 impl Settings {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let path = config::path();
-        let (cfg, load_error) = Config::load(&path);
+        let loaded = Config::load(&path);
+        let new_profile = matches!(&loaded, Ok(None));
+        let (cfg, load_error) = match loaded {
+            Ok(file) => (draft(file, &config::get()), None),
+            Err(e) => ((*config::get()).clone(), Some(e.to_string())),
+        };
         let mut this = Self {
             path,
-            saved: if load_error.is_some() { Config::default() } else { cfg.clone() },
+            focus: cx.focus_handle(),
+            page_focus: cx.focus_handle(),
+            nav_scroll: ScrollHandle::new(),
+            page_scroll: ScrollHandle::new(),
+            compact: false,
+            save_error: None,
+            saved: cfg.clone(),
             cfg,
+            new_profile,
             load_error,
             page: if crate::models::transcription_installed() { Page::Model } else { Page::Install },
             note: String::new(),
@@ -225,6 +256,16 @@ impl Settings {
             journal: journal::Journal::new(window, cx),
         };
         this.fill(window, cx);
+        // Root gère déjà Tab et Maj+Tab. Lui laisser un point de départ,
+        // y compris après la disparition du bouton qui avait le focus.
+        this.focus.focus(window);
+        cx.on_focus_lost(window, |s, window, _| s.page_focus.focus(window)).detach();
+        let owner = window.window_handle();
+        cx.observe_keystrokes(move |_, ev, window, cx| {
+            if ev.keystroke.key == "tab" && window.window_handle() == owner {
+                window.dispatch_action(Box::new(ui::Reveal::default()), cx);
+            }
+        }).detach();
         // Deux fois par seconde : suit les réglages changés ailleurs (l'agent
         // peut modifier le fichier et le recharger), relit le journal et les
         // sous-agents, et redessine la page (avancement d'un téléchargement).
@@ -284,26 +325,84 @@ impl Settings {
         self.saved = self.cfg.clone();
         self.external = false;
         self.fill(window, cx);
-        self.note = "Réglages rechargés : ils avaient changé hors de cette fenêtre.".into();
+        self.refresh_language(window, cx);
+        self.save_error = None;
+        self.note = tr("Réglages rechargés : ils avaient changé hors de cette fenêtre.", "Settings changed elsewhere and were reloaded.").into();
     }
 
     /// Écrit le fichier puis applique les réglages à AlbertBot, sans redémarrage.
     fn apply(&mut self) {
-        if let Err(e) = self.cfg.save(&self.path) {
-            self.note = format!("Échec de l'enregistrement : {e:#}");
+        self.journal.confirm = None;
+        if self.load_error.is_some() { return; }
+        if self.cfg.save(&self.path).is_err() {
+            self.note.clear();
+            self.save_error = Some(tr(
+                "Réglages non enregistrés. Vérifiez le fichier et les droits d’écriture, puis réessayez.",
+                "Settings not saved. Check the file and write permissions, then try again.",
+            ));
             return;
         }
         self.saved = self.cfg.clone();
-        self.load_error = None;
+        self.new_profile = false;
+        self.save_error = None;
         self.external = false;
         self.applied_at = Some(std::time::Instant::now());
         crate::orchestrator::apply_config(self.cfg.clone());
-        self.note = "Réglages enregistrés et appliqués.".into();
+        self.note = tr("Réglages enregistrés. Rechargement demandé.", "Settings saved. Reload requested.").into();
+    }
+
+    fn switch_language(&mut self, lang: Language, window: &mut Window, cx: &mut Context<Self>) {
+        if lang == self.cfg.language || self.load_error.is_some() { return; }
+        if config::save_language(&self.path, lang, self.new_profile).is_err() {
+            self.note.clear();
+            self.save_error = Some(tr(
+                "Langue inchangée. Restaurez le fichier s’il manque. Vérifiez les droits d’écriture et fermez son éditeur.",
+                "Language unchanged. Restore the file if missing. Check write permissions and close its editor.",
+            ));
+            cx.notify();
+            return;
+        }
+        // Le brouillon reste intact. Seule la langue rejoint la configuration active.
+        self.new_profile = false;
+        self.cfg.language = lang;
+        self.saved.language = lang;
+        crate::orchestrator::apply_language(config::set_language(lang));
+        self.save_error = None;
+        self.journal.confirm = None;
+        self.note.clear();
+        self.refresh_language(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_language(&self, window: &mut Window, cx: &mut App) {
+        window.set_window_title(tr("AlbertBot · réglages", "AlbertBot · Settings"));
+        model::placeholders(self, window, cx);
+        servers::placeholders(self, window, cx);
+        for (field, text) in [
+            (&self.journal.inject, tr("Ouvre le bloc-notes", "Open Notepad")),
+            (&self.tools.new_dir, tr("C:/Users/moi/Documents/AlbertBot", "C:/Users/me/Documents/AlbertBot")),
+            (&self.behavior.dump_frames, tr("vide = désactivé", "empty = off")),
+            (&self.voice.key, tr("Coller la clé", "Paste the key")),
+        ] {
+            field.update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        }
+    }
+
+    fn language_control(&self, cx: &mut Context<Self>) -> Div {
+        let choices = [(Language::Fr, "Français"), (Language::En, "English")];
+        div().flex().flex_col().gap(px(5.))
+            .child(ui::label(tr("Langue", "Language")))
+            .child(div().flex().gap(px(4.)).children(choices.into_iter().map(|(lang, name)| {
+                ui::button(name, name, Kind::Secondary)
+                    .flex_1().px(px(6.))
+                    .when(self.cfg.language == lang, |b| b.bg(c(ACCENT_BG)).text_color(c(ACCENT_TEXT)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.switch_language(lang, window, cx)))
+            })))
     }
 
     fn render_nav(&self, cx: &mut Context<Self>) -> Div {
         div()
-            .w(px(232.))
+            .w(px(if self.compact { 196. } else { 232. }))
             .h_full()
             .flex_none()
             .flex()
@@ -313,47 +412,53 @@ impl Settings {
             .border_color(c(LINE_SOFT))
             .child(
                 div()
-                    .h(px(67.))
+                    .h(px(67.)).flex_none()
                     .px(px(20.))
                     .flex()
                     .flex_col()
                     .justify_center()
                     .gap(px(2.))
                     .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child("AlbertBot"))
-                    .child(div().text_size(px(TEXT_META)).text_color(c(MUTED)).child("Réglages")),
+                    .child(div().text_size(px(TEXT_META)).text_color(c(MUTED)).child(tr("Réglages", "Settings"))),
             )
-            .child(
-                div().flex_1().px(px(10.)).flex().flex_col().gap(px(2.)).children(PAGES.iter().map(|&(page, name)| {
-                    ui::list_row(name, self.page == page).child(name).on_click(cx.listener(move |this, _, _, cx| {
-                        go(this, page);
+            .child(ui::scroll("nav", &self.nav_scroll,
+                div().px(px(10.)).flex().flex_col().gap(px(2.)).children(PAGES.iter().map(|&(page, name, en)| {
+                    ui::list_row(name, self.page == page).child(tr(name, en)).on_click(cx.listener(move |this, _, window, cx| {
+                        go(this, page, window);
                         cx.notify();
                     }))
                 })),
-            )
+            ).flex_1())
             .child(
                 div()
-                    .px(px(20.))
-                    .py(px(14.))
+                    .flex_none()
+                    .px(px(if self.compact { 12. } else { 20. }))
+                    .py(px(12.))
                     .border_t_1()
                     .border_color(c(LINE_SOFT))
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(div().text_size(px(TEXT_CAPTION)).text_color(c(FAINT)).child("Fichier"))
+                    .child(self.language_control(cx))
+                    .child(div().mt(px(6.)).text_size(px(TEXT_CAPTION)).text_color(c(FAINT)).child(tr("Fichier", "File")))
                     .child(ui::mono(self.path.display().to_string()).text_size(px(TEXT_CAPTION)).text_color(c(MUTED)).truncate()),
             )
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
-        let (color, word) = if self.external {
-            (RED, "Réglages changés ailleurs · Appliquer écraserait ces changements")
+        let (color, word) = if self.load_error.is_some() {
+            (RED, tr("Enregistrement bloqué", "Saving blocked"))
+        } else if self.save_error.is_some() {
+            (RED, tr("Échec de l’enregistrement", "Save failed"))
+        } else if self.external {
+            (RED, tr("Réglages changés ailleurs · Appliquer écraserait ces changements", "Settings changed elsewhere · Apply would overwrite those changes"))
         } else if self.dirty() {
-            (AMBER, "Modifications non appliquées")
+            (AMBER, tr("Modifications non appliquées", "Unapplied changes"))
         } else {
-            (GREEN, "Appliqué")
+            (GREEN, tr("Appliqué", "Applied"))
         };
         div()
-            .h(px(56.))
+            .min_h(px(56.)).py(px(8.))
             .flex_none()
             .px(px(24.))
             .flex()
@@ -370,29 +475,27 @@ impl Settings {
                     .flex_col()
                     .gap(px(3.))
                     .child(ui::status(color, word).text_color(c(TEXT)))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(c(FAINT))
-                            .truncate()
-                            .child(self.note.clone()),
-                    ),
+                    .when(!self.note.is_empty(), |d| d.child(ui::help(self.note.clone()))),
             )
             .when(self.external, |d| {
-                d.child(ui::button("reload", "Recharger", Kind::Secondary).on_click(cx.listener(|this, _, window, cx| {
+                d.child(ui::button("reload", tr("Recharger", "Reload"), Kind::Secondary).on_click(cx.listener(|this, _, window, cx| {
                     this.reload_live(window, cx);
                     cx.notify();
                 })))
             })
-            .child(ui::button("apply", "Appliquer", Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
-                this.apply();
-                cx.notify();
-            })))
+            .when(self.load_error.is_none(), |d| {
+                d.child(ui::button("apply", tr("Appliquer", "Apply"), Kind::Primary).on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                    if e.click_count() != 1 { return; }
+                    this.apply();
+                    cx.notify();
+                })))
+            })
     }
 }
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.compact = window.viewport_size().width < px(1000.);
         let page = match self.page {
             Page::Install => install::render(self, cx),
             Page::Transcription => transcription::render(self, cx),
@@ -409,6 +512,28 @@ impl Render for Settings {
         };
         div()
             .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|s, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.modifiers.modified() { return; }
+                match ev.keystroke.key.as_str() {
+                    "f6" => {
+                        if s.page_focus.contains_focused(window, cx) { s.focus.focus(window); }
+                        else { s.page_focus.focus(window); }
+                        window.focus_next();
+                        window.dispatch_action(Box::new(ui::Reveal::default()), cx);
+                    }
+                    "pageup" | "pagedown" => {
+                        let scroll = &s.page_scroll;
+                        let step = (scroll.bounds().size.height - px(36.)).max(px(1.));
+                        let dy = if ev.keystroke.key == "pageup" { step } else { -step };
+                        scroll.set_offset(scroll.offset() + point(px(0.), dy));
+                        s.page_focus.focus(window);
+                        window.refresh();
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
             .flex()
             .font_family(FONT_UI)
             .text_size(px(TEXT_UI))
@@ -422,24 +547,17 @@ impl Render for Settings {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .when_some(self.load_error.clone(), |d, e| {
-                        d.child(
-                            div()
-                                .px(px(24.))
-                                .py(px(10.))
-                                .border_b_1()
-                                .border_color(c(LINE))
-                                .child(ui::status(RED, format!("{e}. Appliquer remplacera ce fichier."))),
-                        )
+                    .when_some(self.load_error.as_ref().map(|e| crate::tr_fmt!(
+                        "{e}. Enregistrement bloqué. Corrigez le fichier puis rouvrez les réglages.",
+                        "{e}. Saving blocked. Fix the file, then reopen settings."
+                    )).or_else(|| self.save_error.map(String::from)), |d, message| {
+                        d.child(div().flex_none().px(px(20.)).py(px(10.)).border_b_1().border_color(c(LINE))
+                            .child(ui::status(RED, message).text_size(px(TEXT_UI)).text_color(c(TEXT))))
                     })
-                    .child(
-                        div()
-                            .id("page")
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .child(div().max_w(px(880.)).px(px(32.)).pt(px(28.)).pb(px(32.)).child(page)),
-                    )
+                    .child(ui::scroll("page", &self.page_scroll,
+                        div().max_w(px(880.)).px(px(if self.compact { 18. } else { 32. }))
+                            .pt(px(24.)).pb(px(32.)).child(page),
+                    ).flex_1().track_focus(&self.page_focus))
                     .child(self.render_bar(cx)),
             )
     }
@@ -502,6 +620,25 @@ thread_local! {
     static WINDOW: std::cell::Cell<Option<AnyWindowHandle>> = const { std::cell::Cell::new(None) };
 }
 
+/// WINDOWPLACEMENT emploie les coordonnées de l’espace de travail. GPUI reçoit
+/// des pixels logiques et ajoute lui-même le cadre et la barre de titre.
+fn window_geometry(display: Bounds<Pixels>, primary: Option<&crate::hud::Monitor>) -> (Bounds<Pixels>, Size<Pixels>) {
+    let work = match primary {
+        Some(m) if m.screen.right > m.screen.left && m.work.right > m.work.left && m.work.bottom > m.work.top => {
+            let unit = display.size.width / (m.screen.right - m.screen.left) as f32;
+            size(unit * (m.work.right - m.work.left) as f32, unit * (m.work.bottom - m.work.top) as f32)
+        }
+        _ => size(display.size.width - px(48.), display.size.height - px(48.)),
+    };
+    let desired = size((work.width - px(32.)).clamp(px(1.), px(1120.)), (work.height - px(64.)).clamp(px(1.), px(780.)));
+    let min_size = size(desired.width.min(px(760.)), desired.height.min(px(360.)));
+    // Laisser de la place au cadre, même avec une barre des tâches latérale.
+    let center = display.origin + point(
+        work.width / 2., work.height / 2.,
+    );
+    (Bounds::centered_at(center, desired), min_size)
+}
+
 /// Ouvre la fenêtre de réglages, ou met au premier plan celle déjà ouverte.
 /// Une nouvelle fenêtre relit `albertbot.toml`.
 pub fn open(cx: &mut App) {
@@ -510,11 +647,15 @@ pub fn open(cx: &mut App) {
     {
         return;
     }
-    let bounds = Bounds::centered(None, size(px(1120.), px(780.)), cx);
+    let monitors = crate::hud::monitors();
+    let display = cx.primary_display().map(|d| d.bounds()).unwrap_or_else(||
+        Bounds::new(Point::default(), size(px(1024.), px(720.))));
+    let (bounds, minimum) = window_geometry(display, monitors.iter().find(|m| m.primary));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("AlbertBot · réglages".into()), ..Default::default() }),
-        is_resizable: false,
+        titlebar: Some(TitlebarOptions { title: Some(tr("AlbertBot · réglages", "AlbertBot · Settings").into()), ..Default::default() }),
+        is_resizable: true,
+        window_min_size: Some(minimum),
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
@@ -529,21 +670,65 @@ pub fn open(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    // Imports explicites : le glob `gpui::*` apporte un attribut `test` qui masque celui de std.
-    use super::{unique_name, PAGES};
-    use crate::theme::ROW_H;
-    use std::collections::BTreeMap;
-
     #[test]
-    fn navigation_fits_the_window_without_scrolling() {
-        // En-tête 67 px, lignes de ROW_H séparées de 2 px, pied « Fichier » ~64 px.
-        let n = PAGES.len() as f32;
-        let nav = 67. + n * ROW_H + (n - 1.) * 2. + 64.;
-        // Fenêtre de 780 px, barre de titre comprise (marge large).
-        assert!(nav <= 780. - 48., "navigation de {nav} px");
-        assert_eq!(PAGES.len(), 12);
+    fn opening_settings_cannot_preselect_external_privileges() {
+        use crate::config::Config;
+        let live = Config::parse("").unwrap();
+        let mut file = live.clone();
+        file.agent.computer_use = true;
+        assert_eq!(super::draft(Some(file.clone()), &live), live);
+        file.agent.computer_use = false;
+        file.notifications.agenda = true;
+        assert_eq!(super::draft(Some(file.clone()), &live), live);
+        file.notifications.agenda = false;
+        file.audio.cues = !live.audio.cues;
+        assert_eq!(super::draft(Some(file.clone()), &live), file);
+        assert_eq!(super::draft(None, &live), live);
     }
 
+    use super::{unique_name, window_geometry, PAGES};
+    use crate::{hud::Monitor, theme::ROW_H};
+    use gpui::{Bounds, point, px, size};
+    use std::collections::BTreeMap;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn settings_fit_work_area_at_100_and_150_percent() {
+        for (width, height, scale) in [(1366, 768, 1.), (1366, 768, 1.5), (1920, 1080, 1.5), (1920, 1080, 1.)] {
+            let screen = RECT { right: width, bottom: height, ..Default::default() };
+            let monitor = Monitor { screen, work: RECT { bottom: height - (48. * scale) as i32, ..screen }, primary: true };
+            let display = Bounds::new(point(px(0.), px(0.)), size(px(width as f32 / scale), px(height as f32 / scale)));
+            let (bounds, minimum) = window_geometry(display, Some(&monitor));
+            // Les 48 px de barre des tâches sont hors de l’espace de travail.
+            assert!(bounds.top() >= px(31.) && bounds.bottom() <= display.size.height - px(79.));
+            assert!(bounds.left() >= px(15.) && bounds.right() <= display.size.width - px(15.));
+            assert!(minimum.height <= bounds.size.height && minimum.width <= bounds.size.width);
+            assert!(bounds.size.width <= px(1120.) && bounds.size.height <= px(780.));
+            if width == 1920 && scale == 1.5 { assert_eq!(bounds.size.height, px(608.)); }
+            if width == 1920 && scale == 1. { assert_eq!(bounds.size, size(px(1120.), px(780.))); }
+        }
+    }
+
+    #[test]
+    fn settings_allow_a_side_taskbar_and_missing_monitor_info() {
+        let screen = RECT { right: 1280, bottom: 720, ..Default::default() };
+        let monitor = Monitor { screen, work: RECT { left: 120, ..screen }, primary: true };
+        let display = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+        let (bounds, _) = window_geometry(display, Some(&monitor));
+        assert_eq!(bounds.center().x, px(580.)); // coordonnées de travail
+        assert!(bounds.right() <= px(1160.));
+        assert_eq!(window_geometry(display, None).0.size.height, px(608.));
+    }
+
+    #[test]
+    fn compact_navigation_reserves_space_for_language_and_rows() {
+        let display = Bounds::new(point(px(0.), px(0.)), size(px(910.), px(512.)));
+        let (_, minimum) = window_geometry(display, None);
+        let list = minimum.height - px(67. + 140.);
+        assert!(list >= px(3. * ROW_H + 4.));
+        assert_eq!(PAGES.len(), 12);
+        assert!(list < px(PAGES.len() as f32 * ROW_H)); // défilement nécessaire
+    }
     #[test]
     fn unique_name_skips_taken_names() {
         let mut map = BTreeMap::new();

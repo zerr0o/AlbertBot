@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use super::Synth;
+use crate::i18n::Language;
 
 #[derive(Deserialize)]
 struct Config {
@@ -49,9 +50,29 @@ fn phoneme_ids(map: &HashMap<String, Vec<i64>>, phonemes: &str) -> Vec<i64> {
     ids
 }
 
+/// Code de langue du nom de voix Piper (`fr_FR-siwis-medium`).
+fn code(lang: Language) -> &'static str {
+    match lang {
+        Language::Fr => "fr",
+        Language::En => "en",
+    }
+}
+
+pub(super) fn speaks(voice: &str, lang: Language) -> bool {
+    voice.to_ascii_lowercase().starts_with(code(lang))
+}
+
+/// Phonétisation de la langue active : celle du modèle s'il la parle, sinon la
+/// langue active (lecture avec accent plutôt qu'un texte anglais lu en phonèmes français).
+fn espeak_voice(model: &str, lang: Language) -> String {
+    if speaks(model, lang) { model.to_string() } else if lang == Language::En { "en-us".into() } else { "fr".into() }
+}
+
 pub struct Piper {
     session: Session,
     config: Config,
+    /// Voix espeak-ng retenue pour la langue active.
+    espeak: String,
     /// Multiplicateur de vitesse : divise `length_scale` (durée des phonèmes).
     speed: f32,
 }
@@ -62,17 +83,22 @@ impl Piper {
     pub fn load(voice: &str, speed: f32) -> Result<Self> {
         let onnx = &super::dir("piper").join(format!("{voice}.onnx"));
         let json = onnx.with_extension("onnx.json");
-        let config = serde_json::from_str(&std::fs::read_to_string(&json).with_context(|| format!("{} illisible", json.display()))?)
-            .context("réglages de la voix invalides")?;
-        let session = Session::builder(&crate::stt::onnx()?)?.commit_from_file(onnx).with_context(|| format!("chargement de {}", onnx.display()))?;
-        Ok(Self { session, config, speed })
+        let config: Config = serde_json::from_str(
+            &std::fs::read_to_string(&json).with_context(|| crate::tr_fmt!("{} illisible", "{} unreadable", json.display()))?,
+        )
+        .context(crate::i18n::tr("réglages de la voix invalides", "invalid voice settings"))?;
+        let session = Session::builder(&crate::stt::onnx()?)?
+            .commit_from_file(onnx)
+            .with_context(|| crate::tr_fmt!("chargement de {}", "loading {}", onnx.display()))?;
+        let espeak = espeak_voice(&config.espeak.voice, crate::i18n::language());
+        Ok(Self { session, config, espeak, speed })
     }
 }
 
 impl Synth for Piper {
     fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
-        let phonemes = espeak_rs::text_to_phonemes(text, &self.config.espeak.voice, None)
-            .map_err(|e| anyhow::anyhow!("phonétisation : {e}"))?
+        let phonemes = espeak_rs::text_to_phonemes(text, &self.espeak, None)
+            .map_err(|e| anyhow::anyhow!(crate::tr_fmt!("phonétisation : {e}", "phonemization: {e}")))?
             .join(" ");
         let ids = phoneme_ids(&self.config.phoneme_id_map, &phonemes);
         let n = ids.len();
@@ -91,9 +117,14 @@ impl Synth for Piper {
     }
 }
 
-/// Voix installées : modèles `.onnx` de `models/piper`.
+/// Voix installées : modèles `.onnx` de `models/piper` accompagnés de leur `.onnx.json`.
 pub fn voices() -> Vec<String> {
-    super::files("piper").into_iter().filter_map(|f| f.strip_suffix(".onnx").map(str::to_string)).collect()
+    voices_in(&super::dir("piper"))
+}
+
+pub(super) fn voices_in(dir: &std::path::Path) -> Vec<String> {
+    let names = super::files(dir);
+    names.iter().filter_map(|f| f.strip_suffix(".onnx")).filter(|v| names.contains(&format!("{v}.onnx.json"))).map(str::to_string).collect()
 }
 
 #[cfg(test)]
@@ -105,6 +136,16 @@ mod tests {
         let map: HashMap<String, Vec<i64>> =
             [("^", 1), ("$", 2), ("_", 0), ("b", 10), ("ɔ̃", 99), ("ɔ", 11)].into_iter().map(|(k, v)| (k.to_string(), vec![v])).collect();
         assert_eq!(phoneme_ids(&map, "bɔ?"), [1, 10, 0, 11, 0, 2]);
+    }
+
+    #[test]
+    fn phonemes_follow_the_active_language() {
+        for (lang, fr_model, en_model) in [(Language::Fr, "fr", "fr"), (Language::En, "en-us", "en-gb")] {
+            assert_eq!(espeak_voice("fr", lang), fr_model);
+            assert_eq!(espeak_voice("en-gb", lang), en_model);
+        }
+        assert!(speaks("en_US-lessac-medium", Language::En) && !speaks("en_US-lessac-medium", Language::Fr));
+        assert!(speaks("fr_FR-siwis-medium", Language::Fr));
     }
 
     #[test]

@@ -3,10 +3,10 @@ use super::pages::{num, number};
 use super::ui::{self, c, Kind};
 use super::{field, line, Page, Settings};
 use crate::keys;
+use crate::i18n::tr;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
-use gpui_component::{switch::Switch, Sizable as _};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ fn record(s: &mut Settings, dictation: bool, cx: &mut Context<Settings>) {
         Timer::after(Duration::from_millis(50)).await;
         let done = this.update(cx, |s, cx| {
             let got = match rx.try_recv() {
-                Err(TryRecvError::Empty) if s.page == Page::Keys => return false,
+                Err(TryRecvError::Empty) if s.page == Page::Keys && crate::orchestrator::shortcuts_ready() => return false,
                 Err(TryRecvError::Empty) => {
                     keys::capture_cancel();
                     None
@@ -96,9 +96,11 @@ fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictatio
             .gap(px(10.))
             .border_b_1()
             .border_color(c(LINE_SOFT))
-            .child(ui::mono(chord.clone()).flex_1().min_w(px(0.)).truncate())
-            .when(!known, |d| d.child(ui::status(RED, "inconnue")))
-            .child(ui::button((id, i), "Retirer", Kind::Danger).on_click(cx.listener(move |this, _, _, cx| {
+            .child(ui::mono(keys::label(chord)).flex_1().min_w(px(0.)).truncate())
+            .when(!known, |d| d.child(ui::status(RED, tr("inconnue", "unknown"))))
+            .child(ui::button((id, i), tr("Retirer", "Remove"), Kind::Danger).on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                if e.click_count() != 1 { return; }
+                this.page_focus.focus(window);
                 let k = &mut this.cfg.keys;
                 let list = if dictation { &mut k.dictation } else { &mut k.agent };
                 if i < list.len() {
@@ -108,10 +110,21 @@ fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictatio
             })))
     });
     let action = match s.keys.recording {
-        Some(d) if d == dictation => ui::status(ACCENT, "Appuyez sur la touche ou la combinaison, puis relâchez · Échap pour annuler")
+        Some(d) if d == dictation => ui::status(
+            ACCENT,
+            tr(
+                "Appuyez sur la touche ou la combinaison, puis relâchez · Échap pour annuler",
+                "Press the key or combination, then release · Esc to cancel",
+            ),
+        )
             .h(px(CONTROL_H))
             .into_any_element(),
-        _ => ui::button(id, "Enregistrer une combinaison", Kind::Secondary)
+        _ if !crate::orchestrator::shortcuts_ready() => ui::help(tr(
+            "Raccourcis indisponibles. Si le démarrage est bloqué, corrigez le modèle et cliquez sur Appliquer.",
+            "Shortcuts unavailable. If startup is blocked, fix the model settings and click Apply.",
+        )).into_any_element(),
+        _ => ui::button(id, tr("Enregistrer une combinaison", "Record a combination"), Kind::Secondary)
+            .when(s.keys.recording.is_some(), |b| b.tab_stop(false).cursor_default())
             .when(s.keys.recording.is_none(), |b| {
                 b.on_click(cx.listener(move |this, _, _, cx| {
                     if this.keys.recording.is_none() {
@@ -127,25 +140,41 @@ fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictatio
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     div()
-        .child(ui::page_title("Touches", "Mode agent · mode dictée"))
-        .child(div().pb(px(14.)).child(ui::help(
+        .child(ui::page_title(tr("Touches", "Shortcuts"), tr("Mode agent · mode dictée", "Agent mode · dictation mode")))
+        .child(div().pb(px(14.)).child(ui::help(tr(
             "Maintenir la touche ou la combinaison pour parler. Les touches ne sont pas bloquées : elles arrivent aussi à l'application active. Échap arrête tout. Une combinaison est active quand toutes ses touches sont tenues.",
-        )))
-        .child(group(s, cx, "Mode agent · la demande va au modèle", false))
-        .child(group(s, cx, "Mode dictée · la parole est tapée au clavier, sans passer par le modèle", true))
+            "Hold the key or combination to speak. Keys are not blocked: they also reach the active app. Esc stops everything. A combination is active when all its keys are held.",
+        ))))
+        .child(group(s, cx, tr("Mode agent · la demande va au modèle", "Agent mode · the request goes to the model"), false))
+        .child(group(
+            s,
+            cx,
+            tr(
+                "Mode dictée · la parole est tapée au clavier, sans passer par le modèle",
+                "Dictation mode · speech is typed on the keyboard, without the model",
+            ),
+            true,
+        ))
         .child(ui::setting_row(
-            "Silence de fin de phrase",
-            "Après ce silence, la phrase dictée est transcrite et tapée sans attendre le relâchement de la touche.",
+            tr("Silence de fin de phrase", "End-of-sentence silence"),
+            tr(
+                "Après ce silence, la phrase dictée est transcrite et tapée sans attendre le relâchement de la touche.",
+                "After this silence, the dictated sentence is transcribed and typed without waiting for the key release.",
+            ),
             number(&s.keys.silence, "ms"),
         ))
         .child(ui::setting_row(
-            "Pause par caractère (dictée)",
-            "Après chaque caractère tapé. Augmentez-la pour les applications lentes.",
+            tr("Pause par caractère (dictée)", "Pause per character (dictation)"),
+            tr("Après chaque caractère tapé. Augmentez-la pour les applications lentes.", "After each typed character. Increase it for slow apps."),
             number(&s.keys.type_delay, "ms"),
-        ))        .child(ui::setting_row(
-            "Couper le son du PC pendant la dictée",
-            "Sourdine tant que la touche est tenue. Au relâchement, le son revient à l'état qu'il avait à l'appui.",
-            Switch::new("mute-output").small().checked(s.cfg.dictation.mute_output).on_click(cx.listener(
+        ))
+        .child(ui::setting_row(
+            tr("Couper le son du PC pendant la dictée", "Mute PC sound during dictation"),
+            tr(
+                "Sourdine tant que la touche est tenue. Au relâchement, le son revient à l'état qu'il avait à l'appui.",
+                "Muted while the key is held. On release, sound returns to its state at the press.",
+            ),
+            ui::toggle("mute-output", s.cfg.dictation.mute_output, false, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.dictation.mute_output = *checked;
                     cx.notify();
@@ -153,9 +182,12 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )),
         ))
         .child(ui::setting_row(
-            "Sons d'appui et de relâchement",
-            "Deux notes courtes au début et à la fin de l'écoute, en mode agent et en mode dictée.",
-            Switch::new("cues").small().checked(s.cfg.audio.cues).on_click(cx.listener(|this, checked: &bool, _, cx| {
+            tr("Sons d'appui et de relâchement", "Press and release sounds"),
+            tr(
+                "Deux notes courtes au début et à la fin de l'écoute, en mode agent et en mode dictée.",
+                "Two short notes at the start and end of listening, in agent mode and dictation mode.",
+            ),
+            ui::toggle("cues", s.cfg.audio.cues, false, cx.listener(|this, checked: &bool, _, cx| {
                 this.cfg.audio.cues = *checked;
                 cx.notify();
             })),

@@ -69,6 +69,14 @@ pub struct InputSession {
     held_buttons: HashSet<u8>,
 }
 
+impl Drop for InputSession {
+    fn drop(&mut self) {
+        if !self.held_keys.is_empty() || !self.held_buttons.is_empty() {
+            self.release_held();
+        }
+    }
+}
+
 impl Default for InputSession {
     fn default() -> Self {
         Self::new()
@@ -131,50 +139,61 @@ impl InputSession {
         Ok(())
     }
 
-    pub fn click(&mut self, x: i32, y: i32, button: Button) -> Result<()> {
+    pub fn click(&mut self, x: i32, y: i32, button: Button, stop: &dyn Fn() -> bool) -> Result<()> {
+        if stop() { bail!("STOPPED"); }
         self.move_to(x, y)?;
-        std::thread::sleep(Duration::from_millis(20));
+        self.wait(20, stop)?;
+        if stop() { bail!("STOPPED"); }
         let (down, data) = button.down();
-        self.send_mouse(down, data)?;
-        std::thread::sleep(Duration::from_millis(40));
-        let (up, data) = button.up();
-        self.send_mouse(up, data)
-    }
-
-    pub fn double_click(&mut self, x: i32, y: i32, button: Button) -> Result<()> {
-        self.click(x, y, button)?;
-        std::thread::sleep(Duration::from_millis(60));
-        self.click(x, y, button)
-    }
-
-    pub fn drag(&mut self, x: i32, y: i32, path: &[(i32, i32)], button: Button) -> Result<()> {
-        if path.is_empty() {
-            bail!("drag : chemin vide");
-        }
-        let (down, data) = button.down();
-        self.move_to(x, y)?;
-        std::thread::sleep(Duration::from_millis(20));
         self.send_mouse(down, data)?;
         self.held_buttons.insert(button as u8);
-        for &(px, py) in path {
-            self.move_to(px, py)?;
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        std::thread::sleep(Duration::from_millis(40));
         let (up, data) = button.up();
         self.send_mouse(up, data)?;
         self.held_buttons.remove(&(button as u8));
         Ok(())
     }
 
+    pub fn double_click(&mut self, x: i32, y: i32, button: Button, stop: &dyn Fn() -> bool) -> Result<()> {
+        self.click(x, y, button, stop)?;
+        self.wait(60, stop)?;
+        self.click(x, y, button, stop)
+    }
+
+    pub fn drag(&mut self, x: i32, y: i32, path: &[(i32, i32)], button: Button, stop: &dyn Fn() -> bool) -> Result<()> {
+        if path.is_empty() {
+            bail!("drag : chemin vide");
+        }
+        let (down, data) = button.down();
+        if stop() { bail!("STOPPED"); }
+        self.move_to(x, y)?;
+        self.wait(20, stop)?;
+        if stop() { bail!("STOPPED"); }
+        self.send_mouse(down, data)?;
+        self.held_buttons.insert(button as u8);
+        let result = path.iter().try_for_each(|&(px, py)| -> Result<()> {
+            if stop() { bail!("STOPPED"); }
+            self.move_to(px, py)?;
+            std::thread::sleep(Duration::from_millis(10));
+            Ok(())
+        });
+        // Toujours relâcher le bouton, même en cas d’arrêt pendant le trajet.
+        let (up, data) = button.up();
+        self.send_mouse(up, data)?;
+        self.held_buttons.remove(&(button as u8));
+        result
+    }
+
     /// Scroll en ticks (± 100 max). Convention agent : deltaY positif = vers le bas.
     /// Windows positif = haut → Y inversé. Chunks ≤ 3 × WHEEL_DELTA, 15 ms entre chunks.
-    pub fn scroll(&mut self, delta_x: i32, delta_y: i32) -> Result<()> {
+    pub fn scroll(&mut self, delta_x: i32, delta_y: i32, stop: &dyn Fn() -> bool) -> Result<()> {
         let dx = delta_x.clamp(-100, 100);
         let dy = delta_y.clamp(-100, 100);
         // axe horizontal : HWHEEL, data = ticks × WHEEL_DELTA
         if dx != 0 {
             let mut remaining = dx;
             while remaining != 0 {
+                if stop() { bail!("STOPPED"); }
                 let chunk = remaining.clamp(-3, 3);
                 self.send_mouse(HWHEEL, (chunk * WHEEL_DELTA) as u32)?;
                 remaining -= chunk;
@@ -187,6 +206,7 @@ impl InputSession {
         if dy != 0 {
             let mut remaining = dy;
             while remaining != 0 {
+                if stop() { bail!("STOPPED"); }
                 let chunk = remaining.clamp(-3, 3);
                 let wheel = -chunk * WHEEL_DELTA; // convention agent → Windows
                 self.send_mouse(MOUSEEVENTF_WHEEL, wheel as u32)?;
@@ -271,7 +291,7 @@ impl InputSession {
                 bail!("SendInput unicode : {sent}/{} injecté", events.len());
             }
             if char_delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(char_delay_ms));
+                self.wait(char_delay_ms.min(u32::MAX as u64) as u32, stop)?;
             }
         }
         Ok(())
