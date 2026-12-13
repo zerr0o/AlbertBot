@@ -156,14 +156,14 @@ impl Case {
             }
             Deny => {
                 confirm.answer(ticket, Some(false));
-                turn.await;
+                assert!(!turn.await);
             }
             CancelThenYes => {
                 // abort() n’est pas synchrone. La réponse peut arriver pendant
                 // que l'outil est encore actif, après le signal d'annulation.
                 cancel.store(true, Ordering::Release);
                 confirm.answer(ticket, Some(true));
-                turn.await;
+                assert!(!turn.await);
             }
             Abort => {
                 cancel.store(true, Ordering::Release);
@@ -174,6 +174,20 @@ impl Case {
         }
         assert!(!confirm.is_pending());
     }
+}
+
+#[tokio::test]
+async fn only_a_final_spoken_question_invites_a_reply() {
+    bilingual(async |case| {
+        for (text, expected) in [("Une question ? C’est fini.", false), ("**Tu veux continuer ?**  ", true),
+            ("Oui. Quel projet ?", true), ("C’est noté.", false)] {
+            let (question, _) = tokio::join!(
+                case.agent.turn(tr("Un exemple.", "An example.").into(), Arc::default()),
+                case.send(json!({"content":text})),
+            );
+            assert_eq!(question, expected, "{text}");
+        }
+    }).await;
 }
 
 #[tokio::test]

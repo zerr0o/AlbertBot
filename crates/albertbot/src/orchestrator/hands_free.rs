@@ -1,6 +1,6 @@
-//! « Albert » seul, bip, une demande. Le mot de réveil est reconnu localement ;
-//! seule la première phrase prononcée après l’activation peut ouvrir un tour.
-use super::{Deps, Input, Orchestrator, config, hud, stt, utterance::{Segment, Utterance}};
+//! « Albert » seul ou question finale jouée, bip, une seule phrase puis bip de fin.
+//! La veille ne transmet jamais le texte ambiant au modèle.
+use super::{Deps, Input, Orchestrator, config, hud, stt, utterance::{Kind, Segment, Utterance}};
 use crate::i18n::Language;
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::oneshot;
@@ -20,6 +20,7 @@ enum Phase { Wake, Cue, Request }
 /// Supprimer la session ferme aussi le récepteur d’un décodage tardif.
 pub(super) struct Session {
     phase: Phase,
+    follow_up: bool,
     shown: Arc<AtomicBool>,
     issued: Instant,
     listening: Option<Instant>,
@@ -33,11 +34,12 @@ fn words(text: &str) -> String {
     text.trim().trim_end_matches(|c: char| c.is_whitespace() || ",.;:!?…".contains(c)).to_lowercase()
 }
 
-fn command(text: &str) -> Action {
+fn command(text: &str, follow_up: bool) -> Action {
     let body = text.trim();
     match words(body).as_str() {
         "stop" | "arrête l'écoute" | "arrête l’écoute" | "suspends l'écoute" | "suspends l’écoute" => Action::Suspend,
-        "" | "albert" | "annule" | "annuler" | "non" | "oui" => Action::Reset,
+        "" | "albert" | "annule" | "annuler" => Action::Reset,
+        "non" | "oui" if !follow_up => Action::Reset,
         _ if !body.chars().any(char::is_alphabetic) || body.chars().count() > 96
             || !crate::confirm::safe_text(body) => Action::Reset,
         _ => Action::Send(body.into()),
@@ -45,9 +47,10 @@ fn command(text: &str) -> Action {
 }
 
 impl Session {
-    fn new(hud: &hud::Handle, now: Instant) -> Self {
+    fn new(hud: &hud::Handle, now: Instant, follow_up: bool) -> Self {
+        let (phase, prompt) = if follow_up { (Phase::Cue, SPEAK) } else { (Phase::Wake, LISTEN) };
         Self {
-            phase: Phase::Wake, shown: hud.present(hud::State::Listening, LISTEN), issued: now,
+            phase, follow_up, shown: hud.present(hud::State::Listening, prompt), issued: now,
             listening: None, last_audio: now, utterance: Utterance::default(),
             decoding: None, samples: Vec::new(),
         }
@@ -67,8 +70,11 @@ impl Session {
                 self.issued = now;
                 Action::Wait
             }
-            Phase::Request => command(text),
-            _ => Action::Reset,
+            // Le tampon est déjà désarmé. Réutiliser le témoin affiché, sans
+            // clignotement Prêt → Écoute à chaque conversation de fond.
+            Phase::Wake => Action::Wait,
+            Phase::Request => command(text, self.follow_up),
+            Phase::Cue => Action::Reset,
         }
     }
 
@@ -80,6 +86,7 @@ impl Session {
         self.utterance = Utterance::default();
         self.samples.clear();
         if self.awake() {
+            if config::get().audio.cues { d.voice.cue(false); }
             d.hud.status(hud::State::Thinking, "Transcription · touche de parole pour annuler");
         }
         let (tx, rx) = oneshot::channel();
@@ -130,7 +137,8 @@ impl Session {
         }
         self.last_audio = now;
         let wake = self.phase == Phase::Wake;
-        match self.utterance.feed(&self.samples, d.native_rate, wake) {
+        let kind = if wake { Kind::Wake } else if self.follow_up { Kind::Reply } else { Kind::Request };
+        match self.utterance.feed(&self.samples, d.native_rate, kind) {
             Segment::Waiting if !wake && !self.utterance.active() && now.duration_since(started) >= START_LIMIT => Action::Reset,
             Segment::Waiting => Action::Wait,
             Segment::Discard if wake => Action::Wait,
@@ -153,6 +161,7 @@ pub(super) fn enabled(cfg: &config::Config) -> bool {
 
 impl Orchestrator {
     pub(super) fn drop_listener(&mut self) {
+        self.follow_up_until = None;
         if let Some(session) = self.listener.take() {
             if session.awake() { self.deps.voice.stop_wake_cue(); }
             self.deps.audio_state.lock().expect("audio").hands_free = None;
@@ -170,14 +179,29 @@ impl Orchestrator {
 
     pub(super) fn listen_idle(&mut self) {
         if self.free_paused || self.cancel_press || !enabled(&config::get()) || !self.agent_ready || !self.idle()
-            || self.deps.confirm.is_pending() || stt::loaded().is_none() || !self.deps.voice.quiet_for_listening()
-            || !hud::session_unlocked() || !hud::visible() {
+            || self.deps.confirm.is_pending() || stt::loaded().is_none() || !self.deps.confirm.available() {
             self.drop_listener();
             return;
         }
-        let now = Instant::now();
+        self.listen_at(Instant::now());
+    }
+
+    fn listen_at(&mut self, now: Instant) {
+        let captured = self.listener.as_ref().is_some_and(|s| s.awake() && s.decoding.is_some());
         if self.listener.is_none() {
-            if self.deps.hud.state() == hud::State::Ready { self.listener = Some(Session::new(&self.deps.hud, now)); }
+            if self.deps.hud.state() != hud::State::Ready || !self.deps.voice.quiet_for_listening(true) {
+                self.follow_up_until = None;
+                return;
+            }
+            // Attendre la fin de la réverbération avant même d'afficher « Parlez ».
+            if self.deps.voice.quiet_for_listening(false) {
+                let follow_up = self.follow_up_until.take().is_some_and(|deadline| now < deadline);
+                self.listener = Some(Session::new(&self.deps.hud, now, follow_up));
+            }
+            return;
+        }
+        if !self.deps.voice.quiet_for_listening(captured) {
+            self.drop_listener();
             return;
         }
         let session = self.listener.as_mut().expect("écoute active");
@@ -190,8 +214,8 @@ impl Orchestrator {
                 self.deps.hud.status(hud::State::Error, stt::load_error());
             }
             Action::Send(text) => {
-                if session.shown.load(Ordering::Acquire) && self.deps.voice.quiet_for_listening()
-                    && hud::session_unlocked() && hud::visible() {
+                if captured && session.shown.load(Ordering::Acquire) && self.deps.voice.quiet_for_listening(true)
+                    && !self.deps.confirm.is_pending() && self.deps.confirm.available() {
                     self.start_turn(Input::HandsFree(text));
                 } else { self.drop_listener(); }
             }
@@ -214,10 +238,11 @@ mod tests {
         cfg.language = Language::Fr;
         assert!(enabled(&cfg));
         for text in ["", "Albert !", "Annule !", "annuler", "oui", "Non.", "password=fake-private-1234", "a\u{202e}bc"] {
-            assert_eq!(command(text), Action::Reset);
+            assert_eq!(command(text, false), Action::Reset);
+            if !matches!(text, "oui" | "Non.") { assert_eq!(command(text, true), Action::Reset); }
         }
-        assert_eq!(command("arrête l’écoute"), Action::Suspend);
-        assert_eq!(command("Quelle heure est-il ?"), Action::Send("Quelle heure est-il ?".into()));
+        assert_eq!(command("arrête l’écoute", true), Action::Suspend);
+        assert_eq!(command("Quelle heure est-il ?", false), Action::Send("Quelle heure est-il ?".into()));
     }
 
     fn mic(d: &Deps, level: f32) {
@@ -225,10 +250,30 @@ mod tests {
     }
 
     fn ready(d: &Deps, now: Instant) -> Session {
-        let mut s = Session::new(&d.hud, now);
+        let mut s = Session::new(&d.hud, now, false);
         s.shown.store(true, Ordering::Release);
         assert_eq!(s.tick(d, now), Action::Wait);
         s
+    }
+
+    #[tokio::test]
+    async fn background_words_keep_the_same_visible_banner_and_rearm_without_a_cue() {
+        Deps::simulated(async |d, queue, messages| {
+            let start = Instant::now();
+            let mut s = ready(&d, start);
+            let shown = s.shown.clone();
+            assert_eq!(messages.try_iter().count(), 1);
+            for ambient in ["Merci Albert", "Alberta", "Albert, quelle heure est-il ?", "Corrige, bonjour", "Oui", ""] {
+                s.begin_decode(&d, start).send(Some(ambient.into())).unwrap();
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert!(d.audio_state.lock().unwrap().hands_free.is_some());
+                assert!(Arc::ptr_eq(&shown, &s.shown) && !s.awake() && !s.busy());
+            }
+            assert!(queue.lock().unwrap().chunks.is_empty() && messages.try_recv().is_err());
+            shown.store(false, Ordering::Release);
+            assert_eq!(s.tick(&d, start), Action::Reset);
+        }).await;
     }
 
     #[tokio::test]
@@ -238,10 +283,6 @@ mod tests {
             let mut cfg = (*config::get()).clone();
             cfg.audio.cues = true;
             let mut s = ready(&d, start);
-            for ambient in ["Merci Albert", "Alberta", "Albert, quelle heure est-il ?", "Corrige, bonjour", "Oui"] {
-                assert_eq!(s.decoded(ambient, &d.hud, start), Action::Reset);
-                assert!(!s.awake() && !d.voice.wake_pending());
-            }
             let tx = s.begin_decode(&d, start);
             tx.send(Some("ALBERT !".into())).unwrap();
             assert_eq!(s.tick(&d, start), Action::Wait);
@@ -251,7 +292,7 @@ mod tests {
                 assert_eq!(s.tick(&d, start), Action::Wait);
                 assert_eq!(s.tick(&d, start), Action::Wait);
             });
-            assert!(d.voice.wake_pending() && d.voice.quiet_for_listening());
+            assert!(d.voice.wake_pending() && d.voice.quiet_for_listening(false));
             assert!(d.audio_state.lock().unwrap().hands_free.is_none());
             let mut tone = vec![0.; 5000];
             {
@@ -261,15 +302,23 @@ mod tests {
                 assert!(playback.timing.queued.is_none() && playback.timing.callback.is_none());
             }
             assert!(tone.iter().any(|v| *v != 0.) && !d.voice.wake_pending());
-            assert!(d.voice.quiet_for_listening()); // pas de délai anti-écho de 650 ms pour ce seul bip
+            assert!(d.voice.quiet_for_listening(false)); // pas de délai anti-écho de 650 ms pour ce seul bip
             assert_eq!(s.tick(&d, start + Duration::from_millis(100)), Action::Wait);
             assert!(d.audio_state.lock().unwrap().hands_free.as_ref().unwrap().is_empty());
             let tx = s.begin_decode(&d, start + Duration::from_secs(1));
             assert!(d.audio_state.lock().unwrap().hands_free.is_none());
             tx.send(Some("Quelle heure est-il ?".into())).unwrap();
             assert_eq!(s.tick(&d, start + Duration::from_secs(1)), Action::Send("Quelle heure est-il ?".into()));
-            queue.lock().unwrap().push(audio::CUE, vec![0.4].into());
-            assert!(!d.voice.quiet_for_listening());
+            assert!(!d.voice.quiet_for_listening(false));
+            assert!(d.voice.quiet_for_listening(true));
+            let mut playback = queue.lock().unwrap();
+            assert_eq!(playback.chunks.len(), 1);
+            assert_eq!(playback.chunks[0].0, audio::CUE);
+            let mut end = vec![0.; tone.len()];
+            playback.render(&mut end, 1);
+            assert_eq!(&end[..2160], &tone[2160..4320]); // 880 Hz, puis 660 Hz
+            assert_eq!(&end[2160..4320], &tone[..2160]);
+            assert!(playback.timing.callback.is_none());
         }).await;
     }
 
@@ -297,6 +346,109 @@ mod tests {
                     assert_eq!(s.tick(&d, start + START_LIMIT), Action::Reset);
                 }
             });
+        }).await;
+    }
+
+    async fn finished_turn(orch: &mut Orchestrator, question: bool) {
+        let (asked, rx) = oneshot::channel();
+        if question { asked.send(()).unwrap(); }
+        let task = tokio::spawn(async {});
+        while !task.is_finished() { tokio::task::yield_now().await; }
+        orch.state = super::super::State::Working { speaking: false };
+        orch.deps.hud.status(hud::State::Thinking, "");
+        orch.turn = Some(super::super::Turn {
+            started: Instant::now(), ptt: false, task, cancel: Arc::default(),
+            reading: Arc::default(), question: Some(rx),
+        });
+    }
+
+    #[tokio::test]
+    async fn only_delivered_questions_reopen_once_after_echo_and_accept_conversational_yes_no() {
+        Deps::simulated(async |d, queue, _| {
+            let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = true;
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                for (asked, audible, success) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
+                    orch.deps.voice.begin_turn();
+                    orch.deps.voice.simulated_delivery(success);
+                    finished_turn(&mut orch, asked).await;
+                    queue.lock().unwrap().push(0, vec![if audible { 0.2 } else { 0. }].into());
+                    orch.follow_turn(false);
+                    assert!(orch.turn.is_some() && orch.follow_up_until.is_none());
+                    queue.lock().unwrap().render(&mut [0.; 16], 1);
+                    orch.follow_turn(true);
+                    assert!(orch.idle());
+                    assert_eq!(orch.follow_up_until.is_some(), asked && audible && success);
+                }
+                let now = Instant::now();
+                orch.listen_at(now);
+                assert!(orch.listener.is_none() && !orch.deps.voice.wake_pending());
+                queue.lock().unwrap().last_output = Some(now - Duration::from_secs(1));
+                orch.listen_at(now);
+                let s = orch.listener.as_mut().unwrap();
+                assert_eq!(s.phase, Phase::Cue);
+                assert!(s.follow_up && orch.follow_up_until.is_none());
+                s.shown.store(true, Ordering::Release);
+                orch.listen_at(now);
+                orch.listen_at(now);
+                assert_eq!(queue.lock().unwrap().chunks.len(), 1);
+                assert!(orch.deps.voice.wake_pending() && orch.deps.audio_state.lock().unwrap().hands_free.is_none());
+                queue.lock().unwrap().render(&mut [0.; 5000], 1);
+                orch.listen_at(now);
+                assert!(orch.deps.audio_state.lock().unwrap().hands_free.is_some());
+                let s = orch.listener.as_mut().unwrap();
+                for text in ["Oui !", "Non."] {
+                    assert_eq!(s.decoded(text, &orch.deps.hud, now), Action::Send(text.into()));
+                }
+                let tx = s.begin_decode(&orch.deps, now);
+                orch.listen_at(now);
+                assert!(orch.listener.is_some() && !orch.deps.voice.quiet_for_listening(false));
+                tx.send(Some("Oui".into())).unwrap();
+                orch.listen_at(now);
+                assert!(orch.turn.is_some() && orch.listener.is_none());
+                assert_eq!(queue.lock().unwrap().chunks.len(), 1, "le bip de fin n'est pas tronqué");
+                orch.cancel_turn("test", None);
+            }).await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn no_late_follow_up_after_escape_timeout_or_confirmation_and_no_cues_if_disabled() {
+        Deps::simulated(async |d, queue, _| {
+            let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+            let now = Instant::now();
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                orch.follow_up_until = Some(now + Duration::from_secs(2));
+                orch.escape(Some(now));
+                assert!(orch.follow_up_until.is_none() && orch.free_paused);
+                orch.free_paused = false;
+                orch.follow_up_until = Some(now);
+                orch.listen_at(now);
+                assert!(!orch.listener.as_ref().unwrap().awake());
+                orch.drop_listener();
+                orch.follow_up_until = Some(now + Duration::from_secs(2));
+                orch.listen_at(now);
+                let s = orch.listener.as_mut().unwrap();
+                s.shown.store(true, Ordering::Release);
+                assert_eq!(s.tick(&orch.deps, now), Action::Wait);
+                let tx = s.begin_decode(&orch.deps, now);
+                assert!(queue.lock().unwrap().chunks.is_empty());
+                let confirm = orch.deps.confirm.clone();
+                let mut prompt = Box::pin(confirm.ask("Lire ?", "Lire A ?"));
+                assert!(futures::poll!(&mut prompt).is_pending());
+                orch.listen_idle();
+                assert!(tx.send(Some("Oui".into())).is_err() && orch.listener.is_none());
+                assert!(confirm.is_pending() && orch.turn.is_none());
+                confirm.clear();
+                assert!(!prompt.await);
+            }).await;
         }).await;
     }
 

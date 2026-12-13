@@ -230,10 +230,12 @@ impl Voice {
         self.queue.lock().expect("file de lecture").chunks.iter().any(|(id, _)| !matches!(*id, CUE | WAKE_CUE))
     }
 
-    /// Écarter la sortie d'Albert et sa réverbération avant toute écoute sans touche.
-    pub(crate) fn quiet_for_listening(&self) -> bool {
+    /// Aucune réouverture du micro pendant la sortie d'Albert ou sa réverbération.
+    /// Après la capture, le bip de fin peut encore jouer pendant la transcription.
+    pub(crate) fn quiet_for_listening(&self, captured: bool) -> bool {
         if self.faults.failed() || self.synthesizing() || !matches!(self.preview_status(), Ok(None)) { return false; }
         let queue = self.queue.lock().expect("file de lecture");
+        if captured { return queue.chunks.iter().all(|(id, _)| *id == CUE); }
         queue.chunks.iter().all(|(id, _)| *id == WAKE_CUE) && queue.last_output.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(650))
     }
 
@@ -440,6 +442,17 @@ fn http_failure(e: reqwest::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    impl super::Voice {
+        // Le test fournit lui-même les échantillons, sans moteur ni périphérique.
+        pub(crate) fn simulated_delivery(&self, success: bool) {
+            *self.engine.write().unwrap() = super::Engine::Api(super::Api {
+                tx: tokio::sync::mpsc::unbounded_channel().0,
+                generation: tokio::sync::watch::channel(0).0,
+                pending: Default::default(), failed: std::sync::Arc::new((!success).into()),
+            });
+        }
+    }
+
     #[tokio::test]
     async fn alert_uses_the_voice_output_but_does_not_count_as_speech() {
         for rate in [16_000, 44_100, 48_000] {

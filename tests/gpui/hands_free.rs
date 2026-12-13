@@ -75,8 +75,13 @@ pub fn check(test: &mut TestAppContext) -> usize {
                     tr("Échap", "Esc"), tr("Appliquer", "Apply"), tr("touche", "key")] {
                     assert!(about.contains(word), "help lacks {word:?}");
                 }
-                // Ancien aperçu retiré : ni « Corrige », ni délai de 2 s, ni « Albert, … ».
-                for old in ["Corrige", "2 s", "« Albert, … »"] {
+                // Bip de fin, relance sans « Albert », confirmations sensibles à la touche.
+                for word in [tr("bip de fin", "end beep"), tr("relance", "follow-up"), tr("sans redire « Albert »", "without saying « Albert » again"),
+                    tr("Confirmations sensibles : touche seulement", "Sensitive confirmations: key only")] {
+                    assert!(about.contains(word), "help lacks {word:?}");
+                }
+                // Ancien aperçu retiré : ni « Corrige », ni délai de 2 s, ni « Albert, … », ni « relance » au sens de redémarrage.
+                for old in ["Corrige", "2 s", "« Albert, … »", tr("Appliquer ou relance", "Confirmations: key only")] {
                     assert!(!about.contains(old), "help keeps obsolete {old:?}");
                 }
                 // Français : activer puis désactiver le brouillon.

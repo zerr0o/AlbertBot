@@ -208,6 +208,8 @@ struct Turn {
     task: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
     reading: Arc<Mutex<Option<crate::inbox::Reading>>>,
+    // Propre au tour : aucun résultat tardif ne peut relancer une autre écoute.
+    question: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 /// Durées depuis le même repère. Une absence n'est jamais un zéro mesuré.
@@ -247,6 +249,7 @@ struct Orchestrator {
     mute: crate::sysaudio::DictationMute,
     audio_stopped: bool,
     listener: Option<hands_free::Session>,
+    follow_up_until: Option<Instant>,
     free_paused: bool,
     cancel_press: bool,
 }
@@ -292,6 +295,7 @@ impl Orchestrator {
             mute: Default::default(),
             audio_stopped: false,
             listener: None,
+            follow_up_until: None,
             free_paused: false,
             cancel_press: false,
         }
@@ -329,6 +333,7 @@ impl Orchestrator {
     /// repos, car pendant un tour le micro a pu capter la voix de l'assistant.
     fn start_recording(&mut self, pressed: Instant) {
         self.drop_listener();
+        if let Some(turn) = &mut self.turn { turn.question = None; }
         let keep_preroll = self.state == State::Ready && !self.deps.voice.playing();
         self.deps.voice.stop_preview();
         self.pressed = pressed;
@@ -495,6 +500,9 @@ impl Orchestrator {
         let turn_cancel = cancel.clone();
         let reading = Arc::new(Mutex::new(None));
         let receipt = reading.clone();
+        let (asked, question) = tokio::sync::oneshot::channel();
+        let question = (matches!(input, Input::HandsFree(_) | Input::Speech(..))
+            && !self.free_paused && hands_free::enabled(&config::get())).then_some(question);
         let look = self.look_target.take().filter(|_| ptt);
         let desktop = self.deps.desktop.clone();
         let voice = self.deps.voice.clone();
@@ -544,11 +552,11 @@ impl Orchestrator {
                 return hud.status(hud::State::Error, tr("parole non détectée", "no speech detected"));
             }
             hud.status(hud::State::Thinking, &format!("« {text} »"));
-            if !agent.look(&text, look, desktop, turn_cancel.clone()).await {
-                agent.turn(text, turn_cancel).await;
+            if !agent.look(&text, look, desktop, turn_cancel.clone()).await && agent.turn(text, turn_cancel).await {
+                let _ = asked.send(());
             }
         });
-        self.turn = Some(Turn { started: t0, ptt, task, cancel, reading });
+        self.turn = Some(Turn { started: t0, ptt, task, cancel, reading, question });
     }
 
     fn start_agenda(&mut self) {
@@ -634,6 +642,12 @@ impl Orchestrator {
     /// Suit l'avancement du tour : file non vide, puis fin (tâche finie, plus rien
     /// à synthétiser ni à jouer).
     fn follow_turn(&mut self, speaking: bool) {
+        if let Some(turn) = &mut self.turn {
+            if turn.question.is_some() && (self.dictating.is_some() || self.deps.confirm.is_pending()
+                || !self.deps.confirm.available() || self.deps.hud.state() == hud::State::Error) {
+                turn.question = None;
+            }
+        }
         let playing = self.deps.voice.playing();
         if !speaking && playing {
             self.state = State::Working { speaking: true };
@@ -644,12 +658,16 @@ impl Orchestrator {
         let finished = self.turn.as_ref().is_none_or(|t| t.task.is_finished());
         if finished && !playing && !self.deps.voice.synthesizing() && !self.deps.voice.playing() {
             if self.audio_lost() { return; }
-            if let Some(turn) = self.turn.take() {
+            if let Some(mut turn) = self.turn.take() {
                 let timing = self.deps.voice.speech_timing();
                 self.deps.lat.event("turn_done", turn_stats(turn.started, turn.ptt, timing));
                 if timing.callback.is_some() && self.deps.voice.delivery_ok() {
                     if let Some(batch) = turn.reading.lock().expect("notification").take() {
                         crate::inbox::finish(batch);
+                    } else if !turn.cancel.load(Ordering::Acquire)
+                        && turn.question.as_mut().is_some_and(|q| q.try_recv().is_ok()) {
+                        // Laisser passer l'écho, jamais une relance différée après une pause.
+                        self.follow_up_until = Some(Instant::now() + Duration::from_secs(2));
                     }
                 }
             }
@@ -1025,7 +1043,7 @@ mod tests {
             orch.state = State::Working { speaking: true };
             orch.turn = Some(Turn {
                 started: Instant::now(), ptt: true, cancel: cancel.clone(),
-                task: tokio::spawn(std::future::pending()), reading: Arc::default(),
+                task: tokio::spawn(std::future::pending()), reading: Arc::default(), question: None,
             });
             orch.dictating = Some(42);
             orch.pending_reload = Some((*config::get()).clone());

@@ -18,6 +18,9 @@ const MAX_MS: usize = 12_000;
 /// Fenêtre glissante pour attendre le retour du silence après un dépassement.
 const SKIP_WINDOW_MS: usize = 2_000;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Kind { Wake, Request, Reply }
+
 pub(super) enum Segment {
     Waiting,
     /// Énoncé complet, mono 16 kHz.
@@ -48,7 +51,8 @@ impl Utterance {
         self.speaking
     }
 
-    pub(super) fn feed(&mut self, samples: &[f32], rate: u32, wake: bool) -> Segment {
+    pub(super) fn feed(&mut self, samples: &[f32], rate: u32, kind: Kind) -> Segment {
+        let wake = kind == Kind::Wake;
         let silence = if wake { WAKE_SILENCE_MS } else { END_SILENCE_MS };
         if rate == 0 || samples.iter().any(|s| !s.is_finite()) {
             *self = Self::default();
@@ -67,7 +71,9 @@ impl Utterance {
                 self.speaking = false;
                 let mut buf = std::mem::take(&mut self.buf);
                 let voice = buf.len().saturating_sub(ms(rate, silence as usize));
-                if voice < ms(rate, MIN_VOICE_MS) || !has_speech(&buf[..voice], rate) {
+                // Un « oui » immédiat, sans pré-roll, peut durer moins de 250 ms.
+                let min_voice = if kind == Kind::Reply { 150 } else { MIN_VOICE_MS };
+                if voice < ms(rate, min_voice) || !has_speech(&buf[..voice], rate) {
                     return Segment::Waiting;
                 }
                 buf.truncate(voice + ms(rate, KEEP_TAIL_MS));
@@ -116,7 +122,7 @@ mod tests {
 
     /// Envoie le signal par blocs de 50 ms et collecte les résultats non vides.
     fn run(u: &mut Utterance, signal: &[f32]) -> Vec<Segment> {
-        signal.chunks(ms(RATE, 50)).map(|b| u.feed(b, RATE, false)).filter(|s| !matches!(s, Segment::Waiting)).collect()
+        signal.chunks(ms(RATE, 50)).map(|b| u.feed(b, RATE, Kind::Request)).filter(|s| !matches!(s, Segment::Waiting)).collect()
     }
 
     #[test]
@@ -137,13 +143,25 @@ mod tests {
     fn wake_is_short_and_request_stops_at_half_a_second_not_before() {
         let mut u = Utterance::default();
         for chunk in voice(500).chunks(ms(RATE, 50)) {
-            assert!(matches!(u.feed(chunk, RATE, true), Segment::Waiting));
+            assert!(matches!(u.feed(chunk, RATE, Kind::Wake), Segment::Waiting));
         }
-        assert!(matches!(u.feed(&silence(200), RATE, true), Segment::Waiting));
-        assert!(matches!(u.feed(&silence(50), RATE, true), Segment::Speech(_)));
+        assert!(matches!(u.feed(&silence(200), RATE, Kind::Wake), Segment::Waiting));
+        assert!(matches!(u.feed(&silence(50), RATE, Kind::Wake), Segment::Speech(_)));
         assert!(run(&mut u, &voice(600)).is_empty());
         assert!(run(&mut u, &silence(450)).is_empty());
         assert!(matches!(run(&mut u, &silence(50)).as_slice(), [Segment::Speech(_)]));
+    }
+
+    #[test]
+    fn fast_reply_still_needs_half_a_second_of_silence_and_a_click_is_not_a_reply() {
+        let mut u = Utterance::default();
+        for block in voice(200).chunks(ms(RATE, 50)) {
+            assert!(matches!(u.feed(block, RATE, Kind::Reply), Segment::Waiting));
+        }
+        assert!(matches!(u.feed(&silence(450), RATE, Kind::Reply), Segment::Waiting));
+        assert!(matches!(u.feed(&silence(50), RATE, Kind::Reply), Segment::Speech(_)));
+        assert!(matches!(u.feed(&voice(10), RATE, Kind::Reply), Segment::Waiting));
+        assert!(matches!(u.feed(&silence(500), RATE, Kind::Reply), Segment::Waiting));
     }
 
     #[test]
@@ -176,10 +194,10 @@ mod tests {
         let mut u = Utterance::default();
         run(&mut u, &voice(500));
         assert!(u.active());
-        assert!(matches!(u.feed(&[f32::NAN], RATE, false), Segment::Discard));
+        assert!(matches!(u.feed(&[f32::NAN], RATE, Kind::Request), Segment::Discard));
         assert!(!u.active());
-        assert!(matches!(u.feed(&[0.0; 10], 0, false), Segment::Discard));
+        assert!(matches!(u.feed(&[0.0; 10], 0, Kind::Request), Segment::Discard));
         run(&mut u, &voice(500));
-        assert!(matches!(u.feed(&voice(50), 16_000, false), Segment::Discard));
+        assert!(matches!(u.feed(&voice(50), 16_000, Kind::Request), Segment::Discard));
     }
 }

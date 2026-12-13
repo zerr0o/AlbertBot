@@ -515,20 +515,20 @@ impl Agent {
         }
     }
 
-    /// Traite une demande. Annulation : la tâche est abandonnée par l'appelant,
-    /// qui lève aussi `cancel` pour arrêter les outils bloquants.
-    pub async fn turn(&self, text: String, cancel: Arc<AtomicBool>) {
+    /// Vrai uniquement pour une réponse finale destinée à la voix qui finit par
+    /// une question. L'orchestrateur vérifie séparément sa lecture effective.
+    pub async fn turn(&self, text: String, cancel: Arc<AtomicBool>) -> bool {
         let t0 = Instant::now();
         let requested = chrono::Utc::now().timestamp();
-        if cancel.load(Ordering::Acquire) || self.confirm.audio_failed() { return; }
+        if cancel.load(Ordering::Acquire) || self.confirm.audio_failed() { return false; }
         if let Some(id) = crate::subagents::requested_mission(&text) {
             self.resume_mission(&id, &cancel);
-            return;
+            return false;
         }
         let ctx = Ctx::new(cancel, self.confirm.clone());
         // Avant le journal et le modèle, y compris si la commande est incomplète.
         let direct = if let Some(cmd) = watches::command(&text) {
-            if ctx.stopped() || !self.confirm.available() { return; }
+            if ctx.stopped() || !self.confirm.available() { return false; }
             Some(crate::inbox::watch::apply(cmd))
         } else {
             projects::answer(&text, &ctx, &self.lat)
@@ -542,13 +542,14 @@ impl Agent {
                 if !ctx.cancelled() && self.confirm.available() {
                     self.hud.status(hud::State::Thinking, &reply);
                     self.voice.say(&reply);
+                    return !ctx.blocked() && reply.trim_end().ends_with('?');
                 }
-                return;
+                return false;
             }
             Some(methods::Response::ApplyTo(target)) => Some(target),
             None => None,
         };
-        if ctx.stopped() { return; }
+        if ctx.stopped() { return false; }
         let policy = crate::config::get();
         let mut tape = policy.agent.keep_history.then(|| TurnLog {
             messages: vec![json!({"role":"user", "content":text})],
@@ -564,7 +565,7 @@ impl Agent {
             let key = signature(&call);
             let known = self.conversation.effect_done(&key, &key);
             let (result, _) = self.run_tool(&call, key, &ctx, &text, requested).await;
-            if ctx.stopped() { return; }
+            if ctx.stopped() { return false; }
             if let Some(log) = &mut tape { log.messages.push(llm::assistant_calls(&Reply { calls: vec![call.clone()], ..Default::default() })); }
             if let Some(log) = &mut tape { log.messages.push(llm::tool_result(&call, &result)); }
             let answer = if known {
@@ -576,7 +577,7 @@ impl Agent {
             self.voice.say(answer);
             if !result.starts_with("erreur :") { self.conversation.settle_effects(); }
             self.conversation.record(text, answer.into(), self.llm.clone());
-            return;
+            return false;
         }
         let mut messages;
         let context = if let Some(target) = method {
@@ -599,7 +600,7 @@ impl Agent {
         let mut guard = RepeatGuard::default();
         let mut tool_count = 0u32;
         let mut prompt_tokens = None;
-        let mut answer: Option<String> = None;
+        let mut answer = None;
 
         for iter in 0..self.max_iters {
             llm::prune_images(&mut messages, 1);
@@ -608,13 +609,13 @@ impl Agent {
                 "estimated_tokens": llm::estimate(&messages) + self.schema_tokens }));
             let (reply, spoke) = match self.ask(&mut messages, tools, t0, &first_clause).await {
                 Ok(r) => r,
-                Err(e) => return self.fail(&e),
+                Err(e) => { self.fail(&e); return false; }
             };
-            if ctx.cancelled() { return; }
+            if ctx.cancelled() { return false; }
             prompt_tokens = reply.prompt_tokens.or(prompt_tokens);
             if reply.calls.is_empty() {
                 self.tools.release_desktop();
-                answer = Some(reply.content);
+                answer = Some((reply.content, spoke));
                 break;
             }
             // L'utilisateur n'entend que la réponse finale : le texte écrit en
@@ -667,7 +668,7 @@ impl Agent {
             messages.extend(images);
             if ctx.stopped() {
                 self.tools.release_desktop();
-                if ctx.cancelled() { return; }
+                if ctx.cancelled() { return false; }
                 let declined = if self.conversation.pending_effects() {
                     tr("Action refusée. Les actions déjà effectuées restent en place. Je m’arrête ici.",
                         "Action denied. Earlier actions have not been undone. I’ll stop here.")
@@ -677,7 +678,7 @@ impl Agent {
                 self.voice.silence();
                 self.hud.status(hud::State::Error, declined);
                 self.voice.say(declined);
-                answer = Some(declined.into());
+                answer = Some((declined.into(), false));
                 break;
             }
             // La bordure orange suit le pilotage réel : elle part dès qu'une
@@ -694,7 +695,7 @@ impl Agent {
 
         // Boucle épuisée sans réponse : une dernière passe sans outils, pour ne
         // jamais finir un tour dans le silence. La consigne ne reste pas dans l'historique.
-        let answer = match answer {
+        let (answer, spoke) = match answer {
             Some(a) => a,
             None => {
                 self.lat.event("forced_response", json!({}));
@@ -702,8 +703,8 @@ impl Agent {
                 let forced = self.ask(&mut messages, &[], t0, &first_clause).await;
                 messages.pop();
                 match forced {
-                    Ok((reply, _)) => reply.content,
-                    Err(e) => return self.fail(&e),
+                    Ok((reply, spoke)) => (reply.content, spoke),
+                    Err(e) => { self.fail(&e); return false; }
                 }
             }
         };
@@ -719,8 +720,11 @@ impl Agent {
         if !answer.trim().is_empty() && !ctx.cancelled() {
             if !ctx.blocked() { self.conversation.settle_effects(); }
             if let Some(log) = &mut tape { log.messages.push(json!({ "role": "assistant", "content": answer })); }
+            let question = spoke && !ctx.blocked() && clean_for_tts(&answer).ends_with('?');
             self.conversation.record(text, answer, self.llm.clone());
+            return question;
         }
+        false
     }
 
     fn fail(&self, e: &llm::Failure) {
