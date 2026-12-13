@@ -779,8 +779,10 @@ impl Orchestrator {
         if !cfg.agent.keep_history { crate::subagents::pause_history(); }
         self.deps.agent.conversation.set_retention(cfg.agent.keep_history);
         self.deps.hud.status(hud::State::Boot, tr("application des réglages", "applying settings"));
+        // Même si la reconnexion échoue, aucune surveillance n'utilise l'ancien registre.
+        crate::inbox::set_readers(None);
         let cfg = config::set(cfg);
-        crate::inbox::configure(&cfg.notifications);
+        crate::inbox::configure(&cfg);
         {
             let mut audio = self.deps.audio_state.lock().expect("audio");
             audio.preroll_cap = (cfg.audio.preroll_s * self.deps.native_rate as f64) as usize;
@@ -802,6 +804,7 @@ impl Orchestrator {
         match built {
             Ok(agent) => {
                 self.deps.agent = Arc::new(agent);
+                crate::inbox::set_readers(Some(&self.deps.agent.tools));
                 self.agent_ready = true;
                 self.start_agenda();
                 match voice_error {
@@ -879,7 +882,8 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
     });
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
     let _ = INJECT.set(Injection { tx: inject_tx, faults: deps.voice.faults.clone() });
-    crate::inbox::configure(&config::get().notifications);
+    crate::inbox::configure(&config::get());
+    crate::inbox::set_readers(Some(&deps.agent.tools));
     let watches = tokio::spawn(crate::inbox::watch::run());
     let mut alerts = tokio::time::interval(Duration::from_millis(500));
     alerts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

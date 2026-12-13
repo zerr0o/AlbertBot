@@ -147,11 +147,12 @@ function Prepare-Form {
     $skills = Read-Source (Join-Path $src 'settings/skills.rs')
     Save-Probe 'method_view.rs' (Slice $skills 'fn method_name(' 'pub fn render(')
     Save-Probe 'skills.rs' (Read-Source (Join-Path $PSScriptRoot 'skills.rs'))
-    # Vraie section « Surveillances de fichiers », état et commandes simulés par watches.rs.
+    # Vraie section « Surveillances » et réglages des sources, état et commandes simulés par watches.rs.
     $notifications = Read-Source (Join-Path $src 'settings/notifications.rs')
-    $watches = Slice $notifications '/// Libellé d''une surveillance' 'pub fn render('
-    $watches = Replace-One $watches 'crate::inbox::watch::Info' 'inbox::watch::Info'
-    $watches = Replace-One $watches 'use crate::inbox::watch::{' 'use inbox::watch::{'
+    # Avec les réglages par source (interrupteurs et choix du serveur MCP du brouillon).
+    $watches = (Slice $notifications 'fn switch_row(' '/// Actions immédiates') + (Slice $notifications '/// Libellé d''une surveillance' 'pub fn render(')
+    if (-not $watches.Contains('crate::inbox::watch::')) { throw 'Expected watch view imports' }
+    $watches = $watches.Replace('crate::inbox::watch::', 'inbox::watch::')
     Save-Probe 'watches_view.rs' $watches
     Save-Probe 'watches.rs' (Read-Source (Join-Path $PSScriptRoot 'watches.rs'))
     Save-Probe 'samples.rs' ("fn failure() -> (u32, &'static str) { $failure }`n" +

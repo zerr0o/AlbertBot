@@ -180,6 +180,14 @@ impl Registry {
         self.mcp.agenda_read().await
     }
 
+    pub(crate) fn watch_name(&self, source: crate::inbox::watch::Source, server: &str) -> Option<&str> {
+        self.mcp.watch_name(source, server)
+    }
+
+    pub(crate) async fn watch_read(&self, source: crate::inbox::watch::Source, server: &str) -> Option<Value> {
+        self.mcp.watch_read(source, server).await
+    }
+
     /// Réveil partagé avec `agenda_watch::run`.
     pub(crate) fn agenda_wake(&self) -> Arc<crate::agenda_watch::Wake> {
         self.agenda_wake.clone()

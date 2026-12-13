@@ -1,6 +1,6 @@
 //! Page « Notifications » : alertes des missions et de l'agenda, écoutées à
 //! la demande. AlbertBot ne prend jamais la parole de lui-même.
-//! Les interrupteurs passent par « Appliquer » ; « Suspendre une heure » et
+//! Les interrupteurs et les sources des surveillances passent par « Appliquer » ; « Suspendre une heure » et
 //! « Tout marquer comme lu » agissent tout de suite sur la boîte de réception.
 //! « Tester le bip » joue le son une fois, sans rien enregistrer.
 use super::ui::{self, c, Kind};
@@ -138,15 +138,102 @@ fn inbox(cx: &mut Context<Settings>) -> Div {
         .when(more > 0, |d| d.child(ui::help(crate::tr_fmt!("Et {more} de plus, lues ensuite dans l'ordre.", "And {more} more, read next in order."))))
 }
 
-/// Libellé d'une surveillance : numéro, fichier, condition et état.
+/// Libellé d'une surveillance : numéro, description et état.
 fn watch_line(w: &crate::inbox::watch::Info) -> String {
-    let (id, file) = (w.id, &w.file);
-    let what = if w.change { tr("modification", "change") } else { tr("arrivée", "arrival") };
-    let line = crate::tr_fmt!("N° {id} · {file} · {what}", "No. {id} · {file} · {what}");
-    if w.paused { line + tr(" · en pause", " · paused") } else { line }
+    use crate::inbox::watch::Status;
+    let (id, what) = (w.id, w.description());
+    let state = match (w.paused, w.status) {
+        (true, _) => tr(" · en pause", " · paused"),
+        (false, Status::Pending) => tr(" · première vérification", " · first check"),
+        (false, Status::Unavailable) => tr(" · source indisponible", " · source unavailable"),
+        (false, Status::Active) => "",
+    };
+    crate::tr_fmt!("N° {id} · {what}", "No. {id} · {what}") + state
 }
 
-/// Surveillances de fichiers : lecture de l'état en mémoire, sans I/O.
+/// Serveurs proposés : ceux activés dans le brouillon, plus la sélection devenue invalide.
+fn mcp_choices(chosen: &str, mut enabled: Vec<String>) -> (Vec<String>, bool) {
+    let stale = !chosen.is_empty() && !enabled.iter().any(|n| n == chosen);
+    if stale { enabled.push(chosen.into()); }
+    (enabled, stale)
+}
+
+/// Choix d'un serveur MCP activé ; « Désactivé » = nom vide. Effet après « Appliquer ».
+fn mcp_row(
+    s: &Settings,
+    cx: &mut Context<Settings>,
+    id: &'static str,
+    (title, about): (&'static str, &'static str),
+    chosen: &str,
+    field: fn(&mut Notifications) -> &mut String,
+) -> Div {
+    let off = !s.cfg.notifications.enabled;
+    let (names, stale) = mcp_choices(chosen, s.cfg.mcp.iter().filter(|(_, m)| m.enabled).map(|(n, _)| n.clone()).collect());
+    let none = names.is_empty();
+    let options = std::iter::once((String::new(), tr("Désactivé", "Off").to_string())).chain(names.into_iter().map(|n| {
+        let text = if stale && n == chosen { crate::tr_fmt!("{n} · indisponible", "{n} · unavailable") } else { n.clone() };
+        (n, text)
+    }));
+    let picker = ui::segmented(options.enumerate().map(|(i, (value, text))| {
+        ui::segment((id, i), text, value == chosen).when(!off, |d| {
+            d.on_click(cx.listener(move |this, _, _, cx| {
+                *field(&mut this.cfg.notifications) = value.clone();
+                cx.notify();
+            }))
+        })
+    }))
+    .when(off, |d| d.opacity(0.5));
+    ui::block(title)
+        .py(px(14.))
+        .border_t_1()
+        .border_color(c(LINE))
+        .child(ui::help(about))
+        .child(picker)
+        .when(none, |d| d.child(ui::help(tr("Aucun serveur MCP activé (page Serveurs MCP).", "No MCP server enabled (MCP servers page)."))))
+}
+
+/// Sources des surveillances. Désactivées par défaut ; effet après « Appliquer ».
+fn sources(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let n = &s.cfg.notifications;
+    let off = !n.enabled;
+    div()
+        .child(switch_row(
+            cx,
+            "n-rain",
+            (tr("Pluie", "Rain"), tr(
+                "« Préviens-moi quand il va pleuvoir à Lyon. » La ville dictée est envoyée à Open-Meteo.",
+                "\"Notify me when it will rain in Lyon.\" The spoken city is sent to Open-Meteo.",
+            )),
+            n.rain,
+            off,
+            |n, v| n.rain = v,
+        ))
+        .child(switch_row(
+            cx,
+            "n-unreal",
+            (tr("Compilations Unreal", "Unreal builds"), tr(
+                "« Préviens-moi quand la compilation Unreal est finie. » Lit la fin du journal local UnrealBuildTool.",
+                "\"Notify me when the Unreal build is done.\" Reads the end of the local UnrealBuildTool log.",
+            )),
+            n.unreal,
+            off,
+            |n, v| n.unreal = v,
+        ))
+        .child(mcp_row(s, cx, "n-printer", (tr("Imprimante 3D", "3D printer"), tr(
+            "« Préviens-moi quand l’impression est finie. » Par le serveur MCP choisi.",
+            "\"Notify me when the print is done.\" Through the chosen MCP server.",
+        )), &n.printer_mcp, |n| &mut n.printer_mcp))
+        .child(mcp_row(s, cx, "n-mail", (tr("E-mails", "Email"), tr(
+            "« Préviens-moi quand je reçois un mail de Pierre. » Par le serveur MCP choisi.",
+            "\"Notify me when I get an email from Pierre.\" Through the chosen MCP server.",
+        )), &n.mail_mcp, |n| &mut n.mail_mcp))
+        .child(mcp_row(s, cx, "n-stripe", ("Stripe", tr(
+            "« Préviens-moi quand un paiement arrive sur Stripe. » Par le serveur MCP choisi.",
+            "\"Notify me when a Stripe payment arrives.\" Through the chosen MCP server.",
+        )), &n.stripe_mcp, |n| &mut n.stripe_mcp))
+}
+
+/// Surveillances : lecture de l'état en mémoire, sans I/O.
 /// Pause, Reprendre et Supprimer agissent tout de suite, sans « Appliquer ».
 fn watches(cx: &mut Context<Settings>) -> Div {
     use crate::inbox::watch::{self, Command};
@@ -157,10 +244,10 @@ fn watches(cx: &mut Context<Settings>) -> Div {
         cx.notify();
     };
     ui::section(
-        tr("Surveillances de fichiers", "File watches"),
+        tr("Surveillances", "Watches"),
         Some(tr(
-            "« Préviens-moi quand le fichier rapport.pdf arrive », ou « change ». Dossier de travail seulement ; seules les métadonnées du fichier sont lues. Créer ou reprendre exige les notifications activées.",
-            "\"Notify me when the file report.pdf arrives\", or \"changes\". Working folder only; only the file's metadata is read. Creating or resuming requires notifications on.",
+            "« Préviens-moi quand le fichier rapport.pdf arrive », ou « change ». Fichiers : dossier de travail, métadonnées seules. Autres sources : réglages ci-dessus. Créer ou reprendre exige les notifications activées.",
+            "\"Notify me when the file report.pdf arrives\", or \"changes\". Files: working folder, metadata only. Other sources: settings above. Creating or resuming requires notifications on.",
         )),
     )
         .when(list.is_empty(), |d| d.child(ui::help(tr("Aucune surveillance.", "No watches."))))
@@ -209,7 +296,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     // Les actions immédiates suivent les réglages appliqués, pas ceux en cours d'édition.
     let live = crate::config::get().notifications.enabled;
     div()
-        .child(ui::page_title("Notifications", tr("Missions · agenda · écoute à la demande", "Missions · calendar · listen on demand")))
+        .child(ui::page_title("Notifications", tr("Missions · agenda · surveillances · écoute à la demande", "Missions · calendar · watches · listen on demand")))
         .child(
             ui::section(tr("Fonctionnement", "How it works"), None).child(
                 div()
@@ -243,6 +330,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             off,
             |n, v| n.agenda = v,
         ))
+        .child(sources(s, cx))
         .child(switch_row(
             cx,
             "n-sound",
@@ -286,7 +374,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
 #[cfg(test)]
 mod tests {
     // Imports explicites : le glob `gpui::*` apporte un attribut `test` qui masque celui de std.
-    use super::{may_test_chime, night_locked, pause_action, state, visible, HOW, SHOWN};
+    use super::{may_test_chime, mcp_choices, night_locked, pause_action, state, visible, HOW, SHOWN};
     use crate::config::Notifications;
 
     #[test]
@@ -343,5 +431,16 @@ mod tests {
         for (p, s, v) in [(true, false, false), (false, true, false), (false, false, true)] {
             assert!(!may_test_chime(p, s, v));
         }
+    }
+
+    #[test]
+    fn mcp_choices_keep_only_a_stale_selection() {
+        let on = || vec!["bambu".to_string(), "gmail".to_string()];
+        assert_eq!(mcp_choices("", on()), (on(), false));
+        assert_eq!(mcp_choices("gmail", on()), (on(), false));
+        let (names, stale) = mcp_choices("ghost", on());
+        assert!(stale);
+        assert_eq!(names, ["bambu", "gmail", "ghost"]);
+        assert_eq!(mcp_choices("", vec![]), (vec![], false));
     }
 }

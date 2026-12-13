@@ -83,6 +83,12 @@ pub struct Notifications {
     /// L’ancienne clé `agenda` était précochée : elle ne vaut pas accord pour une lecture MCP.
     #[serde(rename = "agenda_opt_in")]
     pub agenda: bool,
+    /// Aucune lecture externe implicite. Un nom vide ne désigne jamais un MCP.
+    pub rain: bool,
+    pub unreal: bool,
+    pub printer_mcp: String,
+    pub mail_mcp: String,
+    pub stripe_mcp: String,
     /// Bip discret à l'arrivée d'une notification, joué localement.
     pub sound: bool,
     /// Bip aussi de 22 h à 8 h (jamais de voix, jamais en mode Ne pas
@@ -92,7 +98,10 @@ pub struct Notifications {
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { enabled: true, missions: true, agenda: false, sound: true, night_sound: false }
+        Self {
+            enabled: true, missions: true, agenda: false, sound: true, night_sound: false,
+            rain: false, unreal: false, printer_mcp: String::new(), mail_mcp: String::new(), stripe_mcp: String::new(),
+        }
     }
 }
 
@@ -730,7 +739,9 @@ mod tests {
 
     #[test]
     fn local_notifications_default_on_and_calendar_requires_opt_in() {
-        let local = Notifications { enabled: true, missions: true, agenda: false, sound: true, night_sound: false };
+        let local = Notifications::default();
+        assert!(local.enabled && local.missions && local.sound && !local.agenda && !local.night_sound);
+        assert!(!local.rain && !local.unreal && local.printer_mcp.is_empty() && local.mail_mcp.is_empty() && local.stripe_mcp.is_empty());
         assert_eq!(Config::parse("").unwrap().notifications, local);
         assert_eq!(Config::parse("[notifications]\nsound = false").unwrap().notifications,
             Notifications { sound: false, ..local.clone() });
@@ -742,6 +753,11 @@ mod tests {
         }
         let mut cfg = Config::parse("").unwrap();
         cfg.notifications.agenda = true;
+        let before = cfg.clone();
+        cfg.notifications.mail_mcp = "Inbox".into();
+        assert!(!cfg.same_protected_settings(&before));
+        cfg.notifications.unreal = true;
+        cfg.notifications.rain = true;
         let saved = toml::to_string(&cfg).unwrap();
         assert!(saved.contains("agenda_opt_in = true"));
         assert_eq!(Config::parse(&saved).unwrap(), cfg);

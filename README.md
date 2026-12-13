@@ -176,6 +176,11 @@ After an exchange, say **“Remember this method”**. The configured model rece
 |---|---|---|
 | Arrivée / Arrival | Préviens-moi quand le fichier rapport.pdf arrive. | Notify me when the file report.pdf arrives. |
 | Modification / Change | Préviens-moi quand le fichier rapport point pdf change. | Notify me when the file report dot pdf changes. |
+| Pluie / Rain | Préviens-moi quand il va pleuvoir à Lyon. | Notify me when it will rain in Lyon. |
+| Unreal | Préviens-moi quand la compilation Unreal est finie. | Notify me when the Unreal build is done. |
+| Impression 3D / 3D print | Préviens-moi quand l’impression est finie. | Notify me when the print is done. |
+| E-mail / Email | Préviens-moi quand je reçois un mail de Pierre. | Notify me when I get an email from Pierre. |
+| Stripe | Préviens-moi quand un paiement arrive sur Stripe. | Notify me when a Stripe payment arrives. |
 | Lister / List | Liste mes surveillances. | List my watches. |
 | Suspendre / Pause | Suspends la surveillance 1. | Pause watch 1. |
 | Reprendre / Resume | Reprends la surveillance 1. | Resume watch 1. |
@@ -202,6 +207,48 @@ Limits:
 - Changes made during a pause are ignored. If the working folder changes, the watch pauses; create a new one.
 - Pause and delete affect only the watch. The file is kept. An alert never starts an action.
 - Watches and their alerts are saved in `logs/notifications.json`, separate from history. The folder path is not stored, only a hash.
+
+### Autres sources / Other sources
+
+**FR.** Chaque source est désactivée par défaut. Dans **Réglages → Notifications**, activez les notifications, puis **Pluie** ou **Compilations Unreal**, ou choisissez explicitement un serveur MCP activé pour **Imprimante 3D**, **E-mails** ou **Stripe**. Cliquez sur **Appliquer**, puis dictez la demande. Ces alertes sont des surveillances : elles ne sont ni des missions ni des bilans de mission, et ne lancent aucune action.
+
+| Source | Lecture | Période | Alerte |
+|---|---|---|---|
+| Pluie | Open-Meteo, ville dictée | 10 min | pluie ou averse prévue dans l’heure, une fois par épisode |
+| Unreal | fin de `%LOCALAPPDATA%\UnrealBuildTool\Log.txt` | 5 s | nouvelle compilation réussie, échouée ou annulée |
+| Imprimante 3D | MCP | 15 s | passage d’une impression en cours à terminée |
+| E-mails | MCP, messages récents | 1 min | nouveau message de l’expéditeur exact (nom ou adresse) |
+| Stripe | MCP, paiements récents | 1 min | chaque nouveau `payment_intent` en `succeeded` |
+
+Outils MCP reconnus, sans paramètre obligatoire autre que `limit`, `limite` ou `maxResults`, et non annoncés en écriture :
+
+- Imprimante : `get_printer_status`, `get_print_status`, `bambu_get_printer_status`, `printer_status`. JSON : `gcode_state`, `print_status`, `state` ou `status`, à la racine ou sous `print` ou `printer`.
+- E-mails : `list_mail_headers`, `list_emails`, `list_messages`, `mail_lire`. JSON : tableau, ou `messages`, `emails`, `mails`, `value` ou `data` ; chaque ligne a `id` ou `message_id`, et `from` ou `sender` (`"Nom <adresse>"`, `{name, address}` ou `{emailAddress: {...}}`).
+- Stripe : `list_payment_intents`. JSON : `data` ou `payment_intents` ; `id` en `pi_…` et `status`.
+
+Le serveur doit autoriser l’outil et fournir du JSON (`structuredContent` ou texte, 256 Kio maximum). Les éventuels corps et objets des messages sont ignorés. La cible dictée, les coordonnées de la ville et des empreintes d’identifiants sont conservées dans `logs/notifications.json`, pas la réponse brute.
+
+Limites :
+
+- Le premier relevé est silencieux : une impression déjà finie, une compilation passée ou des messages et paiements existants ne sont pas signalés. Exception : une pluie déjà prévue dans l’heure est annoncée.
+- Une réponse illisible ou absente affiche « source indisponible », sans alerte. Elle ne réarme pas une alerte déjà donnée.
+- Les périodes sont nominales : une nouvelle surveillance est relue sous 5 s, mais réseau, serveur ou verrouillage de session peuvent retarder la lecture. Plusieurs changements entre deux lectures peuvent donner une seule alerte.
+- Une imprimante en échec ou annulée ne donne pas d’alerte. Pour les mails et Stripe, la limite demandée est de 20 éléments quand elle est prise en charge. Des événements sortis de la liste peuvent être manqués.
+- Couper une source, ou changer de serveur ou de configuration MCP, met la surveillance en pause. Réactivez la source d’origine pour reprendre, ou recréez la surveillance pour une autre source.
+- Ces sources ont été vérifiées sur des données fictives seulement, pas sur de vrais serveurs, comptes ou appareils.
+
+**EN.** Each source is off by default. In **Settings → Notifications**, turn notifications on, then **Rain** or **Unreal builds**, or explicitly choose an enabled MCP server for **3D printer**, **Email** or **Stripe**. Click **Apply**, then speak the request. These alerts come from watches: they are not missions or mission reports, and they never start an action.
+
+Periods: rain 10 min, Unreal 5 s, printer 15 s, email and Stripe 1 min. Rain uses Open-Meteo with the spoken city. Unreal reads the end of the local UnrealBuildTool log. Email matches the exact sender name or address. Stripe reports each new succeeded `payment_intent`. MCP tools and JSON formats are listed in the French part above.
+
+Limits:
+
+- The first check is silent: an already finished print, a past build, or existing emails and payments are not reported. Exception: rain already expected within the hour is announced.
+- An unreadable or missing reply shows “source unavailable”, without an alert.
+- Periods are nominal. A new watch is checked within 5 s, but network, server or session lock can delay it. Several changes between two checks can give one alert.
+- A failed or cancelled print gives no alert. Email and Stripe request up to 20 items where supported. Older events outside the returned list may be missed. The spoken target, city coordinates and hashed IDs are kept in `logs/notifications.json`, not raw responses.
+- Turning a source off, or changing its MCP server or settings, pauses the watch. Restore the original source to resume, or create a new watch for another source.
+- These sources were checked with test data only, not with real servers, accounts or devices.
 
 ## Mémoire et confidentialité / Memory and privacy
 

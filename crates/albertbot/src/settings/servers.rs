@@ -218,7 +218,7 @@ fn test(s: &mut Settings, name: String, cx: &mut Context<Settings>) {
     let job = tokio().spawn(async move {
         match mcp::probe(&cfg).await {
             // Le serveur est arrêté ici, dans le runtime, à la fin du bloc.
-            Ok((_server, tools)) => Ok(tools.into_iter().map(|(n, d, _)| (n, d)).collect()),
+            Ok((_server, tools)) => Ok(tools.into_iter().map(|(n, d, _, _)| (n, d)).collect()),
             Err(e) => Err(format!("{e:#}")),
         }
     });

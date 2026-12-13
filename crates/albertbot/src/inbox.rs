@@ -61,7 +61,7 @@ impl Alert {
     /// Données de lecture, pas de commande. Le numéro d'exécution désigne
     /// précisément le bilan entendu même si la mission a été reprise depuis.
     fn detail(&self, t: i64, lang: Language) -> String {
-        // Ne jamais injecter le nom du fichier dans les outils du modèle.
+        // Ne jamais injecter la cible (nom, ville, expéditeur) dans les outils du modèle.
         if self.key.starts_with("watch:") {
             return watch::reference(self, lang);
         }
@@ -115,6 +115,8 @@ struct Queue {
     visible: bool,
     #[serde(skip)]
     model: Weak<crate::llm::Client>,
+    #[serde(skip)]
+    readers: Weak<crate::tools::Registry>,
     /// Uniquement les clés de la dernière lecture terminée, dans l'ordre oral.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     heard: Vec<String>,
@@ -443,15 +445,19 @@ pub fn agenda_sync(known: &[String], complete: bool, due: Vec<(String, i64)>) {
     }
 }
 
-pub fn configure(cfg: &Notifications) {
+pub(crate) fn set_readers(readers: Option<&Arc<crate::tools::Registry>>) {
+    lock().readers = readers.map(Arc::downgrade).unwrap_or_default();
+}
+
+pub fn configure(full: &config::Config) {
+    let cfg = &full.notifications;
     let mut q = lock();
     q.visible = false;
     q.deferred = None;
     COUNT.store(0, Ordering::Relaxed);
     let reset = !cfg.enabled && q.paused_until != 0;
     if reset { q.paused_until = 0; }
-    let paused = !cfg.enabled && q.watches.iter().any(|w| !w.info.paused);
-    if paused { for w in &mut q.watches { w.info.paused = true; } }
+    let paused = watch::configure(&mut q, full);
     if q.clean(now(), cfg) || reset || paused { save(&q); }
     for a in &mut q.alerts { if a.kind == Kind::Agenda { a.confirmed = false; } }
     // Amorcer le cache une seule fois après restauration, jamais au moment

@@ -1,34 +1,77 @@
-//! Surveillances locales : uniquement les métadonnées des fichiers nommés.
+//! Surveillances indépendantes des missions. Les sources sont lues sans modèle.
 //! Une alerte et son état de référence partagent la sauvegarde atomique de la boîte.
+mod events;
+mod native;
 use super::{Alert, DAY, Kind, Queue, config, lock, now, path, save_to, tl};
 use crate::{i18n::{Language, tr}, storage, tr_fmt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, io, os::windows::fs::MetadataExt, path::{Path, PathBuf}, time::Duration};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Source { #[default] File, Rain, Unreal, Printer, Mail, Stripe }
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Status { Pending, #[default] Active, Unavailable }
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
-    Add { file: String, change: bool }, Pause(u64), Resume(u64), Remove(u64), List, Help,
+    Add { file: String, change: bool }, Track { source: Source, target: String },
+    Pause(u64), Resume(u64), Remove(u64), List, Help,
 }
 use Command::*;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Info {
     pub id: u64,
+    // Ancienne clé de la file 0.9 : nom du fichier, ville ou expéditeur dicté.
     pub file: String,
     pub change: bool,
     pub paused: bool,
+    #[serde(default)]
+    pub source: Source,
+    #[serde(default)]
+    pub status: Status,
+}
+
+impl Info {
+    pub(crate) fn description(&self) -> String {
+        let name = &self.file;
+        match self.source {
+            Source::File => format!("{name} · {}", if self.change { tr("modification", "change") } else { tr("arrivée", "arrival") }),
+            Source::Rain => tr_fmt!("Pluie dans l’heure · {name}", "Rain in the next hour · {name}"),
+            Source::Unreal => tr("Fin de compilation Unreal", "Unreal build completion").into(),
+            Source::Printer => tr("Fin d’impression 3D", "3D print completion").into(),
+            Source::Mail => tr_fmt!("E-mail de {name}", "Email from {name}"),
+            Source::Stripe => tr("Paiement Stripe réussi", "Successful Stripe payment").into(),
+        }
+    }
+
+    fn summary(&self) -> String {
+        let state = match (self.paused, self.status) {
+            (true, _) => tr(", en pause", ", paused"),
+            (_, Status::Pending) => tr(", première vérification en attente", ", first check pending"),
+            (_, Status::Unavailable) => tr(", source indisponible", ", source unavailable"),
+            _ => "",
+        };
+        tr_fmt!("Surveillance {} : {}{state}.", "Watch {}: {}{state}.", self.id, self.description())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Stamp { created: u64, written: u64, size: u64 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Watch {
     pub(super) info: Info,
     folder: [u8; 32],
     seen: Option<Stamp>,
     event: u64,
+    #[serde(default)]
+    cursor: events::Cursor,
+    // Invalide une observation en vol même si une pause est immédiatement annulée.
+    #[serde(skip)]
+    revision: u64,
 }
 
 fn work_dir() -> PathBuf {
@@ -75,19 +118,49 @@ pub(crate) fn snapshot() -> Vec<Info> {
 
 pub(super) fn reference(alert: &Alert, lang: Language) -> String {
     let id = alert.key.split(':').nth(1).and_then(|n| n.parse::<u64>().ok()).unwrap_or_default();
-    let event = if alert.key.contains(":change:") { tl(lang, "fichier modifié", "file changed") }
-                else { tl(lang, "fichier arrivé", "file arrived") };
+    let event = match alert.key.split(':').nth(2) {
+        Some("change") => tl(lang, "fichier modifié", "file changed"),
+        Some("rain") => tl(lang, "pluie prévue dans l’heure", "rain expected in the next hour"),
+        Some("unreal-ok") => tl(lang, "compilation Unreal réussie", "Unreal build succeeded"),
+        Some("unreal-fail") => tl(lang, "compilation Unreal échouée ou annulée", "Unreal build failed or was cancelled"),
+        Some("print") => tl(lang, "impression 3D terminée", "3D print finished"),
+        Some("mail") => tl(lang, "nouvel e-mail", "new email"),
+        Some("paid") => tl(lang, "paiement Stripe réussi", "Stripe payment succeeded"),
+        _ => tl(lang, "fichier arrivé", "file arrived"),
+    };
     format!("{} {id} : {event}", tl(lang, "Surveillance", "Watch"))
 }
 
 pub(super) fn label(alert: &Alert, lang: Language) -> String {
-    format!("{} · {}", reference(alert, lang), alert.message)
+    let text = reference(alert, lang);
+    if alert.message.is_empty() { text } else { format!("{text} · {}", alert.message) }
 }
 
 fn commit(q: &mut Queue, next: Queue, store: &Path) -> bool {
     if storage::check_erase_path(store).is_err() || !save_to(&next, store) { return false; }
     *q = next;
     true
+}
+
+fn forget(alerts: &mut Vec<Alert>, heard: &mut Vec<String>, id: u64) {
+    let prefix = format!("watch:{id}:");
+    alerts.retain(|a| !a.key.starts_with(&prefix));
+    heard.retain(|key| !key.starts_with(&prefix));
+}
+
+/// Une source coupée ou remplacée ne redémarre jamais une ancienne surveillance.
+pub(super) fn configure(q: &mut Queue, cfg: &config::Config) -> bool {
+    let mut changed = false;
+    for w in &mut q.watches {
+        let revoked = w.info.source != Source::File && !events::permitted(w, cfg);
+        if !w.info.paused && (!cfg.notifications.enabled || revoked) {
+            w.info.paused = true;
+            w.revision = w.revision.wrapping_add(1);
+            forget(&mut q.alerts, &mut q.heard, w.info.id);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub(crate) fn apply(cmd: Command) -> String {
@@ -99,59 +172,75 @@ pub(crate) fn apply(cmd: Command) -> String {
 }
 
 fn update(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &Path) -> String {
-    if !enabled && matches!(cmd, Add { .. } | Resume(_)) {
-        return tr("Active les notifications avant de surveiller un fichier.", "Enable notifications before watching a file.").into();
+    if !enabled && matches!(cmd, Add { .. } | Track { .. } | Resume(_)) {
+        return tr("Active les notifications avant de créer ou reprendre une surveillance.",
+                  "Enable notifications before creating or resuming a watch.").into();
     }
     let invalid = tr("Donne un nom de fichier simple du dossier de travail, sans chemin.",
                      "Give a file name in the working folder, not a path.");
     let mut next = q.clone();
     let answer = match cmd {
-        Help => return tr("Je surveille les fichiers du dossier de travail. Dis : préviens-moi quand le fichier rapport point pdf arrive.",
-                          "I can watch files in the working folder. Say: notify me when the file report dot pdf arrives.").into(),
+        Help => return tr("Je peux surveiller un fichier, la pluie dans une ville, Unreal, une impression 3D, un e-mail ou Stripe. Choisis les sources dans Réglages, Notifications.",
+                          "I can watch a file, rain in a city, Unreal, a 3D print, email or Stripe. Choose sources in Settings, Notifications.").into(),
         List => {
             if q.watches.is_empty() { return tr("Aucune surveillance.", "No watches.").into(); }
-            return q.watches.iter().map(|w| {
-                let i = &w.info;
-                let condition = if i.change { tr("modification", "change") } else { tr("arrivée", "arrival") };
-                let pause = if i.paused { tr(", en pause", ", paused") } else { "" };
-                format!("{} : {}, {condition}{pause}.", i.id, i.file)
-            }).collect::<Vec<_>>().join(" ");
+            return q.watches.iter().map(|w| w.info.summary()).collect::<Vec<_>>().join(" ");
         }
-        Add { file, change } => {
-            if let Some(w) = q.watches.iter().find(|w| w.folder == identity(dir) && w.info.change == change
-                    && w.info.file.to_lowercase() == file.to_lowercase()) {
-                return tr_fmt!("La surveillance {} existe déjà.", "Watch {} already exists.", w.info.id);
+        Add { .. } | Track { .. } => {
+            let Some(id) = q.last_watch_id.checked_add(1) else { return invalid.into() };
+            let mut w = Watch::default();
+            match cmd {
+                Add { file, change } => {
+                    w.folder = identity(dir);
+                    w.info = Info { id, file, change, ..Default::default() };
+                }
+                Track { source, target } => {
+                    w.info = Info { id, source, file: target, status: Status::Pending, ..Default::default() };
+                    if let Err(message) = events::prepare(&mut w, q, false) { return message.into(); }
+                }
+                _ => unreachable!(),
+            }
+            let i = &w.info;
+            if let Some(old) = q.watches.iter().find(|old| old.folder == w.folder && old.info.source == i.source
+                    && old.info.change == i.change && old.info.file.to_lowercase() == i.file.to_lowercase()) {
+                return tr_fmt!("Cette surveillance existe déjà. {}", "This watch already exists. {}", old.info.summary());
             }
             if q.watches.len() >= 16 { return tr("Limite de 16 surveillances.", "Limit of 16 watches.").into(); }
-            let Ok(seen) = sample(dir, &file) else { return invalid.into() };
-            let Some(id) = q.last_watch_id.checked_add(1) else { return invalid.into() };
+            if i.source == Source::File {
+                let Ok(seen) = sample(dir, &i.file) else { return invalid.into() };
+                w.seen = seen;
+            }
+            let reply = if !i.change && w.seen.is_some() {
+                tr_fmt!("{} est déjà là. Surveillance {id} : prochaine arrivée.", "{} is already here. Watch {id}: next arrival.", i.file)
+            } else { i.summary() };
             next.last_watch_id = id;
-            next.watches.push(Watch { info: Info { id, file: file.clone(), change, paused: false }, folder: identity(dir), seen, event: 0 });
-            if change { tr_fmt!("Surveillance {id} : modifications de {file}.", "Watch {id}: changes to {file}.") }
-            else if seen.is_some() { tr_fmt!("{file} est déjà là. Surveillance {id} : prochaine arrivée.", "{file} is already here. Watch {id}: next arrival.") }
-            else { tr_fmt!("Surveillance {id} : arrivée de {file}.", "Watch {id}: arrival of {file}.") }
+            next.watches.push(w);
+            reply
         }
         Pause(id) | Resume(id) | Remove(id) => {
             let Some(w) = next.watches.iter_mut().find(|w| w.info.id == id) else {
                 return tr_fmt!("Surveillance {id} inconnue.", "Unknown watch {id}.");
             };
+            w.revision = w.revision.wrapping_add(1);
             if cmd == Resume(id) {
-                if w.folder != identity(dir) { return tr("Le dossier de travail a changé. Recrée la surveillance.", "Working folder changed. Create a new watch.").into(); }
                 if !w.info.paused { return tr_fmt!("Surveillance {id} déjà active.", "Watch {id} already active."); }
-                let Ok(seen) = sample(dir, &w.info.file) else { return invalid.into() };
-                w.seen = seen; // Ne pas rattraper les changements survenus pendant cette pause.
+                if w.info.source == Source::File {
+                    if w.folder != identity(dir) { return tr("Le dossier de travail a changé. Recrée la surveillance.", "Working folder changed. Create a new watch.").into(); }
+                    let Ok(seen) = sample(dir, &w.info.file) else { return invalid.into() };
+                    w.seen = seen;
+                } else if let Err(message) = events::prepare(w, q, true) { return message.into(); }
                 w.info.paused = false;
                 tr_fmt!("Surveillance {id} reprise.", "Watch {id} resumed.")
             } else {
-                let prefix = format!("watch:{id}:");
-                next.alerts.retain(|a| !a.key.starts_with(&prefix));
-                next.heard.retain(|key| !key.starts_with(&prefix));
+                forget(&mut next.alerts, &mut next.heard, id);
                 if cmd == Pause(id) {
                     w.info.paused = true;
                     tr_fmt!("Surveillance {id} en pause.", "Watch {id} paused.")
                 } else {
+                    let file = w.info.source == Source::File;
                     next.watches.retain(|w| w.info.id != id);
-                    tr_fmt!("Surveillance {id} supprimée. Fichier conservé.", "Watch {id} removed. File kept.")
+                    if file { tr_fmt!("Surveillance {id} supprimée. Fichier conservé.", "Watch {id} removed. File kept.") }
+                    else { tr_fmt!("Surveillance {id} supprimée.", "Watch {id} removed.") }
                 }
             }
         }
@@ -163,7 +252,7 @@ fn update(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &Path) 
 fn scan(previous: &[Watch], dir: &Path) -> Vec<Watch> {
     let folder = identity(dir);
     let mut next = previous.to_vec();
-    for w in next.iter_mut().filter(|w| !w.info.paused) {
+    for w in next.iter_mut().filter(|w| w.info.source == Source::File && !w.info.paused) {
         if folder != w.folder { w.info.paused = true; continue; }
         let Ok(current) = sample(dir, &w.info.file) else { w.info.paused = true; continue };
         let fire = match (w.seen, current) {
@@ -198,7 +287,7 @@ fn poll() {
     let dir = work_dir();
     let previous = {
         let q = lock();
-        if q.write_blocked || q.paused_until > now() || q.watches.iter().all(|w| w.info.paused) { return; }
+        if q.write_blocked || q.paused_until > now() || q.watches.iter().all(|w| w.info.source != Source::File || w.info.paused) { return; }
         q.watches.clone()
     };
     if !config::get().notifications.enabled || !crate::hud::session_unlocked() { return; }
@@ -211,9 +300,13 @@ fn poll() {
 }
 
 pub(crate) async fn run() {
+    tokio::join!(files(), events::run());
+}
+
+async fn files() {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if !lock().watches.is_empty() && config::get().notifications.enabled {
+        if lock().watches.iter().any(|w| w.info.source == Source::File && !w.info.paused) && config::get().notifications.enabled {
             let _ = tokio::task::spawn_blocking(poll).await;
         }
     }
@@ -224,7 +317,7 @@ mod tests {
     use super::*;
     use crate::inbox::{load_queue, summary, sound_policy, Sound};
 
-    fn sandbox(test: impl FnOnce(&Path, &Path)) {
+    pub(super) fn sandbox(test: impl FnOnce(&Path, &Path)) {
         let dir = std::env::temp_dir().join(format!("ab-watch-{}-{}", std::process::id(), Utc::now().timestamp_micros()));
         fs::create_dir_all(&dir).unwrap();
         test(&dir, &dir.join("notifications.json"));

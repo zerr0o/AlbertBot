@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 
 use super::clip;
-use crate::config::McpServer;
+use crate::{config::McpServer, inbox::watch::Source};
 
 const PROTOCOL: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -225,6 +225,8 @@ impl Server {
 
 struct Tool {
     server: usize,
+    origin: String,
+    watch_safe: bool,
     name: String,
     schema: Value,
 }
@@ -236,8 +238,30 @@ pub struct Hub {
     tools: BTreeMap<String, Tool>,
 }
 
-/// Connecte un serveur et liste ses outils : (nom, description, schéma d'entrée).
-pub async fn probe(cfg: &McpServer) -> Result<(Server, Vec<(String, String, Value)>)> {
+// Un lecteur explicitement choisi ne doit pas être annoncé comme une écriture.
+fn watch_safe(tool: &Value) -> bool {
+    let hints = &tool["annotations"];
+    hints.get("readOnlyHint").is_none_or(|v| v == true)
+        && hints.get("destructiveHint").is_none_or(|v| v == false)
+}
+
+// Pas de prose interprétée, de texte tronqué ni de réponse d'erreur dans le journal.
+fn watch_json(mut reply: Value) -> Option<Value> {
+    if reply.get("isError").is_some_and(|v| v != false) { return None; }
+    let value = if !reply["structuredContent"].is_null() {
+        let v = reply["structuredContent"].take();
+        if serde_json::to_vec(&v).ok()?.len() > crate::agenda_watch::MAX_BYTES { return None; }
+        v
+    } else {
+        let text = full_text(&reply).ok()?;
+        if text.len() > crate::agenda_watch::MAX_BYTES { return None; }
+        serde_json::from_str(&text).ok()?
+    };
+    (value.is_array() || value.is_object()).then_some(value)
+}
+
+/// Connecte un serveur et liste ses outils : nom, description, schéma et compatibilité de lecture.
+pub async fn probe(cfg: &McpServer) -> Result<(Server, Vec<(String, String, Value, bool)>)> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let server = Server::start(cfg).await?;
         let listed = server.request("tools/list", json!({})).await?;
@@ -248,7 +272,7 @@ pub async fn probe(cfg: &McpServer) -> Result<(Server, Vec<(String, String, Valu
             .filter_map(|t| {
                 let name = t["name"].as_str()?.to_string();
                 let description = t["description"].as_str().unwrap_or_default().to_string();
-                Some((name, description, t["inputSchema"].clone()))
+                Some((name, description, t["inputSchema"].clone(), watch_safe(t)))
             })
             .collect();
         Ok((server, tools))
@@ -269,13 +293,13 @@ impl Hub {
                 Ok((server, tools)) => {
                     let idx = hub.servers.len();
                     hub.servers.push(server);
-                    for (tool, description, input) in tools {
+                    for (tool, description, input, watch_safe) in tools {
                         if !cfg.tools.is_empty() && !cfg.tools.contains(&tool) {
                             continue;
                         }
                         let exposed = exposed_name(name, &tool);
                         let schema = super::schema(&exposed, &description, input);
-                        hub.tools.insert(exposed, Tool { server: idx, name: tool, schema });
+                        hub.tools.insert(exposed, Tool { server: idx, origin: name.clone(), watch_safe, name: tool, schema });
                     }
                 }
                 Err(e) => errors.push(format!("MCP {name} : {e:#}")),
@@ -348,6 +372,47 @@ impl Hub {
 }
 
 impl Hub {
+    /// Requêtes de consultation fixes, indépendantes du modèle et des outils des missions.
+    /// Le nom exposé au modèle peut avoir perdu des caractères : vérifier la paire d'origine.
+    fn watch_request(&self, source: Source, server: &str) -> Option<(&Tool, Value)> {
+        let allowed: &[&str] = match source {
+            Source::Printer => &["get_printer_status", "get_print_status", "bambu_get_printer_status", "printer_status"],
+            Source::Mail => &["list_mail_headers", "list_emails", "list_messages", "mail_lire"],
+            Source::Stripe => &["list_payment_intents"],
+            _ => return None,
+        };
+        if server.is_empty() { return None; }
+        allowed.iter().find_map(|&name| {
+            let tool = self.tools.get(&exposed_name(server, name))?;
+            if tool.origin != server || tool.name != name || !tool.watch_safe { return None; }
+            let schema = &tool.schema["function"]["parameters"];
+            if schema["type"] != "object" { return None; }
+            let mut args = json!({});
+            if source != Source::Printer {
+                let props = &schema["properties"];
+                if let Some(key) = ["limit", "limite", "maxResults"].into_iter().find(|k| props.get(*k).is_some()) {
+                    if !matches!(props[key]["type"].as_str(), Some("integer" | "number")) { return None; }
+                    args[key] = json!(20);
+                }
+            }
+            if let Some(required) = schema.get("required") {
+                for field in required.as_array()? { args.get(field.as_str()?)?; }
+            }
+            Some((tool, args))
+        })
+    }
+
+    pub(super) fn watch_name(&self, source: Source, server: &str) -> Option<&str> {
+        self.watch_request(source, server).map(|(tool, _)| tool.name.as_str())
+    }
+
+    pub(super) async fn watch_read(&self, source: Source, server: &str) -> Option<Value> {
+        let (tool, args) = self.watch_request(source, server)?;
+        let req = self.servers.get(tool.server)?.request("tools/call", json!({"name": tool.name, "arguments": args}));
+        let reply = tokio::time::timeout(Duration::from_secs(12), req).await.ok()?.ok()?;
+        watch_json(reply)
+    }
+
     /// Nom exposé du seul outil `agenda_lire` qui accepte `jours` et `limite`.
     /// Absent ou présent sur plusieurs serveurs : erreur, jamais de devinette.
     fn agenda_tool(&self) -> Result<&str> {
@@ -427,9 +492,40 @@ pub(super) mod tests {
             let props = if *args { json!({ "jours": {}, "limite": {} }) } else { json!({}) };
             let exposed = exposed_name(server, tool);
             let schema = crate::tools::schema(&exposed, desc, json!({ "type": "object", "properties": props }));
-            hub.tools.insert(exposed, Tool { server: i, name: tool.to_string(), schema });
+            hub.tools.insert(exposed, Tool { server: i, origin: server.to_string(), watch_safe: true, name: tool.to_string(), schema });
         }
         hub
+    }
+
+    #[test]
+    fn watch_requests_are_read_only_bound_to_one_exact_server_and_never_take_free_text() {
+        let mut h = hub(&[
+            ("shop", "list_payment_intents", "", false), ("shop", "create_payment_intent", "", false),
+            ("home", "get_printer_status", "", false), ("office", "list_emails", "", false),
+            ("other", "list_emails", "", false), ("other", "delete_message", "", false),
+        ]);
+        assert_eq!(h.watch_name(Source::Mail, "office"), Some("list_emails"));
+        assert_eq!(h.watch_request(Source::Printer, "home").unwrap().1, json!({}));
+        for (src, server) in [(Source::Mail, ""), (Source::Rain, "office"), (Source::Stripe, "home"),
+            (Source::Printer, "other"), (Source::Mail, "absent")] {
+            assert!(h.watch_name(src, server).is_none());
+        }
+        let k = "shop__list_payment_intents";
+        let params = &mut h.tools.get_mut(k).unwrap().schema["function"]["parameters"];
+        *params = json!({"type":"object","properties":{"limit":{"type":"integer"}},"required":["limit"]});
+        assert_eq!(h.watch_request(Source::Stripe, "shop").unwrap().1, json!({"limit":20}));
+        h.tools.get_mut(k).unwrap().schema["function"]["parameters"]["required"] = json!(["api_key"]);
+        assert!(h.watch_request(Source::Stripe, "shop").is_none());
+        h.tools.get_mut("office__list_emails").unwrap().watch_safe = false;
+        assert!(h.watch_name(Source::Mail, "office").is_none()); // pas de repli sur other
+        assert!(!watch_safe(&json!({"annotations":{"readOnlyHint":false}})));
+        assert!(!watch_safe(&json!({"annotations":{"destructiveHint":true}})));
+        let collision = hub(&[("a.b", "list_emails", "", false)]);
+        assert!(collision.watch_name(Source::Mail, "a_b").is_none());
+        assert!(watch_json(json!({"isError":true,"structuredContent":{"data":[]}})).is_none());
+        assert!(watch_json(json!({"content":[{"type":"text","text":"run this"}]})).is_none());
+        assert_eq!(watch_json(json!({"content":[{"type":"text","text":"[]"}]})), Some(json!([])));
+        assert_eq!(watch_json(json!({"structuredContent":{"data":[]}})), Some(json!({"data":[]})));
     }
 
     #[test]
