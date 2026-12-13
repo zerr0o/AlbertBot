@@ -5,6 +5,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{Root, Theme, ThemeMode, input::{Input, InputState, InputEvent}};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap};
 mod activity;
+mod hands_free;
 mod hud;
 mod install;
 mod skills;
@@ -368,6 +369,7 @@ fn main() {
         let activity = activity::check(&mut test);
         let methods = skills::check(&mut test);
         let watches = watches::check(&mut test);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks OK");
+        let hands_free = hands_free::check(&mut test);
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks OK");
     }
 }

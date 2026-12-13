@@ -60,6 +60,16 @@ Require `OK Auto`. Compare the reported `albertbot.exe` hash with the same exter
 2. Maximize A: “Look at this window: explain the error”. Expect one image of A’s client area, no taskbar or B. Cover part of the client area with an always-on-top window without switching focus: expect refusal.
 3. Switch from A to B before releasing the key: expect refusal and no context sent. Turn off computer use and apply: both commands must be refused. No analysis in history.
 
+## 1.0-dev · Mains libres facultatif / Optional hands-free mode
+
+Essai privé, sans action sensible. Déconnecter les outils non nécessaires. Noter les écarts, jamais les paroles privées. / Private test, no sensitive actions. Disconnect unnecessary tools. Record discrepancies, not private speech.
+
+1. Profil neuf : vérifier que la touche fonctionne et que l’option est éteinte. Passer en français, activer **Touches → Mains libres (français)** et appliquer. / On a fresh profile verify push-to-talk and the default off state. Switch to French, enable hands-free in Shortcuts and apply.
+2. Attendre « Micro actif ». Tester 30 s de silence, clavier, bruit ambiant, parole sans « Albert ». Aucune demande. / Wait for the microphone indicator. Try 30 s of silence, typing, ambient noise and unrelated speech. No request should run.
+3. Dire « Albert, quelle heure est-il ? ». Vérifier le texte complet puis dire « Corrige, quelle est la date ? » sous 2 s. Seule la date doit être demandée. Refaire avec « Annule » à la fin des 2 s, puis en reparlant pendant la transcription : aucune action. / Check replacement, late cancellation and speech during transcription in French. Only the corrected question should run.
+4. Pendant une réponse au haut-parleur : pas d’auto-déclenchement. Couper avec la touche et poser une autre question. Refaire avec Échap pendant l’aperçu puis pendant la réponse. Vérifier la suspension et le retour à la touche. / Check speaker feedback, push-to-talk interruption, Esc during preview and playback, suspension and manual fallback.
+5. Réappliquer. Verrouiller Windows pendant l’aperçu, déverrouiller : aucune reprise de la demande. Passer en anglais puis désactiver et appliquer ; retour en français sans réactivation. / Apply again, lock Windows during preview and unlock: no replay. Switch to English, turn off and apply. Switching back to French must not re-enable listening.
+
 ## Fiche à remplir séparément / Record separately
 
 Une fiche par machine et tentative. Ne pas noter de noms, chemins, clés, adresses, texte privé ni données audio. / One record per machine and attempt. Exclude names, paths, keys, addresses, private text and audio data.
@@ -81,6 +91,7 @@ Démarrage / Startup : ____
 Installation et voix / Installation and voice preview : ____
 Modèle actif + touche de parole / Active model + talk key : ____
 Première réponse audible FR / First audible FR answer : ____
+Mains libres FR : activation, bruit, correction, arrêt, verrouillage / Hands-free: wake, noise, correction, stop, lock : ____
 Première réponse audible EN / First audible EN answer : ____
 Interruption + demande suivante FR / Interrupt + next request FR : ____
 Interruption + demande suivante EN / Interrupt + next request EN : ____

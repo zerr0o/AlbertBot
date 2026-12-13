@@ -3,7 +3,7 @@ use super::pages::{num, number};
 use super::ui::{self, c, Kind};
 use super::{field, line, Page, Settings};
 use crate::keys;
-use crate::i18n::tr;
+use crate::i18n::{tr, Language};
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
@@ -138,6 +138,32 @@ fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictatio
     ui::section(title, None).child(div().flex().flex_col().children(rows)).child(div().pt(px(8.)).flex().child(action))
 }
 
+/// Mains libres : écoute locale de « Albert, … », en français seulement. Pris en compte par Appliquer.
+/// En anglais, l'interrupteur reste utilisable pour désactiver, jamais pour activer.
+fn hands_free(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    let on = s.cfg.audio.hands_free;
+    let french = s.cfg.language == Language::Fr;
+    let about = if french {
+        tr(
+            "Au repos, bandeau vert : dites « Albert, … » en une phrase. Vous avez 2 s pour dire « Corrige, … » ou « Annule », sinon la demande part avec les droits de l'agent. Toute voix peut en déclencher une. Analyse locale. Échap suspend le mode jusqu'à Appliquer ou relance. Confirmations : touche seulement.",
+            "At rest, green banner: say « Albert, … » in one sentence. You have 2 s to say « Corrige, … » or « Annule », otherwise the request runs with the agent's rights. Any voice can trigger one. Local analysis. Esc suspends the mode until Apply or restart. Confirmations: key only.",
+        )
+    } else {
+        tr(
+            "Inactif en anglais : passez l'interface en français pour l'utiliser. Vous pouvez le désactiver ici.",
+            "Inactive in English: switch the interface to French to use it. You can turn it off here.",
+        )
+    };
+    ui::setting_row(
+        tr("Mains libres (français)", "Hands-free (French only)"),
+        about,
+        ui::toggle("hands-free", on, !french && !on, cx.listener(|this, checked: &bool, _, cx| {
+            this.cfg.audio.hands_free = *checked;
+            cx.notify();
+        })),
+    )
+}
+
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     div()
         .child(ui::page_title(tr("Touches", "Shortcuts"), tr("Mode agent · mode dictée", "Agent mode · dictation mode")))
@@ -192,6 +218,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 cx.notify();
             })),
         ))
+        .child(hands_free(s, cx))
 }
 
 #[cfg(test)]

@@ -230,6 +230,13 @@ impl Voice {
         self.queue.lock().expect("file de lecture").chunks.iter().any(|(id, _)| *id != CUE)
     }
 
+    /// Écarter la sortie d'Albert et sa réverbération avant toute écoute sans touche.
+    pub(crate) fn quiet_for_listening(&self) -> bool {
+        if self.faults.failed() || self.synthesizing() || !matches!(self.preview_status(), Ok(None)) { return false; }
+        let queue = self.queue.lock().expect("file de lecture");
+        queue.chunks.is_empty() && queue.last_output.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(650))
+    }
+
     /// La voix locale reçoit des phrases courtes ; l'API garde une seule requête.
     pub(crate) fn say_reading(&self, text: &str) {
         if self.faults.failed() { return; }

@@ -1,0 +1,89 @@
+//! Vraie option « Mains libres » de la page Touches, sur un brouillon factice.
+//! Ni configuration, ni micro, ni reconnaissance : seul l'interrupteur du brouillon change.
+use super::{begin_frame, frame, painted, theme::*, tr, ui, Language};
+use gpui::{prelude::*, *};
+use std::cell::Cell;
+
+thread_local! {
+    /// Texte et contrôle de la ligne, relevés au préaffichage.
+    static ROW: Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>> = Cell::new(None);
+}
+
+pub struct Audio { pub hands_free: bool }
+pub struct Cfg { pub language: Language, pub audio: Audio }
+pub struct Settings { cfg: Cfg }
+include!("keys_view.rs");
+impl Render for Settings {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(hands_free(self, cx).on_children_prepainted(|b, _, _| ROW.set(Some((b[0], b[1])))))
+    }
+}
+
+type Texts = Vec<(String, Bounds<Pixels>)>;
+fn observe(cx: &mut VisualTestContext, view: &Entity<Settings>) -> (Vec<(f32, f32, char)>, Texts) {
+    begin_frame();
+    Window::test_text(true);
+    view.update_in(cx, |_, _, cx| cx.notify());
+    cx.run_until_parked();
+    let scene = frame();
+    (scene, Window::test_text(false))
+}
+
+/// Aide sur plusieurs lignes : tous les signes, dans l'ordre, sans débordement.
+fn readable(scene: &[(f32, f32, char)], b: Bounds<Pixels>, text: &str, right: Pixels) {
+    assert!(b.size.width > px(0.) && b.left() >= px(0.) && b.right() <= right, "overflow {text:?}: {b:?}");
+    let mut glyphs: Vec<_> = scene.iter().filter(|(x, y, c)| !c.is_whitespace() && b.contains(&point(px(*x), px(*y)))).collect();
+    glyphs.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+    assert!(glyphs.iter().map(|g| g.2).eq(text.chars().filter(|c| !c.is_whitespace())), "clipped help {text:?}: {b:?}");
+}
+
+/// Clic au centre du contrôle préaffiché ; rend l'état du brouillon.
+fn click(cx: &mut VisualTestContext, view: &Entity<Settings>) -> bool {
+    let at = ROW.get().unwrap().1.center();
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let on = cx.update(|_, cx| view.read(cx).cfg.audio.hands_free);
+    observe(cx, view);
+    on
+}
+
+pub fn check(test: &mut TestAppContext) -> usize {
+    let cfg = Cfg { language: Language::Fr, audio: Audio { hands_free: false } };
+    let (view, cx) = test.add_window_view(|_, _| Settings { cfg });
+    let title = tr("Mains libres (français)", "Hands-free (French only)");
+    let mut clicks = 0;
+    for width in [760., 520.] {
+        cx.simulate_resize(size(px(width), px(600.)));
+        for lang in [Language::Fr, Language::En] {
+            view.update_in(cx, |v, _, _| { v.cfg.language = lang; v.cfg.audio.hands_free = false; });
+            let (scene, texts) = observe(cx, &view);
+            let (text, control) = ROW.get().unwrap();
+            assert!(control.left() >= text.right() && control.right() <= px(width), "switch outside row: {control:?}");
+            let hits: Vec<_> = texts.iter().filter(|(t, _)| t == title).collect();
+            assert!(hits.len() == 1 && painted(&scene, hits[0].1, title), "unreadable title");
+            let help: Vec<_> = texts.iter().filter(|(t, b)| t != title && text.contains(&b.center())).collect();
+            assert_eq!(help.len(), 1, "expected one help text");
+            let (about, b) = help[0];
+            readable(&scene, *b, about, control.left());
+            if lang == Language::Fr {
+                for word in ["« Albert, … »", "2 s", "« Corrige, … »", "« Annule »", tr("droits de l'agent", "agent's rights"),
+                    tr("Toute voix", "Any voice"), tr("Analyse locale", "Local analysis"), tr("Échap", "Esc"), tr("Appliquer", "Apply"), tr("touche", "key")] {
+                    assert!(about.contains(word), "help lacks {word:?}");
+                }
+                // Français : activer puis désactiver le brouillon.
+                assert!(click(cx, &view) && !click(cx, &view), "French switch must follow clicks");
+            } else {
+                assert!(about.contains(tr("anglais", "English")), "help lacks the English limit");
+                // Anglais : jamais activer, toujours pouvoir désactiver.
+                assert!(!click(cx, &view), "English switch must stay off");
+                view.update_in(cx, |v, _, _| v.cfg.audio.hands_free = true);
+                observe(cx, &view);
+                assert!(!click(cx, &view) && !click(cx, &view), "English switch must only turn off");
+            }
+            clicks += 3 - (lang == Language::Fr) as usize;
+        }
+    }
+    clicks
+}

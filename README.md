@@ -250,6 +250,16 @@ Limits:
 - Turning a source off, or changing its MCP server or settings, pauses the watch. Restore the original source to resume, or create a new watch for another source.
 - These sources were checked with test data only, not with real servers, accounts or devices.
 
+## Mains libres en français / French hands-free mode · 1.0-dev
+
+**FR.** Facultatif, désactivé par défaut. Choisissez Français puis **Réglages → Touches → Mains libres (français) → Appliquer**. Quand le bandeau vert indique « Micro actif », dites en une phrase **« Albert, quelle heure est-il ? »**. Après environ 650 ms de silence, Albert transcrit la phrase localement. Si vous reparlez pendant cette transcription, la demande est annulée. Attendez l’aperçu avant de corriger. Vous avez 2 secondes pour commencer **« Corrige, quelle est la date ? »** (remplacement complet) ou **« Annule »**. Sinon, le texte affiché part comme une demande normale. Attendez le retour de « Micro actif » pour une nouvelle demande.
+
+- **Échap** coupe le tour et suspend le mode jusqu’à **Appliquer** ou au prochain lancement. Pour un arrêt durable, décochez l’option puis appliquez. La touche de parole reste prioritaire, notamment pour interrompre Albert ou répondre à une confirmation. « Regarde ça » nécessite la touche et une fenêtre ciblée.
+- Au repos, le moteur local transcrit les phrases détectées pour reconnaître « Albert » en premier mot. Ce n’est **pas une reconnaissance du locuteur** : toute voix ou lecture audio audible peut déclencher une demande avec vos droits habituels, y compris PowerShell et les MCP activés. Utilisez ce mode dans un lieu privé. Les phrases écartées ne sont pas envoyées au modèle ni enregistrées dans l’historique ; la demande finale suit vos réglages habituels.
+- Pas d’écoute mains libres pendant la réponse d’Albert, la dictée ou une confirmation. Un bandeau masqué, une session verrouillée ou une perte du micro interrompent le traitement. Pour une demande longue (plus de 12 s ou 96 caractères), utilisez la touche.
+
+**EN.** Off by default. Switch to French, select **Réglages → Touches → Mains libres (français)** and apply. Say “Albert, quelle heure est-il ?” when the green microphone indicator is visible. Speaking during local transcription cancels the pending request. You have 2 seconds after the preview to begin “Corrige, …” (replace) or “Annule” (cancel). Otherwise the displayed request runs with normal agent permissions. Speech recognition is local but **any audible voice** can trigger a request. Discarded phrases do not reach the model or history. Use the talk key for interruptions and confirmations. Esc suspends listening until Apply or restart. Switch off and apply to disable permanently. Hands-free listening is inactive in English.
+
 ## Mémoire et confidentialité / Memory and privacy
 
 **Français.** Dans **Réglages → Journal**, choisissez ce qui reste sur le PC, puis cliquez sur **Appliquer**. Par défaut, **Conserver l’historique** est activé, y compris pour une configuration sans ce réglage ; les captures restent désactivées. Une valeur `keep_history = false` déjà enregistrée est respectée. Désactiver ne supprime pas les anciens fichiers. Changer de mode réinitialise la conversation en mémoire. Sans conservation, une mission ne peut être reprise que tant qu’AlbertBot reste ouvert.

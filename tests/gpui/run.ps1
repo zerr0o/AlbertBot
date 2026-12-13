@@ -155,6 +155,9 @@ function Prepare-Form {
     $watches = $watches.Replace('crate::inbox::watch::', 'inbox::watch::')
     Save-Probe 'watches_view.rs' $watches
     Save-Probe 'watches.rs' (Read-Source (Join-Path $PSScriptRoot 'watches.rs'))
+    # Vraie option « Mains libres » de la page Touches, brouillon factice dans hands_free.rs.
+    Save-Probe 'keys_view.rs' (Slice (Read-Source (Join-Path $src 'settings/keys.rs')) '/// Mains libres' 'pub fn render(')
+    Save-Probe 'hands_free.rs' (Read-Source (Join-Path $PSScriptRoot 'hands_free.rs'))
     Save-Probe 'samples.rs' ("fn failure() -> (u32, &'static str) { $failure }`n" +
         "fn mission() -> Div { div().flex().items_center().h(px(ROW_H))$badge }")
     Save-Probe 'main.rs' (Read-Source (Join-Path $PSScriptRoot 'main.rs'))

@@ -55,6 +55,8 @@ pub struct Playback {
     pub(crate) faults: StreamFaults,
     pub(crate) chunks: VecDeque<(u64, VecDeque<f32>)>,
     pub(crate) timing: SpeechTiming,
+    // Y compris bips et aperçus, même s'ils tiennent entre deux ticks.
+    pub(crate) last_output: Option<Instant>,
 }
 
 pub type PlaybackQueue = Arc<Mutex<Playback>>;
@@ -72,6 +74,7 @@ impl Playback {
     /// Exclure les bips, les aperçus et les silences en tête de phrase.
     fn render(&mut self, data: &mut [f32], channels: usize) {
         if self.faults.failed() { data.fill(0.); return; }
+        if !self.chunks.is_empty() { self.last_output = Some(Instant::now()); }
         for frame in data.chunks_mut(channels) {
             let sample = loop {
                 let Some((id, samples)) = self.chunks.front_mut() else { break 0.0 };
@@ -96,6 +99,8 @@ pub struct AudioState {
     pub preroll: VecDeque<f32>,
     pub capture: Vec<f32>,
     pub preroll_cap: usize,
+    /// Tampon court, armé uniquement pendant une écoute mains libres affichée.
+    pub(crate) hands_free: Option<Vec<f32>>,
 }
 
 pub struct Audio {
@@ -178,6 +183,7 @@ pub fn start() -> Result<Audio> {
 
     let state = Arc::new(Mutex::new(AudioState {
         recording: false,
+        hands_free: None,
         preroll: VecDeque::new(),
         capture: Vec::new(),
         preroll_cap: (crate::config::get().audio.preroll_s * native_rate as f64) as usize,
@@ -205,6 +211,9 @@ pub fn start() -> Result<Audio> {
                         if st.recording {
                             st.capture.push(m);
                         } else {
+                            if let Some(buf) = &mut st.hands_free {
+                                if buf.len() < native_rate as usize / 2 { buf.push(m); }
+                            }
                             st.preroll.push_back(m);
                             if st.preroll.len() > st.preroll_cap {
                                 st.preroll.pop_front();

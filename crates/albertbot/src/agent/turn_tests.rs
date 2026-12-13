@@ -53,7 +53,7 @@ impl crate::orchestrator::Deps {
         bilingual(async |case| {
             let agent = &case.agent;
             let audio = crate::audio::AudioState {
-                recording: false, preroll: Default::default(), capture: vec![], preroll_cap: 10,
+                recording: false, preroll: Default::default(), capture: vec![], preroll_cap: 10, hands_free: None,
             };
             let deps = Self {
                 audio_state: Arc::new(std::sync::Mutex::new(audio)), native_rate: 16_000,

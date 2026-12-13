@@ -8,6 +8,8 @@
 //! Mode dictée : tant que la touche est tenue, chaque phrase terminée est
 //! transcrite et tapée au clavier, sans passer par le modèle.
 //! Échap arrête tout.
+mod hands_free;
+mod utterance;
 use crate::rawinput::{self, MouseButton, PtEvent, PttConfig};
 use anyhow::Result;
 use serde_json::json;
@@ -192,6 +194,7 @@ enum State {
 
 enum Input {
     Speech(Vec<f32>, Instant),
+    HandsFree(String),
     Text(String),
     Resume(String),
     Notifications,
@@ -243,6 +246,8 @@ struct Orchestrator {
     last_check: i64,
     mute: crate::sysaudio::DictationMute,
     audio_stopped: bool,
+    listener: Option<hands_free::Session>,
+    free_paused: bool,
 }
 
 fn ready_hint(cfg: &Config) -> String {
@@ -285,6 +290,8 @@ impl Orchestrator {
             last_check: chrono::Utc::now().timestamp(),
             mute: Default::default(),
             audio_stopped: false,
+            listener: None,
+            free_paused: false,
         }
     }
 
@@ -319,6 +326,7 @@ impl Orchestrator {
     /// avant l'appui) garde le début du premier mot ; il n'est repris qu'au
     /// repos, car pendant un tour le micro a pu capter la voix de l'assistant.
     fn start_recording(&mut self, pressed: Instant) {
+        self.drop_listener();
         let keep_preroll = self.state == State::Ready && !self.deps.voice.playing();
         self.deps.voice.stop_preview();
         self.pressed = pressed;
@@ -461,6 +469,7 @@ impl Orchestrator {
     }
 
     fn start_turn(&mut self, input: Input) {
+        self.drop_listener();
         if self.audio_lost() { return; }
         self.deps.voice.stop_preview();
         self.cancel_turn("barge_in", None);
@@ -492,6 +501,10 @@ impl Orchestrator {
             let text = match input {
                 Input::Notifications => String::new(),
                 Input::Resume(id) => return agent.resume_mission(&id, &turn_cancel),
+                Input::HandsFree(text) => {
+                    if !hands_free::enabled(&config::get()) || !hud::session_unlocked() || !hud::visible() { return; }
+                    text
+                }
                 Input::Text(text) => {
                     lat.event("inject", json!({ "chars": text.chars().count() }));
                     text
@@ -553,6 +566,7 @@ impl Orchestrator {
         let jumped = !(0..=3).contains(&(time - self.last_check));
         self.last_check = time;
         let busy = self.state != State::Ready || self.dictating.is_some() || self.deps.confirm.is_pending()
+            || self.listener.as_ref().is_some_and(hands_free::Session::busy)
             || self.deps.voice.playing() || self.deps.voice.synthesizing();
         if crate::inbox::tick(busy, jumped, &self.deps.voice) { self.start_agenda(); }
         let reading = self.turn.as_ref().is_some_and(|t| t.reading.lock().expect("notification").is_some());
@@ -584,6 +598,7 @@ impl Orchestrator {
 
     /// Un transfert ne reconnecte pas les outils et ne remplace jamais la configuration.
     fn use_downloads(&mut self) {
+        self.drop_listener();
         if self.audio_lost() { return; }
         let cfg = config::get();
         stt::prepare(crate::models::transcription_pack(&cfg.audio.transcription).ok());
@@ -611,6 +626,7 @@ impl Orchestrator {
         if let State::Working { speaking } = self.state {
             self.follow_turn(speaking);
         }
+        self.listen_idle();
     }
 
     /// Suit l'avancement du tour : file non vide, puis fin (tâche finie, plus rien
@@ -714,6 +730,8 @@ impl Orchestrator {
 
     /// Échap reste disponible pour la capture d’une combinaison, même sans audio.
     fn escape(&mut self, key_at: Option<Instant>) {
+        let pause = key_at.is_some() && hands_free::enabled(&config::get());
+        if pause { self.suspend_listener(); } else { self.drop_listener(); }
         keys::capture_cancel();
         crate::keyblock::clear();
         self.dictation_stop.store(true, Ordering::Release);
@@ -722,10 +740,11 @@ impl Orchestrator {
             return;
         }
         self.interrupt("escape_stop", key_at);
-        self.set_ready(tr("arrêté", "stopped"));
+        self.set_ready(if pause { "Arrêté · mains libres suspendu" } else { tr("arrêté", "stopped") });
     }
 
     fn interrupt(&mut self, why: &str, key_at: Option<Instant>) {
+        self.drop_listener();
         self.dictating = None;
         self.answering = None;
         self.cancel_turn(why, key_at);
@@ -923,6 +942,8 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
                 Reload::AfterTurn if !cfg.same_protected_settings(&config::get()) => (),
                 Reload::AfterTurn if !orch.idle() => orch.pending_reload = Some(cfg),
                 _ => {
+                    // Seul le bouton Appliquer réarme une suspension volontaire par Échap.
+                    if matches!(mode, Reload::Now) { orch.free_paused = false; }
                     orch.pending_reload = None;
                     downloads = false;
                     orch.reload(cfg).await;
@@ -943,6 +964,7 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
             downloads = false;
         }
     }
+    orch.drop_listener();
     watches.abort();
     if let Some(job) = orch.agenda.take() { job.abort(); }
     orch.dictation_stop.store(true, Ordering::Release);

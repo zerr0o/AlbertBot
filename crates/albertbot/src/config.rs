@@ -227,6 +227,9 @@ pub struct Agent {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Audio {
+    /// Activation volontaire, en français seulement. Ne vaut jamais réponse à une confirmation.
+    #[serde(rename = "hands_free_opt_in")]
+    pub hands_free: bool,
     pub preroll_s: f64,
     /// Petit son à l'appui et au relâchement d'une touche de déclenchement.
     pub cues: bool,
@@ -296,7 +299,7 @@ impl Default for Agent {
 }
 impl Default for Audio {
     fn default() -> Self {
-        Self { preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into() }
+        Self { hands_free: false, preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into() }
     }
 }
 impl Default for McpServer {
@@ -317,7 +320,8 @@ impl Config {
     /// Seul Appliquer peut changer ces droits ou destinations. Recontrôler
     /// aussi à la réception d’un rechargement différé : il peut être périmé.
     pub fn same_protected_settings(&self, live: &Self) -> bool {
-        self.files == live.files && self.mcp == live.mcp && self.agent == live.agent
+        self.audio.hands_free == live.audio.hands_free
+            && self.files == live.files && self.mcp == live.mcp && self.agent == live.agent
             && self.providers == live.providers && self.brain == live.brain && self.voice == live.voice
             && self.notifications == live.notifications && self.subagents == live.subagents
     }
@@ -786,6 +790,15 @@ mod tests {
         let live = Config::parse("[files]\nask_powershell = true").unwrap();
         assert!(Config::parse(&toml::to_string(&live).unwrap()).unwrap().files.ask_powershell);
         assert!(!Config::parse("").unwrap().same_protected_settings(&live));
+    }
+
+    #[test]
+    fn hands_free_needs_an_explicit_protected_choice() {
+        let old = Config::parse("[audio]\nhands_free = true\n").unwrap();
+        let on = Config::parse("[audio]\nhands_free_opt_in = true\n").unwrap();
+        assert!(!old.audio.hands_free && !Config::default().audio.hands_free);
+        assert!(on.audio.hands_free && !on.same_protected_settings(&old));
+        assert_eq!(Config::parse(&toml::to_string(&on).unwrap()).unwrap(), on);
     }
 
     #[test]
