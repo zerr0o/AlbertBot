@@ -618,3 +618,37 @@ async fn weather_request_runs_a_long_shell_command_without_any_question() {
         assert_eq!(c.agent.conversation.messages()[1]["content"], answer);
     }).await;
 }
+
+#[tokio::test]
+async fn a_finished_reading_is_an_assistant_reply_before_an_implicit_follow_up() {
+    bilingual(async |c| {
+        let agent = &c.agent;
+        // Ancien sujet, puis lecture terminée. Aucun appel au modèle pour la lecture.
+        agent.conversation.record(tr("Où en est le rapport ?", "How is the report going?").into(),
+            tr("Il est en relecture.", "It is under review.").into(), agent.llm.clone());
+        let reading = tr("Rappel : réunion Boréal demain à 10 h.", "Reminder: Boréal meeting tomorrow at 10 am.");
+        agent.conversation.record_reading(reading.to_string());
+        // Relance implicite, sans mot clé de suivi de notification.
+        let prompt = tr("C’est prévu pour quand ?", "When is it planned?");
+        let answer = tr("Demain à 10 h.", "Tomorrow at 10 am.");
+        let exchange = async {
+            let body = c.send(json!({"content":answer})).await;
+            let messages = body["messages"].as_array().unwrap();
+            let n = messages.len();
+            assert_eq!(n, 6, "{messages:?}");
+            let user = messages[n - 1]["content"].as_str().unwrap();
+            assert_eq!(messages[n - 1]["role"], "user");
+            assert!(user.ends_with(prompt) && !user.contains(reading));
+            assert_eq!((&messages[n - 2]["role"], &messages[n - 2]["content"]), (&json!("assistant"), &json!(reading)));
+            assert_eq!(messages[n - 3]["role"], "user");
+            assert!(!messages[n - 3].to_string().contains(reading));
+            assert_eq!(messages[2]["role"], "assistant");
+        };
+        tokio::join!(agent.turn(prompt.into(), Arc::default()), exchange);
+        let history = agent.conversation.messages();
+        assert_eq!(history.len(), 6);
+        assert_eq!((&history[3]["role"], &history[3]["content"]), (&json!("assistant"), &json!(reading)));
+        assert_eq!(history[4], json!({"role":"user","content":prompt}));
+        assert_eq!(history[5], json!({"role":"assistant","content":answer}));
+    }).await;
+}

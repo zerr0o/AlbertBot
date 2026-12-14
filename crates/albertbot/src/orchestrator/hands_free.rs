@@ -581,6 +581,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_finished_audible_reading_enters_the_thread_once() {
+        Deps::simulated(async |d, queue, _| {
+            let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+            for (audible, success, cancelled) in [(false, true, false), (true, false, false), (true, true, true), (true, true, false)] {
+                orch.deps.voice.begin_turn();
+                orch.deps.voice.simulated_delivery(success);
+                finished_turn(&mut orch, false).await;
+                let batch = crate::inbox::simulated_reading();
+                let expected = batch.context.clone();
+                let turn = orch.turn.as_ref().unwrap();
+                turn.cancel.store(cancelled, Ordering::Release);
+                *turn.reading.lock().unwrap() = Some(batch);
+                queue.lock().unwrap().push(0, vec![if audible { 0.2 } else { 0. }].into());
+                orch.follow_turn_with(false, |_| panic!("lecture toujours en cours"));
+                assert!(orch.deps.agent.conversation.messages().is_empty());
+                queue.lock().unwrap().render(&mut [0.; 16], 1);
+                let mut acknowledged = false;
+                orch.follow_turn_with(true, |_| acknowledged = true);
+                assert_eq!(acknowledged, audible && success && !cancelled);
+                assert!(orch.idle() && orch.follow_up_until.is_none());
+                let messages = orch.deps.agent.conversation.messages();
+                if acknowledged {
+                    assert_eq!(messages.len(), 2);
+                    assert_eq!(messages[1], serde_json::json!({"role":"assistant", "content":expected}));
+                } else { assert!(messages.is_empty()); }
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn silent_hold_and_empty_transcript_both_rearm_wake_without_a_turn() {
+        Deps::simulated(async |d, _, _| {
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+                orch.deps.voice.simulated_delivery(true);
+                let now = Instant::now();
+                orch.start_listening(now - Duration::from_secs(3));
+                orch.deps.audio_state.lock().unwrap().capture = vec![0.; 48_000];
+                orch.stop_listening(now);
+                assert!(orch.idle());
+                orch.listen_at(now);
+                assert!(!orch.listener.as_ref().expect("veille après silence").awake());
+                // Même chemin après décodage qu’un bruit transcrit en texte vide.
+                orch.start_turn(Input::Text("   ".into()));
+                while !orch.turn.as_ref().unwrap().task.is_finished() { tokio::task::yield_now().await; }
+                orch.follow_turn(false);
+                assert_eq!(orch.deps.hud.state(), hud::State::Ready);
+                assert!(orch.idle() && orch.deps.agent.conversation.messages().is_empty());
+                orch.listen_at(now);
+                assert!(!orch.listener.as_ref().expect("veille après transcription vide").awake());
+            }).await;
+        }).await;
+    }
+
+    #[tokio::test]
     async fn only_delivered_replies_reopen_once_after_echo_and_accept_conversational_yes_no() {
         Deps::simulated(async |d, queue, _| {
             let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);

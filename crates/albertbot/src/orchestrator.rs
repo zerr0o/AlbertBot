@@ -430,6 +430,13 @@ impl Orchestrator {
     }
 
     fn start_listening(&mut self, pressed: Instant) {
+        // L’appui peut précéder le tick qui constate la fin de la lecture.
+        // Une lecture encore en cours sera, elle, annulée sans reçu.
+        if let State::Working { speaking } = self.state {
+            if self.turn.as_ref().is_some_and(|t| t.task.is_finished() && t.reading.lock().expect("notification").is_some()) {
+                self.follow_turn(speaking);
+            }
+        }
         self.answering = self.deps.confirm.begin_answer();
         self.interrupted = self.turn.is_some() || self.deps.voice.playing();
         let skip = self.start_recording(pressed);
@@ -493,7 +500,7 @@ impl Orchestrator {
                 self.set_ready(&ready_hint(&config::get()));
             }
         } else {
-            self.set_ready(tr("rien entendu, réessayez", "nothing heard, try again"));
+            self.set_ready(&ready_hint(&config::get()));
         }
     }
 
@@ -624,9 +631,9 @@ impl Orchestrator {
                 }
                 return;
             }
-            if text.trim().is_empty() {
-                return hud.status(hud::State::Error, tr("parole non détectée", "no speech detected"));
-            }
+            // Le pré-roll ou le bip peut franchir le seuil audio sans contenir
+            // de mots. Laisser follow_turn revenir au repos et réarmer « Albert ».
+            if text.trim().is_empty() { return; }
             hud.status(hud::State::Thinking, &format!("« {text} »"));
             if !agent.look(&text, look, desktop, turn_cancel.clone()).await && agent.turn(text, turn_cancel).await {
                 let _ = replied.send(());
@@ -727,6 +734,10 @@ impl Orchestrator {
     /// Suit l'avancement du tour : file non vide, puis fin (tâche finie, plus rien
     /// à synthétiser ni à jouer).
     fn follow_turn(&mut self, speaking: bool) {
+        self.follow_turn_with(speaking, crate::inbox::finish);
+    }
+
+    fn follow_turn_with(&mut self, speaking: bool, acknowledge: impl FnOnce(crate::inbox::Reading)) {
         if let Some(turn) = &mut self.turn {
             if turn.reply.is_some() && (self.dictating.is_some() || self.deps.confirm.is_pending()
                 || !self.deps.confirm.available() || self.deps.hud.state() == hud::State::Error) {
@@ -746,11 +757,15 @@ impl Orchestrator {
             if let Some(mut turn) = self.turn.take() {
                 let timing = self.deps.voice.speech_timing();
                 self.deps.lat.event("turn_done", turn_stats(turn.started, turn.ptt, timing));
-                if timing.callback.is_some() && self.deps.voice.delivery_ok() {
-                    if let Some(batch) = turn.reading.lock().expect("notification").take() {
-                        crate::inbox::finish(batch);
-                    } else if !turn.cancel.load(Ordering::Acquire)
-                        && turn.reply.as_mut().is_some_and(|q| q.try_recv().is_ok()) {
+                if timing.callback.is_some() && self.deps.voice.delivery_ok() && !turn.cancel.load(Ordering::Acquire) {
+                    let reading = turn.reading.lock().expect("notification").take();
+                    if let Some(mut batch) = reading {
+                        // Un même reçu valide la boîte et le fil, jamais au lancement
+                        // de la synthèse. Le prochain tour verra ce qui a été lu.
+                        let context = std::mem::take(&mut batch.context);
+                        acknowledge(batch);
+                        self.deps.agent.conversation.record_reading(context);
+                    } else if turn.reply.as_mut().is_some_and(|q| q.try_recv().is_ok()) {
                         // Laisser passer l'écho, jamais une relance différée après une pause.
                         self.follow_up_until = Some(Instant::now() + Duration::from_secs(2));
                     }

@@ -58,6 +58,17 @@ impl Alert {
             .unwrap_or_else(|| self.label(t, lang))
     }
 
+    /// Ce qu'Albert vient de dire, pour le fil du modèle. Une surveillance ne
+    /// donne que sa référence, jamais sa cible ; l'agenda reste sans titre.
+    fn context_line(&self, t: i64, lang: Language) -> String {
+        if self.key.starts_with("watch:") { return watch::reference(self, lang); }
+        let label = self.label(t, lang);
+        let Some((_, run)) = self.mission_ref() else { return label };
+        let head = format!("{label} ({} {run})", tl(lang, "exécution", "run"));
+        let said = self.spoken(t, lang);
+        if said.trim() == label { head } else { format!("{head}{} {}", tl(lang, " :", ":"), said.trim()) }
+    }
+
     /// Données de lecture, pas de commande. Le numéro d'exécution désigne
     /// précisément le bilan entendu même si la mission a été reprise depuis.
     fn detail(&self, t: i64, lang: Language) -> String {
@@ -546,6 +557,8 @@ pub fn tick(busy: bool, discontinuity: bool, voice: &crate::voice::Voice) -> boo
 pub struct Reading {
     keys: Vec<String>,
     pub text: String,
+    /// Restitution numérotée du lot exactement lu, figée au moment de la lecture.
+    pub(crate) context: String,
 }
 
 fn summary(q: &Queue, t: i64, lang: Language) -> Option<Reading> {
@@ -555,6 +568,7 @@ fn summary(q: &Queue, t: i64, lang: Language) -> Option<Reading> {
     // restants gardent leur place et seront lus au prochain appui.
     let mut keys = Vec::new();
     let mut text = String::new();
+    let mut context = tl(lang, "Notifications lues :", "Notifications read aloud:").to_owned();
     for a in items.iter().take(3) {
         let line = a.spoken(t, lang);
         if !keys.is_empty() && text.chars().count() + line.chars().count() > 720 { break; }
@@ -562,14 +576,29 @@ fn summary(q: &Queue, t: i64, lang: Language) -> Option<Reading> {
         text.push_str(line.trim());
         if !text.ends_with(['.', '?', '!', '…']) { text.push('.'); }
         keys.push(a.key.clone());
+        context.push_str(&format!("\n{}. {}", keys.len(), a.context_line(t, lang)));
     }
+    let context = crate::journal::redact(&context);
     match items.len() - keys.len() {
         0 => (),
         1 => text.push_str(tl(lang, " Il reste une notification.", " One notification remains.")),
         n if lang == Language::En => text.push_str(&format!(" {n} notifications remain.")),
         n => text.push_str(&format!(" Il reste {n} notifications.")),
     }
-    Some(Reading { keys, text })
+    Some(Reading { keys, text, context })
+}
+
+/// Lecture d'exemple sans file réelle ni E/S, pour les tests d'intégration.
+#[cfg(test)]
+pub(crate) fn simulated_reading() -> Reading {
+    let mut q = Queue { visible: true, ..Default::default() };
+    q.add_mission("s12:123".into(), Kind::Blocked, 100, Brief {
+        headline: "Le test du disque reste à lancer.".into(),
+        blocker: "Le sous-agent ne peut pas piloter l’écran.".into(),
+        requires: Requires::MainAgent, notification: Mode::Direct, ..Brief::default()
+    }).expect("mission simulée");
+    q.schedule(90, 100, "Appeler Léa").expect("rappel simulé");
+    summary(&q, 101, Language::Fr).expect("lecture simulée")
 }
 
 pub fn read() -> Option<Reading> {
@@ -1124,5 +1153,56 @@ mod tests {
         assert!(fr[0]["content"].as_str().unwrap().contains("en français"));
         assert!(en[0]["content"].as_str().unwrap().contains("in English"));
         assert_eq!(fr[1], en[1]);
+    }
+
+    #[test]
+    fn reading_context_numbers_exactly_the_spoken_batch_and_keeps_watches_private() {
+        for (lang, title, agenda, run, watch) in [
+            (Language::Fr, "Notifications lues :", "1. Rendez-vous dans 10 minutes", "3. Mission s12 bloquée (exécution 123) : ", "2. Surveillance 7 : nouvel e-mail"),
+            (Language::En, "Notifications read aloud:", "1. Appointment in 10 minutes", "3. Mission s12 blocked (run 123): ", "2. Watch 7 : new email"),
+        ] {
+            let mut q = Queue { visible: true, ..Default::default() };
+            q.sync(100, &["agenda:opaque".into()], true, vec![("agenda:opaque".into(), 700)]);
+            let mut brief = blocked_brief();
+            brief.summary = "Jeton password=albert-fictif-12345 conservé.".into();
+            q.add_mission("s12:123".into(), Kind::Blocked, 100, brief).unwrap();
+            q.alerts.push(Alert { key: "watch:7:mail".into(), kind: Kind::Reminder, due: 101, expires: 101 + DAY,
+                shown: None, read: None, message: "Léa Martin <lea@exemple.test>".into(), confirmed: true, brief: None });
+            q.add("s13:456".into(), Kind::Done, 100, 100 + DAY);
+            let before = summary(&q, 102, lang).unwrap().text;
+            let reading = summary(&q, 102, lang).unwrap();
+            assert_eq!(reading.text, before);
+            assert_eq!(reading.keys, ["agenda:opaque", "watch:7:mail", "s12:123"]);
+            let lines: Vec<_> = reading.context.lines().collect();
+            assert_eq!(lines.len(), 4, "{}", reading.context);
+            assert_eq!(lines[0], title);
+            assert_eq!(lines[1], agenda);
+            assert_eq!(lines[2], watch);
+            assert!(lines[3].starts_with(run) && lines[3].contains("écran"), "{}", lines[3]);
+            for hidden in ["albert-fictif-12345", "Léa", "lea@", "opaque", "456", "s13", "remain", "{"] {
+                assert!(!reading.context.contains(hidden), "{hidden} : {}", reading.context);
+            }
+            assert!(!reading.text.contains(title));
+            // Les identifiants restent ceux de la référence de suivi existante.
+            complete(&mut q, reading, 103);
+            assert!(heard_context(&q, 105, "Reprends la main", lang).unwrap().contains("\"run\":\"123\""));
+        }
+    }
+
+    #[test]
+    fn reading_context_follows_the_length_cut_and_reminder_text() {
+        let mut q = Queue { visible: true, ..Default::default() };
+        for i in 1..=3 {
+            q.add_mission(format!("s{i}:1"), Kind::Done, 100, Brief { headline: format!("Analyse {i} terminée et vérifiée {}", "avec soin ".repeat(10)), summary: "Chaque fichier du projet a été relu ".repeat(5), ..Brief::default() }).unwrap();
+        }
+        let reading = summary(&q, 101, Language::Fr).unwrap();
+        assert!(reading.keys.len() < 3);
+        assert_eq!(reading.context.lines().count(), reading.keys.len() + 1);
+        let mut q = Queue { visible: true, ..Default::default() };
+        q.schedule(90, 100, "Appeler Léa").unwrap();
+        assert_eq!(summary(&q, 100, Language::En).unwrap().context, "Notifications read aloud:\n1. Reminder: Appeler Léa");
+        let simulated = simulated_reading();
+        assert_eq!(simulated.keys.len(), 2);
+        assert!(simulated.context.starts_with("Notifications lues :\n1. Rappel : Appeler Léa\n2. Mission s12 bloquée (exécution 123) : "));
     }
 }
