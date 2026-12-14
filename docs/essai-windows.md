@@ -75,6 +75,16 @@ Essai privé, sans action sensible. Déconnecter les outils non nécessaires. No
 
 `hf_request` / `hf_follow_up` : début après réveil / réponse directe · start after wake / follow-up. `hf_empty` : premier son bref sans parole reconnue, même écoute maintenue jusqu’au délai initial · early empty fragment, same listening window and original deadline. `hf_captured` : fin de phrase · phrase end. `hf_timeout` : pas de parole · no speech. `hf_audio_gap` / `hf_overflow` : flux interrompu / tampon plein · input gap / full buffer. `hf_hud` / `hf_guard` / `hf_output` : bandeau / protection / autre audio · overlay / guard / other audio. `hf_discard` / `hf_rejected` : segment / transcription écarté · discarded segment / transcript. Ces événements ne contiennent ni voix ni texte de la demande. / These events contain no voice or request text.
 
+## 1.0-dev · Écran du HUD et instance unique / HUD display and single instance
+
+Profil d’essai avec au moins deux écrans. Ne noter ni identifiant d’écran ni chemin. / Trial profile with at least two displays. Do not record display IDs or paths.
+
+1. Depuis une ancienne configuration : **Réglages → Comportement → Écran du HUD**, choisir l’écran secondaire, **Appliquer** une fois. Quitter puis relancer : HUD sur ce même écran. / From an older configuration: **Settings → Behavior → HUD display**, select the secondary display, click **Apply** once. Quit and relaunch: the HUD stays on that display.
+2. Changer l’écran principal ou l’ordre des écrans dans Windows : le HUD reste sur l’écran choisi. Avec **Écran principal**, il suit le nouveau principal. / Change the primary display or display order in Windows: the HUD stays on the selected display. With **Main display**, it follows the new primary display.
+3. Débrancher l’écran choisi : HUD sur le principal. Le rebrancher : HUD de retour sur l’écran choisi, sans nouveau réglage. Un changement de port ou de pilote peut exiger un nouveau choix. / Unplug the selected display: the HUD moves to the primary display. Plug it back in: the HUD returns without a new setting. A port or driver change may require a new choice.
+4. Épingler `albertbot.exe` depuis son dossier définitif. AlbertBot dans la zone de notification, recliquer : les réglages s’ouvrent. Recliquer avec les réglages ouverts, puis réduits, puis fermés : la même fenêtre revient ou s’ouvre. Double lancement rapide : une seule icône, un seul assistant, une seule réponse par demande. / Pin `albertbot.exe` from its final folder. With AlbertBot in the notification area, launch it again: settings open. Repeat with settings open, minimized, then closed: the same window returns or opens. Quick double launch: one icon, one assistant, one answer per request.
+5. **Quitter** depuis l’icône, puis relancer : AlbertBot démarre normalement. L’épinglage reste inchangé. Une icône masquée par Windows n’est pas un échec. / Use **Quit** from the icon, then relaunch: AlbertBot starts normally. Pinning is unchanged. An icon hidden by Windows is not a failure.
+
 ## Fiche à remplir séparément / Record separately
 
 Une fiche par machine et tentative. Ne pas noter de noms, chemins, clés, adresses, texte privé ni données audio. / One record per machine and attempt. Exclude names, paths, keys, addresses, private text and audio data.
@@ -101,4 +111,6 @@ Première réponse audible EN / First audible EN answer : ____
 Interruption + demande suivante FR / Interrupt + next request FR : ____
 Interruption + demande suivante EN / Interrupt + next request EN : ____
 Langue à chaud, relance et retour / Live switch, restart and switch back : ____
+Écran du HUD : choix, ordre, principal, absence / HUD display: choice, order, primary, missing : ____
+Instance unique : relance, double lancement, réglages fermés ou réduits, Quitter / Single instance: relaunch, double launch, closed or minimized settings, Quit : ____
 Erreur ou prérequis manquant / Error code or missing prerequisite : ____

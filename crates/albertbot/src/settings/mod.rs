@@ -274,6 +274,7 @@ impl Settings {
                 Timer::after(Duration::from_millis(500)).await;
                 let alive = this.update_in(cx, |s, window, cx| {
                     s.follow_external(window, cx);
+                    if crate::hud::displays_changed() { s.behavior.monitors = crate::hud::monitors(); }
                     match s.page {
                         Page::Journal => s.journal.reload(),
                         Page::Subagents => s.subagents.reload(),
@@ -334,6 +335,7 @@ impl Settings {
     fn apply(&mut self) {
         self.journal.confirm = None;
         if self.load_error.is_some() { return; }
+        self.cfg.hud.remember_display(&self.behavior.monitors);
         if self.cfg.save(&self.path).is_err() {
             self.note.clear();
             self.save_error = Some(tr(
@@ -696,7 +698,7 @@ mod tests {
     fn settings_fit_work_area_at_100_and_150_percent() {
         for (width, height, scale) in [(1366, 768, 1.), (1366, 768, 1.5), (1920, 1080, 1.5), (1920, 1080, 1.)] {
             let screen = RECT { right: width, bottom: height, ..Default::default() };
-            let monitor = Monitor { screen, work: RECT { bottom: height - (48. * scale) as i32, ..screen }, primary: true };
+            let monitor = Monitor { screen, work: RECT { bottom: height - (48. * scale) as i32, ..screen }, primary: true, id: String::new() };
             let display = Bounds::new(point(px(0.), px(0.)), size(px(width as f32 / scale), px(height as f32 / scale)));
             let (bounds, minimum) = window_geometry(display, Some(&monitor));
             // Les 48 px de barre des tâches sont hors de l’espace de travail.
@@ -712,7 +714,7 @@ mod tests {
     #[test]
     fn settings_allow_a_side_taskbar_and_missing_monitor_info() {
         let screen = RECT { right: 1280, bottom: 720, ..Default::default() };
-        let monitor = Monitor { screen, work: RECT { left: 120, ..screen }, primary: true };
+        let monitor = Monitor { screen, work: RECT { left: 120, ..screen }, primary: true, id: String::new() };
         let display = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
         let (bounds, _) = window_geometry(display, Some(&monitor));
         assert_eq!(bounds.center().x, px(580.)); // coordonnées de travail

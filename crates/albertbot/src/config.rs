@@ -196,8 +196,11 @@ pub struct Provider {
 pub struct Hud {
     /// tl, tr, bl ou br.
     pub corner: String,
-    /// Écran du HUD : 0 = écran principal, sinon numéro d'écran à partir de 1.
+    /// 0 suit le principal. L'ancien numéro reste lisible pour la migration.
     pub monitor: u32,
+    /// Empreinte de l'interface Windows du moniteur, jamais son chemin matériel.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub monitor_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -280,7 +283,7 @@ impl Default for Brain {
 }
 impl Default for Hud {
     fn default() -> Self {
-        Self { corner: "tr".into(), monitor: 0 }
+        Self { corner: "tr".into(), monitor: 0, monitor_id: String::new() }
     }
 }
 impl Default for Agent {

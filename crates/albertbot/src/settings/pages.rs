@@ -18,8 +18,7 @@ pub struct Behavior {
     type_delay: Entity<InputState>,
     preroll: Entity<InputState>,
     pub(super) dump_frames: Entity<InputState>,
-    /// Dimensions des écrans, lues à l'ouverture de la fenêtre.
-    monitors: Vec<String>,
+    pub(super) monitors: Vec<crate::hud::Monitor>,
 }
 
 const CORNERS: [(&str, &str, &str); 4] = [
@@ -61,10 +60,7 @@ impl Behavior {
             type_delay: field(window, cx, "8", line, |s, v| num(v, &mut s.cfg.agent.type_delay_ms)),
             preroll: field(window, cx, "0.48", line, |s, v| num(v, &mut s.cfg.audio.preroll_s)),
             dump_frames: field(window, cx, tr("vide = désactivé", "empty = off"), line, |s, v| s.cfg.agent.dump_frames = v.trim().to_string()),
-            monitors: crate::hud::monitors()
-                .iter()
-                .map(|m| format!("{} × {}", m.work.right - m.work.left, m.work.bottom - m.work.top))
-                .collect(),
+            monitors: crate::hud::monitors(),
         }
     }
 }
@@ -198,19 +194,30 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
             }),
         )
     }));
-    let names = std::iter::once(tr("Écran principal", "Main display").to_string())
-        .chain(b.monitors.iter().enumerate().map(|(i, size)| crate::tr_fmt!("Écran {} · {}", "Display {} · {}", i + 1, size)));
-    let monitor = ui::segmented(names.enumerate().map(|(i, text)| {
-        let n = i as u32;
-        ui::segment(("monitor", i), text, s.cfg.hud.monitor == n).on_click(cx.listener(move |this, _, _, cx| {
-            this.cfg.hud.monitor = n;
+    let selected = s.cfg.hud.selected(&b.monitors);
+    let choices = std::iter::once((tr("Écran principal", "Main display").to_string(), String::new()))
+        .chain(b.monitors.iter().enumerate().map(|(i, m)| {
+            let size = format!("{} × {}", m.screen.right - m.screen.left, m.screen.bottom - m.screen.top);
+            let tag = m.id.get(..6).map(|id| format!(" · {}", id.to_uppercase())).unwrap_or_default();
+            (crate::tr_fmt!("Écran {} · {}{}", "Display {} · {}{}", i + 1, size, tag), m.id.clone())
+        }));
+    let monitor = ui::segmented(choices.enumerate().map(|(i, (text, id))| {
+        ui::segment(("monitor", i), text, selected == Some(i)).on_click(cx.listener(move |this, _, _, cx| {
+            this.cfg.hud.select(i, &id);
             cx.notify();
         }))
     }))
     .flex_wrap();
+    let help = if selected.is_none() {
+        tr("Écran enregistré absent. Le bandeau reste sur le principal en attendant son retour.",
+           "Saved display unavailable. The HUD uses the main display until it returns.")
+    } else {
+        tr("Le code identifie l’écran même si Windows change son numéro. Sans code, seul le numéro est mémorisé.",
+           "The code identifies the display even if Windows renumbers it. Without a code, only the number is saved.")
+    };
     div()
         .child(ui::page_title(tr("Comportement", "Behavior"), tr("HUD · actions sur le bureau · audio · diagnostic", "HUD · desktop actions · audio · diagnostics")))
-        .child(ui::setting_row(tr("Écran du HUD", "HUD display"), tr("Écran où s'affiche la petite fenêtre d'état.", "Display where the small status window appears."), monitor))
+        .child(ui::setting_row(tr("Écran du HUD", "HUD display"), help, monitor))
         .child(ui::setting_row(tr("Coin du HUD", "HUD corner"), tr("Position de la petite fenêtre d'état.", "Position of the small status window."), corner))
         .child(ui::setting_row(
             tr("Contrôle du PC", "Computer use"),

@@ -26,7 +26,10 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors,
+    GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 // ---------------------------------------------------------------- messages
@@ -195,15 +198,38 @@ pub struct Monitor {
     pub screen: RECT,
     pub work: RECT,
     pub primary: bool,
+    pub id: String,
+}
+
+/// Le chemin de l'interface moniteur identifie aussi deux écrans du même
+/// modèle. Le nom GDI (DISPLAY1, DISPLAY2…) ne sert qu'à l'obtenir.
+fn display_id(device: &[u16; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut entry = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+    for i in 0.. {
+        if !unsafe { EnumDisplayDevicesW(PCWSTR(device.as_ptr()), i, &mut entry, EDD_GET_DEVICE_INTERFACE_NAME) }.as_bool() { break; }
+        if !entry.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) { continue; }
+        let Some(end) = entry.DeviceID.iter().position(|&c| c == 0) else { continue };
+        if end > 0 {
+            let path = String::from_utf16_lossy(&entry.DeviceID[..end]).to_uppercase();
+            return format!("{:x}", Sha256::digest(path.as_bytes()));
+        }
+    }
+    String::new()
 }
 
 /// Écrans dans l'ordre de Windows. Sert au HUD et à la liste des réglages.
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn each(mon: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> windows::core::BOOL {
         let list = unsafe { &mut *(out.0 as *mut Vec<Monitor>) };
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-            list.push(Monitor { screen: mi.rcMonitor, work: mi.rcWork, primary: mi.dwFlags & 1 != 0 });
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(mon, std::ptr::addr_of_mut!(info).cast()) }.as_bool() {
+            let mi = info.monitorInfo;
+            list.push(Monitor {
+                screen: mi.rcMonitor, work: mi.rcWork, primary: mi.dwFlags & 1 != 0,
+                id: display_id(&info.szDevice),
+            });
         }
         true.into()
     }
@@ -214,16 +240,40 @@ pub fn monitors() -> Vec<Monitor> {
     list
 }
 
-/// Place le HUD dans le coin et sur l'écran des réglages (`hud.monitor` : 0 =
-/// écran principal, sinon numéro d'écran à partir de 1).
+impl crate::config::Hud {
+    /// Ne jamais traiter l'ancien rang d'un écran débranché comme son identité.
+    pub(crate) fn selected(&self, all: &[Monitor]) -> Option<usize> {
+        if self.monitor == 0 { return Some(0); }
+        if !self.monitor_id.is_empty() {
+            return all.iter().position(|m| m.id == self.monitor_id).map(|i| i + 1);
+        }
+        let n = self.monitor as usize;
+        (n <= all.len()).then_some(n)
+    }
+
+    pub(crate) fn select(&mut self, n: usize, id: &str) {
+        self.monitor = n as u32;
+        self.monitor_id = if n == 0 { String::new() } else { id.to_owned() };
+    }
+
+    /// À l’application des réglages, convertir un ancien choix par numéro.
+    pub(crate) fn remember_display(&mut self, all: &[Monitor]) {
+        if self.monitor_id.is_empty() && self.monitor != 0 {
+            if let Some(m) = all.get(self.monitor as usize - 1) { self.monitor_id.clone_from(&m.id); }
+        }
+    }
+
+    fn target<'a>(&self, all: &'a [Monitor]) -> Option<&'a Monitor> {
+        self.selected(all).and_then(|n| n.checked_sub(1)).and_then(|i| all.get(i))
+            .or_else(|| all.iter().find(|m| m.primary)).or_else(|| all.first())
+    }
+}
+
+/// Place le HUD dans le coin choisi. Un repli ne modifie pas les réglages.
 fn place(hwnd: HWND) -> bool {
     let cfg = crate::config::get();
     let all = monitors();
-    let chosen = match cfg.hud.monitor {
-        0 => all.iter().find(|m| m.primary),
-        n => all.get(n as usize - 1),
-    };
-    let Some(work) = chosen.or(all.first()).map(|m| m.work) else { return false };
+    let Some(work) = cfg.hud.target(&all).map(|m| m.work) else { return false };
     // WM_DPICHANGED peut modifier les dimensions dès le premier déplacement.
     // Recalculer une fois le coin et la marge à la nouvelle échelle.
     for _ in 0..2 {
@@ -460,6 +510,12 @@ const ID_REFRESH: usize = 103;
 /// Langue changée : l'infobulle est réécrite sur le thread du tray.
 const WM_TRAYLANG: u32 = WM_APP + 2;
 
+static DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn displays_changed() -> bool {
+    DISPLAYS_CHANGED.swap(false, Ordering::AcqRel)
+}
+
 static TRAY_TX: OnceLock<Sender<AppMsg>> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Icône déjà chargée pour la zone de notification, réutilisée par `notify_count`.
@@ -522,6 +578,11 @@ fn add_icon(hwnd: HWND) -> bool {
 unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_DISPLAYCHANGE => {
+                DISPLAYS_CHANGED.store(true, Ordering::Release);
+                if let Some(tx) = TRAY_TX.get() { let _ = tx.send(AppMsg::Place); }
+                LRESULT(0)
+            }
             WM_TRAYICON => {
                 let event = (lp.0 as u32) & 0xFFFF;
                 if event == WM_RBUTTONUP {
@@ -997,6 +1058,49 @@ pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen(id: &str, primary: bool) -> Monitor {
+        let rect = RECT { right: 1920, bottom: 1080, ..Default::default() };
+        Monitor { screen: rect, work: rect, primary, id: id.into() }
+    }
+
+    #[test]
+    fn pinned_display_survives_reordering_disconnect_and_reconnect() {
+        let mut hud = crate::config::Hud::default();
+        let original = [screen("one", true), screen("two", false)];
+        hud.select(2, &original[1].id);
+        let reordered = [screen("two", false), screen("one", true)];
+        assert_eq!(hud.selected(&reordered), Some(1));
+        assert_eq!(hud.target(&reordered).unwrap().id, "two");
+        let missing = [screen("new", false), screen("other", false), screen("one", true)];
+        assert_eq!(hud.selected(&missing), None);
+        assert_eq!(hud.target(&missing).unwrap().id, "one");
+        hud.remember_display(&missing);
+        assert_eq!(hud.target(&original).unwrap().id, "two");
+        assert!(hud.target(&[]).is_none());
+        hud.select(0, "");
+        assert_eq!(hud.selected(&reordered), Some(0));
+        assert!(hud.monitor_id.is_empty());
+        assert_eq!(hud.target(&reordered).unwrap().id, "one");
+        assert_eq!(hud.target(&[screen("two", true)]).unwrap().id, "two");
+    }
+
+    #[test]
+    fn legacy_display_number_is_upgraded_on_apply_not_during_fallback() {
+        let mut cfg = crate::config::Config::parse("[hud]\nmonitor = 2\ncorner = 'bl'").unwrap();
+        let old = [screen("first", true), screen("saved", false)];
+        cfg.hud.remember_display(&old[..1]);
+        assert!(cfg.hud.monitor_id.is_empty());
+        assert_eq!(cfg.hud.target(&old).unwrap().id, "saved");
+        cfg.hud.remember_display(&old);
+        let saved = crate::config::Config::parse(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.hud.corner, "bl");
+        assert_eq!(saved.hud.monitor_id, "saved");
+        assert_eq!(saved.hud.selected(&[screen("saved", true)]), Some(1));
+        cfg.hud.select(1, "");
+        assert_eq!(cfg.hud.target(&old).unwrap().id, "first");
+    }
+
 
     #[test]
     fn hud_passes_clicks_to_other_processes_without_stealing_focus() {

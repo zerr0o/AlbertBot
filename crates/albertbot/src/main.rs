@@ -28,9 +28,47 @@ fn start_session<T>(logs: &std::path::Path, start_audio: impl FnOnce() -> anyhow
     Ok((lat, audio))
 }
 
+/// Instance unique par session Windows interactive : un événement nommé
+/// auto-reset. La création est atomique ; l'appel suivant le signale puis sort,
+/// et l'instance initiale le consomme pour rouvrir ses réglages.
+struct Instance(std::os::windows::io::OwnedHandle);
+
+impl Instance {
+    const NAME: windows::core::PCWSTR = windows::core::w!("Local\\AlbertBot.Instance");
+
+    /// `Ok(None)` : une instance existe déjà et vient d'être réveillée.
+    fn claim(name: windows::core::PCWSTR) -> windows::core::Result<Option<Self>> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+        let event = unsafe { CreateEventW(None, false, false, name) }?;
+        let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // CreateEventW nous donne un handle possédé, y compris si l'événement existait.
+        let instance = Self(unsafe { OwnedHandle::from_raw_handle(event.0) });
+        if !existing { return Ok(Some(instance)); }
+        unsafe { SetEvent(event) }?;
+        Ok(None)
+    }
+
+    fn signaled(&self, timeout_ms: u32) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0}, System::Threading::WaitForSingleObject};
+        unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), timeout_ms) == WAIT_OBJECT_0 }
+    }
+}
+
 fn main() {
     use windows::core::{w, HSTRING};
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDRETRY, MB_ICONERROR, MB_RETRYCANCEL};
+    // Pas de lecture du profil ni d'ouverture audio ou du journal sur un second clic.
+    let instance = match Instance::claim(Instance::NAME) {
+        Ok(Some(first)) => first,
+        Ok(None) => return,
+        Err(_) => {
+            unsafe { MessageBoxW(None, w!("Impossible de vérifier l’instance active. Relancez AlbertBot avec les mêmes droits.\nCannot check the running instance. Start AlbertBot with the same permissions."), w!("AlbertBot"), MB_ICONERROR) };
+            return;
+        }
+    };
     // Avant toute fenêtre : sans cela, les coordonnées physiques de la capture
     // divergent des coordonnées logiques dès que l'échelle d'affichage n'est pas 100 %.
     unsafe {
@@ -56,6 +94,13 @@ fn main() {
 
     let (app_tx, app_rx) = std::sync::mpsc::channel::<hud::AppMsg>();
     let hud_handle = hud::Handle::new(app_tx.clone());
+    // Un clic pendant la préparation est conservé jusqu'à l'ouverture du pont GPUI.
+    let activate = hud_handle.clone();
+    std::thread::spawn(move || {
+        while instance.signaled(windows::Win32::System::Threading::INFINITE) {
+            activate.open_settings();
+        }
+    });
     let rt = albertbot::runtime();
     let voice = Arc::new(Voice::new(audio.queue.clone(), audio.device_rate, rt.handle().clone()));
     let mut reloads = orchestrator::listen_settings();
@@ -148,5 +193,25 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn second_claim_wakes_the_first_instance_once() {
+        let name = windows::core::HSTRING::from(format!(
+            "Local\\AlbertBot.Test.{}.{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let name = windows::core::PCWSTR(name.as_ptr());
+        let first = Instance::claim(name).unwrap().expect("première instance");
+        assert!(!first.signaled(0));
+        // Même plusieurs clics pendant la préparation ne demandent qu'une ouverture.
+        for _ in 0..3 { assert!(Instance::claim(name).unwrap().is_none()); }
+        assert!(first.signaled(0));
+        assert!(!first.signaled(0));
+        assert!(Instance::claim(name).unwrap().is_none());
+        assert!(first.signaled(0));
+        drop(first);
+        assert!(Instance::claim(name).unwrap().is_some(), "relance après Quitter");
     }
 }
