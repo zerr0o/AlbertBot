@@ -1,6 +1,6 @@
 //! « Albert » seul ou réponse finale jouée, bip, une seule phrase puis bip de fin.
 //! La veille ne transmet jamais le texte ambiant au modèle.
-use super::{Deps, Input, Orchestrator, config, hud, stt, utterance::{Kind, Segment, Utterance}};
+use super::{Deps, Input, LiveText, Orchestrator, config, hud, stt, utterance::{Kind, Segment, Utterance}};
 use crate::i18n::Language;
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::oneshot;
@@ -26,6 +26,7 @@ pub(super) struct Session {
     listening: Option<Instant>,
     last_audio: Instant,
     utterance: Utterance,
+    live: LiveText,
     decoding: Option<oneshot::Receiver<Option<String>>>,
     samples: Vec<f32>,
 }
@@ -40,8 +41,8 @@ fn command(text: &str, follow_up: bool) -> Action {
         "stop" | "arrête l'écoute" | "arrête l’écoute" | "suspends l'écoute" | "suspends l’écoute" => Action::Suspend,
         "" | "albert" | "annule" | "annuler" => Action::Reset,
         "non" | "oui" if !follow_up => Action::Reset,
-        _ if !body.chars().any(char::is_alphabetic) || body.chars().count() > 96
-            || !crate::confirm::safe_text(body) => Action::Reset,
+        // La durée borne déjà la demande. Seul l’affichage du HUD est abrégé.
+        _ if !body.chars().any(char::is_alphabetic) || !crate::confirm::safe_text(body) => Action::Reset,
         _ => Action::Send(body.into()),
     }
 }
@@ -52,7 +53,7 @@ impl Session {
         Self {
             phase, follow_up, shown: hud.present(hud::State::Listening, prompt), issued: now,
             listening: None, last_audio: now, utterance: Utterance::default(),
-            decoding: None, samples: Vec::new(),
+            decoding: None, live: LiveText::default(), samples: Vec::new(),
         }
     }
 
@@ -107,6 +108,7 @@ impl Session {
         // son bref peut être du bruit ou un vrai « oui ». Vérifier sans couper
         // le micro, changer de témoin ni renouveler le délai de cinq secondes.
         let early = self.follow_up && self.listening.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1));
+        self.live = LiveText::default(); // annuler l’aperçu avant de demander le moteur
         if !early { self.finish_capture(d, now); }
         self.issued = now;
         self.last_audio = now;
@@ -120,7 +122,10 @@ impl Session {
     fn tick(&mut self, d: &Deps, now: Instant) -> Action {
         if let Some(rx) = &mut self.decoding {
             let checking = self.listening.is_some();
-            let expected = if self.phase == Phase::Request && !checking { hud::State::Thinking } else { hud::State::Listening };
+            let final_request = self.phase == Phase::Request && !checking;
+            let expected = if final_request { hud::State::Thinking } else { hud::State::Listening };
+            // Une minute de parole peut dépasser les 15 s de décodage sur CPU.
+            let timeout = Duration::from_secs(if final_request { 75 } else { 15 });
             if d.hud.state() != expected || !self.shown.load(Ordering::Acquire) { return self.reset(d, now, "hf_hud"); }
             match rx.try_recv() {
                 Ok(Some(text)) => {
@@ -134,7 +139,7 @@ impl Session {
                         return action;
                     }
                 }
-                Err(oneshot::error::TryRecvError::Empty) if now.duration_since(self.issued) < Duration::from_secs(15) => {
+                Err(oneshot::error::TryRecvError::Empty) if now.duration_since(self.issued) < timeout => {
                     if !checking { return Action::Wait; }
                 }
                 _ => return Action::Error,
@@ -183,7 +188,34 @@ impl Session {
         let kind = if wake { Kind::Wake } else if self.follow_up { Kind::Reply } else { Kind::Request };
         match self.utterance.feed(&self.samples, d.native_rate, kind) {
             Segment::Waiting if !wake && !self.utterance.active() && now.duration_since(started) >= START_LIMIT => self.reset(d, now, "hf_timeout"),
-            Segment::Waiting => Action::Wait,
+            Segment::Waiting => {
+                if !wake && self.decoding.is_none() {
+                    if self.utterance.active() {
+                        self.live.tick(d, Some((self.utterance.live_samples(), &self.shown)));
+                    } else if self.live.sampled != 0 {
+                        // Un bruit bref écarté ne doit pas laisser de mots sur la prise suivante.
+                        self.live = LiveText::default();
+                        d.hud.live_text("", Some(&self.shown));
+                    }
+                }
+                Action::Wait
+            }
+            Segment::TooLong => {
+                self.trace(d, now, "hf_too_long");
+                self.live = LiveText::default();
+                // Revenir en veille en conservant la garde de fin de phrase :
+                // la suite de la demande ne peut pas servir de mot de réveil.
+                d.audio_state.lock().expect("audio").hands_free = None;
+                self.phase = Phase::Wake;
+                self.follow_up = false;
+                self.listening = None;
+                self.issued = now;
+                self.shown = d.hud.present(hud::State::Listening, super::tr(
+                    "Plus de 60 s · rien envoyé. Utilisez la touche. Micro actif · « Albert » · Échap : suspendre",
+                    "Over 60 s · nothing sent. Hold the talk key to speak longer. Mic on · “Albert” · Esc: pause",
+                ));
+                Action::Wait
+            }
             Segment::Discard if wake => Action::Wait,
             Segment::Discard => self.reset(d, now, "hf_discard"),
             // Ne jamais écraser une transcription encore en cours (p. ex. « annule »).
@@ -293,6 +325,27 @@ mod tests {
         assert_eq!(command("Quelle heure est-il ?", false), Action::Send("Quelle heure est-il ?".into()));
     }
 
+    #[tokio::test]
+    async fn long_final_request_and_reply_survive_the_end_cue_intact() {
+        Deps::simulated(async |d, _, _| {
+            let start = Instant::now();
+            let text = "Explique comment organiser une promenade de deux heures à vélo avec trois enfants et deux adultes, en tenant compte de la météo et des arrêts pour le goûter au bord de la rivière.";
+            assert!(text.chars().count() > hud::DETAIL_LIMIT);
+            for follow_up in [false, true] {
+                let mut s = ready(&d, start);
+                s.phase = Phase::Request;
+                s.follow_up = follow_up;
+                let end = start + Duration::from_secs(20);
+                let tx = s.begin_decode(&d, end);
+                assert_eq!(d.hud.state(), hud::State::Thinking);
+                tx.send(Some(text.into())).unwrap();
+                assert_eq!(s.tick(&d, end), Action::Send(text.into()));
+                assert!(s.decoding.is_none() && d.audio_state.lock().unwrap().hands_free.is_none());
+                assert_eq!(command(&format!("{text} password=fake-private-1234"), follow_up), Action::Reset);
+            }
+        }).await;
+    }
+
     fn mic(d: &Deps, level: f32) {
         d.audio_state.lock().unwrap().hands_free.as_mut().unwrap().extend([level; 800]);
     }
@@ -302,6 +355,72 @@ mod tests {
         s.shown.store(true, Ordering::Release);
         assert_eq!(s.tick(d, now), Action::Wait);
         s
+    }
+
+    #[tokio::test]
+    async fn live_words_need_an_active_request_and_cannot_replace_the_final_decode() {
+        Deps::simulated(async |d, _, messages| {
+            let start = Instant::now();
+            let mut cfg = (*config::get()).clone();
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                let mut s = ready(&d, start);
+                let (ambient, rx) = oneshot::channel();
+                s.live.pending = Some(rx);
+                ambient.send("ambient f4-private".into()).unwrap();
+                for i in 1..=16 {
+                    mic(&d, 0.3);
+                    assert_eq!(s.tick(&d, start + Duration::from_millis(i * 50)), Action::Wait);
+                }
+                assert!(!messages.try_iter().any(|m| matches!(m, hud::AppMsg::Live { .. })));
+                let now = start + Duration::from_secs(1);
+                s.begin_decode(&d, now).send(Some("Albert".into())).unwrap();
+                assert_eq!(s.tick(&d, now), Action::Wait);
+                s.shown.store(true, Ordering::Release);
+                assert_eq!(s.tick(&d, now), Action::Wait);
+                let (tx, rx) = oneshot::channel();
+                s.live.pending = Some(rx);
+                tx.send("provisoire f4-private".into()).unwrap();
+                for i in 1..=3 {
+                    mic(&d, 0.3);
+                    assert_eq!(s.tick(&d, now + Duration::from_millis(i * 50)), Action::Wait);
+                }
+                let Some(hud::AppMsg::Live { text, presented: Some(shown) }) = messages.try_iter().last() else { panic!() };
+                assert_eq!(text, "provisoire f4-private");
+                assert!(Arc::ptr_eq(&shown, &s.shown) && shown.load(Ordering::Acquire));
+                let (late, rx) = oneshot::channel();
+                s.live.pending = Some(rx);
+                let end = now + Duration::from_secs(20);
+                let final_tx = s.begin_decode(&d, end);
+                assert!(late.is_closed());
+                let later = end + Duration::from_secs(16);
+                assert_eq!(s.tick(&d, later), Action::Wait);
+                final_tx.send(Some("demande finale".into())).unwrap();
+                assert_eq!(s.tick(&d, later), Action::Send("demande finale".into()));
+                assert!(!std::fs::read_to_string(d.lat.path()).unwrap().contains("f4-private"));
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn over_limit_warns_and_returns_to_wake_without_sending_a_fragment() {
+        Deps::simulated(async |d, _, messages| {
+            let start = Instant::now();
+            let mut s = ready(&d, start);
+            s.phase = Phase::Request;
+            s.follow_up = true;
+            for i in 1..=1220 {
+                mic(&d, 0.3);
+                assert_eq!(s.tick(&d, start + Duration::from_millis(i * 50)), Action::Wait);
+                if !s.awake() { break; }
+            }
+            assert!(!s.awake() && !s.follow_up && s.decoding.is_none());
+            assert!(d.audio_state.lock().unwrap().hands_free.is_none());
+            let Some(hud::AppMsg::Status { detail, presented: Some(_), .. }) = messages.try_iter().last() else { panic!() };
+            assert!(detail.contains("60 s") && detail.contains(super::super::tr("rien envoyé", "nothing sent")));
+            let log = std::fs::read_to_string(d.lat.path()).unwrap();
+            assert!(log.contains("hf_too_long") && !log.contains("hf_captured"));
+        }).await;
     }
 
     #[tokio::test]

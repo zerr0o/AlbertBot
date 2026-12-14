@@ -129,7 +129,7 @@ pub fn yes_no(text: &str) -> Option<bool> {
     }
 }
 
-const FRAME_MS: usize = 20;
+pub(crate) const FRAME_MS: usize = 20;
 /// Sous ce niveau (RMS), une trame est du silence quel que soit le micro.
 const NOISE_FLOOR: f32 = 0.003;
 
@@ -161,14 +161,23 @@ pub fn phrase_ended(samples: &[f32], rate: u32, silence_ms: u64) -> bool {
     quiet_tail(samples, rate, silence_ms, 0.12)
 }
 
+/// Niveau de trame maximal (trames de 20 ms depuis le début de la tranche).
+pub(crate) fn frame_peak(samples: &[f32], rate: u32) -> f32 {
+    frame_levels(samples, rate).into_iter().fold(0.0, f32::max)
+}
+
 /// En mains libres un début fort ne doit pas masquer la suite dite plus bas.
 /// Garder une dynamique de 28 dB (4 % du pic) et mesurer la durée complète
 /// depuis la fin du bloc, même si sa taille n’est pas un multiple de 20 ms.
-pub(crate) fn request_ended(samples: &[f32], rate: u32, silence_ms: u64) -> bool {
-    let needed = rate as usize * silence_ms as usize / 1000;
-    if samples.len() < needed { return false; }
+/// `peak` : niveau maximal déjà mesuré sur l’énoncé, tenu à jour par
+/// l’appelant ; seule la fin est relue, sans recalcul sur un long tampon.
+pub(crate) fn request_ended(samples: &[f32], rate: u32, silence_ms: u64, peak: f32) -> bool {
     let frame = (rate as usize * FRAME_MS / 1000).max(1);
-    quiet_tail(&samples[samples.len() % frame..], rate, silence_ms, 0.04)
+    let tail = (silence_ms as usize / FRAME_MS).max(1) * frame;
+    if samples.len() < tail.max(rate as usize * silence_ms as usize / 1000) { return false; }
+    let levels = frame_levels(&samples[samples.len() - tail..], rate);
+    let quiet = NOISE_FLOOR.max(levels.iter().copied().fold(peak, f32::max) * 0.04);
+    levels.iter().all(|&l| l < quiet)
 }
 
 fn quiet_tail(samples: &[f32], rate: u32, silence_ms: u64, ratio: f32) -> bool {

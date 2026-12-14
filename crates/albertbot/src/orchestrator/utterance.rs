@@ -1,9 +1,10 @@
 //! Segmentation locale d'énoncés pour le mode mains libres : reçoit des blocs
 //! mono f32 natifs (~50 ms) et rend une phrase complète en 16 kHz après
-//! 500 ms de silence (240 ms pour le mot de réveil seul).
+//! 500 ms de silence (240 ms pour le mot de réveil seul). Une demande ou une
+//! réponse peut durer 60 s ; chaque bloc ne relit que la fin du tampon.
 
 use crate::audio::resample;
-use crate::speech::{has_speech, phrase_ended, request_ended, voiced_ms};
+use crate::speech::{FRAME_MS, frame_peak, has_speech, phrase_ended, request_ended, voiced_ms};
 use std::collections::VecDeque;
 
 const END_SILENCE_MS: u64 = 500;
@@ -17,7 +18,10 @@ const MIN_VOICE_MS: usize = 250;
 /// Le bip de 90 ms touche au plus 6 trames de 20 ms, même à cheval sur
 /// deux blocs. Exiger 7 trames audibles, sans jeter le début d’un « oui ».
 const MIN_AUDIBLE_MS: usize = 140;
-const MAX_MS: usize = 12_000;
+/// Mot de réveil : « Albert » seul, court.
+const WAKE_MAX_MS: usize = 2_000;
+/// Demande ou réponse : ne pas décompter le pré-roll ni le silence final.
+const MAX_MS: usize = 60_000 + PREROLL_MS + END_SILENCE_MS as usize;
 /// Fenêtre glissante pour attendre le retour du silence après un dépassement.
 const SKIP_WINDOW_MS: usize = 2_000;
 
@@ -28,8 +32,11 @@ pub(super) enum Segment {
     Waiting,
     /// Énoncé complet, mono 16 kHz.
     Speech(Vec<f32>),
-    /// Abandon : bruit persistant, énoncé trop long ou flux invalide.
+    /// Abandon : bruit persistant, réveil trop long ou flux invalide.
     Discard,
+    /// Demande ou réponse sans fin après `MAX_MS` : abandonnée, rien n'est
+    /// transcrit ; la suite est ignorée jusqu'au retour du silence.
+    TooLong,
 }
 
 #[derive(Default)]
@@ -42,6 +49,11 @@ pub(super) struct Utterance {
     speaking: bool,
     /// Dépassement de durée : on ignore tout jusqu'au retour du silence.
     skipping: bool,
+    /// Dernier bloc reçu en mode réveil : rien à montrer en direct.
+    wake: bool,
+    /// Niveau de trame maximal de `buf[..scanned]` (trames complètes).
+    peak: f32,
+    scanned: usize,
 }
 
 fn ms(rate: u32, ms: usize) -> usize {
@@ -54,8 +66,16 @@ impl Utterance {
         self.speaking
     }
 
+    /// Audio de la demande ou de la réponse en cours (fréquence native), pour
+    /// une transcription provisoire. Vide au repos, pendant un dépassement et
+    /// en attente du mot de réveil.
+    pub(super) fn live_samples(&self) -> &[f32] {
+        if self.speaking && !self.wake { &self.buf } else { &[] }
+    }
+
     pub(super) fn feed(&mut self, samples: &[f32], rate: u32, kind: Kind) -> Segment {
         let wake = kind == Kind::Wake;
+        self.wake = wake;
         let silence = if wake { WAKE_SILENCE_MS } else { END_SILENCE_MS };
         if rate == 0 || samples.iter().any(|s| !s.is_finite()) {
             *self = Self::default();
@@ -63,16 +83,26 @@ impl Utterance {
         }
         if rate != self.rate {
             let was = self.speaking || self.skipping;
-            *self = Self { rate, ..Self::default() };
+            *self = Self { rate, wake, ..Self::default() };
             if was {
                 return Segment::Discard;
             }
         }
         if self.speaking {
             self.buf.extend_from_slice(samples);
-            let ended = if wake { phrase_ended } else { request_ended };
-            if self.buf.len() >= ms(rate, silence as usize) && ended(&self.buf, rate, silence) {
+            let ended = if wake {
+                phrase_ended(&self.buf, rate, silence)
+            } else {
+                // Ne mesurer que les nouvelles trames complètes et le silence final.
+                let frame = ms(rate, FRAME_MS).max(1);
+                let end = self.buf.len() / frame * frame;
+                self.peak = self.peak.max(frame_peak(&self.buf[self.scanned..end], rate));
+                self.scanned = end;
+                request_ended(&self.buf, rate, silence, self.peak)
+            };
+            if self.buf.len() >= ms(rate, silence as usize) && ended {
                 self.speaking = false;
+                (self.peak, self.scanned) = (0.0, 0);
                 let mut buf = std::mem::take(&mut self.buf);
                 let voice = buf.len().saturating_sub(ms(rate, silence as usize));
                 // Un « oui » immédiat, sans pré-roll, peut durer moins de 250 ms.
@@ -85,11 +115,12 @@ impl Utterance {
                 buf.truncate(voice + ms(rate, KEEP_TAIL_MS));
                 return Segment::Speech(resample(&buf, rate, 16_000));
             }
-            if self.buf.len() > ms(rate, if wake { 2_000 } else { MAX_MS }) {
+            if self.buf.len() > ms(rate, if wake { WAKE_MAX_MS } else { MAX_MS }) {
                 self.speaking = false;
                 self.skipping = true;
                 self.buf = Vec::new();
-                return Segment::Discard;
+                (self.peak, self.scanned) = (0.0, 0);
+                return if wake { Segment::Discard } else { Segment::TooLong };
             }
             return Segment::Waiting;
         }
@@ -214,17 +245,70 @@ mod tests {
         assert!(!u.active());
     }
 
-    #[test]
-    fn too_long_is_discarded_until_silence() {
+    /// Phrase longue entière : un seul segment, sans coupure ni plafond à 12 s.
+    fn long_request(secs: usize, kind: Kind) {
         let mut u = Utterance::default();
-        let out = run(&mut u, &voice(15_000));
-        assert!(matches!(&out[..], [Segment::Discard]));
-        assert!(!u.active());
-        // Le retour du silence réarme ; la fin isolée n'est jamais envoyée.
+        u.feed(&silence(500), RATE, kind);
+        let mut out = Vec::new();
+        for b in voice(secs * 1_000).chunks(ms(RATE, 50)) {
+            out.push(u.feed(b, RATE, kind));
+        }
+        assert!(out.iter().all(|s| matches!(s, Segment::Waiting)));
+        assert!(u.active() && u.live_samples().len() >= ms(RATE, secs * 1_000));
+        for b in silence(500).chunks(ms(RATE, 50)) { out.push(u.feed(b, RATE, kind)); }
+        let [Segment::Speech(s)] = &out[out.len() - 1..] else { panic!("fin non détectée à 500 ms") };
+        // Voix + pré-roll (≤ 300 ms) + 200 ms gardés, en 16 kHz.
+        assert!((16 * secs * 1_000..=16 * (secs * 1_000 + 500)).contains(&s.len()), "{}", s.len());
+        assert!(!u.active() && u.live_samples().is_empty());
+    }
+
+    #[test]
+    fn twenty_seconds_request_is_one_segment() {
+        long_request(20, Kind::Request);
+    }
+
+    #[test]
+    fn sixty_seconds_request_or_reply_is_one_segment() {
+        long_request(60, Kind::Request);
+        long_request(60, Kind::Reply);
+    }
+
+    #[test]
+    fn long_request_softer_after_a_loud_onset_still_ends_on_silence_only() {
+        let mut u = Utterance::default();
+        let mut phrase = voice(1_000);
+        phrase.extend(voice(40_000).into_iter().map(|s| s / 15.));
+        assert!(run(&mut u, &phrase).is_empty(), "coupure dans la partie plus basse");
+        assert!(run(&mut u, &silence(450)).is_empty());
+        assert!(matches!(run(&mut u, &silence(50)).as_slice(), [Segment::Speech(_)]));
+    }
+
+    #[test]
+    fn too_long_is_reported_then_skipped_until_silence() {
+        let mut u = Utterance::default();
+        let out = run(&mut u, &voice(MAX_MS + 1_000));
+        assert!(matches!(&out[..], [Segment::TooLong]));
+        assert!(!u.active() && u.live_samples().is_empty());
+        // La fin isolée n'est jamais envoyée ; le retour du silence réarme.
+        assert!(run(&mut u, &voice(3_000)).is_empty());
+        assert!(u.live_samples().is_empty());
         assert!(run(&mut u, &silence(1_000)).is_empty());
         let mut next = voice(800);
         next.extend(silence(1_000));
         assert!(matches!(&run(&mut u, &next)[..], [Segment::Speech(_)]));
+    }
+
+    #[test]
+    fn wake_stays_short_and_is_never_shown_live() {
+        let mut u = Utterance::default();
+        let out: Vec<_> = voice(2_500).chunks(ms(RATE, 50)).map(|b| u.feed(b, RATE, Kind::Wake))
+            .filter(|s| !matches!(s, Segment::Waiting)).collect();
+        assert!(matches!(&out[..], [Segment::Discard]));
+        let mut u = Utterance::default();
+        u.feed(&voice(500), RATE, Kind::Wake);
+        assert!(u.active() && u.live_samples().is_empty());
+        u.feed(&voice(50), RATE, Kind::Request);
+        assert!(!u.live_samples().is_empty());
     }
 
     #[test]

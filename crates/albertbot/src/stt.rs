@@ -4,6 +4,7 @@ use anyhow::Result;
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber};
 use std::path::Path;
 use std::sync::Mutex;
+use tokio::sync::oneshot;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 /// Environnement ONNX Runtime du processus. Il n'y en a qu'un : la
@@ -47,6 +48,10 @@ impl Engine {
     }
 
     fn transcribe(&mut self, audio: &[f32]) -> Result<String> {
+        self.decode(audio, None)
+    }
+
+    fn decode(&mut self, audio: &[f32], live: Option<&oneshot::Sender<String>>) -> Result<String> {
         if audio.is_empty() || audio.iter().all(|s| s.abs() < 0.0001) {
             return Ok(String::new());
         }
@@ -66,6 +71,18 @@ impl Engine {
                 params.set_print_timestamps(false);
                 params.set_temperature_inc(0.0);
                 params.set_suppress_nst(true);
+                if let Some(tx) = live {
+                    // 384 trames de 20 ms suffisent aux six dernières secondes.
+                    // Ne pas calculer les 30 s de contexte de la passe finale.
+                    params.set_audio_ctx(384);
+                    params.set_single_segment(true);
+                    // `full` appelle le rappel de façon synchrone et n'en garde
+                    // pas le pointeur. Le Sender reste emprunté jusqu'au retour.
+                    unsafe {
+                        params.set_abort_callback(Some(preview_cancelled));
+                        params.set_abort_callback_user_data(std::ptr::from_ref(tx).cast_mut().cast());
+                    }
+                }
                 state.full(params, audio)?;
                 let mut text = String::new();
                 for segment in state.as_iter() {
@@ -79,11 +96,13 @@ impl Engine {
                         .collect();
                     let avg_logprob = (!logprobs.is_empty()).then(|| logprobs.iter().sum::<f32>() / logprobs.len() as f32);
                     if !is_speech_segment(no_speech, avg_logprob) {
-                        crate::note!("[transcription] segment écarté (non-parole {no_speech:.2}, confiance {avg_logprob:?})");
+                        if live.is_none() {
+                            crate::note!("[transcription] segment écarté (non-parole {no_speech:.2}, confiance {avg_logprob:?})");
+                        }
                         continue;
                     }
                     let kept = drop_credit_sentences(&piece);
-                    if kept.trim() != piece.trim() {
+                    if live.is_none() && kept.trim() != piece.trim() {
                         crate::note!("[transcription] générique parasite écarté");
                     }
                     text.push_str(&kept);
@@ -271,6 +290,25 @@ pub(crate) fn loaded() -> Option<&'static str> {
     PREPARATION.lock().expect("préparation").as_ref().filter(|p| p.state == Load::Loaded).map(|p| p.id)
 }
 
+/// Le relâchement, l’annulation ou la fin de phrase ferme le récepteur.
+unsafe extern "C" fn preview_cancelled(data: *mut std::ffi::c_void) -> bool {
+    // Voir Engine::decode : lecture seule, sans rappel de Whisper.
+    unsafe { &*data.cast::<oneshot::Sender<String>>() }.is_closed()
+}
+
+fn usable(id: &str) -> bool {
+    loaded() == Some(id) && !matches!(crate::models::state(id), crate::models::State::Failed(_) | crate::models::State::Missing)
+}
+
+/// Facultatif : ni chargement ni attente derrière une transcription prioritaire.
+/// Parakeet ne permet pas d'interrompre un appel natif ; l'extrait est borné en amont.
+pub(crate) fn try_preview(samples: &[f32], tx: &oneshot::Sender<String>) -> Option<String> {
+    let mut slot = MODEL.try_lock().ok()?;
+    let (id, engine) = slot.as_mut()?;
+    if tx.is_closed() || !usable(id) { return None; }
+    engine.decode(samples, Some(tx)).ok()
+}
+
 pub(crate) fn transcribe_loaded(samples: &[f32], stopped: impl Fn() -> bool) -> Result<String> {
     // Ne pas faire la queue derrière un chargement potentiellement très long.
     let requested = loaded().ok_or_else(|| anyhow::anyhow!(load_error()))?;
@@ -278,7 +316,7 @@ pub(crate) fn transcribe_loaded(samples: &[f32], stopped: impl Fn() -> bool) -> 
     // Le tour a pu être annulé pendant qu'une autre transcription occupait le moteur.
     if stopped() { return Ok(String::new()); }
     let (id, engine) = slot.as_mut().ok_or_else(|| anyhow::anyhow!(load_error()))?;
-    anyhow::ensure!(*id == requested && loaded() == Some(*id) && !matches!(crate::models::state(id), crate::models::State::Failed(_) | crate::models::State::Missing), load_error());
+    anyhow::ensure!(*id == requested && usable(id), load_error());
     engine.transcribe(samples)
 }
 
@@ -297,6 +335,17 @@ pub(crate) fn load_error() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_decode_skips_a_busy_engine_and_observes_receiver_cancellation() {
+        let (tx, rx) = oneshot::channel();
+        let _busy = MODEL.lock().unwrap();
+        assert!(try_preview(&[0.2], &tx).is_none());
+        let ptr = std::ptr::from_ref(&tx).cast_mut().cast();
+        assert!(!unsafe { preview_cancelled(ptr) });
+        drop(rx);
+        assert!(unsafe { preview_cancelled(ptr) });
+    }
 
     #[test]
     fn speech_is_rejected_before_touching_an_unprepared_engine() {

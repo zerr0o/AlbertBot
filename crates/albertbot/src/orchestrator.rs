@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
@@ -200,6 +200,58 @@ enum Input {
     Notifications,
 }
 
+/// Un aperçu appartient à une seule prise de parole. Aucune file d'attente :
+/// si le moteur tarde, le prochain extrait repart des mots les plus récents.
+#[derive(Default)]
+struct LiveText {
+    skip: usize, // pré-roll de la touche : ne pas afficher ce qui précède l'appui
+    sampled: usize,
+    pending: Option<oneshot::Receiver<String>>,
+    hidden: bool,
+}
+
+impl LiveText {
+    fn snapshot(&mut self, samples: &[f32], rate: usize) -> Option<Vec<f32>> {
+        let speech = samples.get(self.skip..)?;
+        if rate == 0 || speech.len().saturating_sub(self.sampled) < rate * 7 / 10 { return None; }
+        self.sampled = speech.len();
+        Some(speech[speech.len().saturating_sub(rate * 6)..].to_vec())
+    }
+
+    fn tick(&mut self, d: &Deps, request: Option<(&[f32], &Arc<AtomicBool>)>) {
+        if self.hidden { return; }
+        if let Some(rx) = &mut self.pending {
+            match rx.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                Ok(text) if !text.trim().is_empty() => {
+                    // Vérifier avant toute coupe d’affichage. Si un secret est
+                    // détecté, ne pas en montrer la suite au prochain extrait.
+                    self.hidden = !crate::confirm::safe_text(&text);
+                    d.hud.live_text(if self.hidden { "" } else { &text }, request.map(|(_, flag)| flag));
+                }
+                _ => (),
+            }
+            self.pending = None;
+        }
+        if self.hidden || stt::loaded().is_none() { return; }
+        let rate = d.native_rate;
+        let recent = match request {
+            Some((samples, _)) => self.snapshot(samples, rate as usize),
+            None => self.snapshot(&d.audio_state.lock().expect("audio").capture, rate as usize),
+        };
+        let Some(samples) = recent else { return };
+        let (tx, rx) = oneshot::channel();
+        self.pending = Some(rx);
+        tokio::task::spawn_blocking(move || {
+            // Ne pas décoder le silence de fin juste avant le traitement final.
+            let tail = &samples[samples.len().saturating_sub(rate as usize * 2 / 5)..];
+            if tx.is_closed() || !speech::has_speech(tail, rate) { return; }
+            let audio = audio::resample(&samples, rate, 16_000);
+            if let Some(text) = stt::try_preview(&audio, &tx) { let _ = tx.send(text); }
+        });
+    }
+}
+
 struct Turn {
     /// Relâchement du PTT, ou lancement d'une demande non vocale. Une dictée
     /// ou un nouvel appui peuvent commencer avant la fin de ce tour.
@@ -229,6 +281,7 @@ struct Orchestrator {
     /// Début de l'appui en cours, indépendant du tour précédent.
     pressed: Instant,
     look_target: Option<crate::agent::LookTarget>,
+    ptt_live: Option<LiveText>,
     /// Touches et boutons actuellement enfoncés.
     down: HashSet<Trigger>,
     /// Phrases dictées à transcrire et taper, dans l'ordre.
@@ -282,6 +335,7 @@ impl Orchestrator {
             turn: None,
             pressed: Instant::now(),
             look_target: None,
+            ptt_live: None,
             down: HashSet::new(),
             dictation,
             dictating: None,
@@ -331,7 +385,8 @@ impl Orchestrator {
     /// Démarre l'enregistrement. Le pré-roll (ce que le micro a capté juste
     /// avant l'appui) garde le début du premier mot ; il n'est repris qu'au
     /// repos, car pendant un tour le micro a pu capter la voix de l'assistant.
-    fn start_recording(&mut self, pressed: Instant) {
+    /// Renvoie le nombre d’échantillons à exclure de l’aperçu.
+    fn start_recording(&mut self, pressed: Instant) -> usize {
         self.drop_listener();
         if let Some(turn) = &mut self.turn { turn.reply = None; }
         let keep_preroll = self.state == State::Ready && !self.deps.voice.playing();
@@ -341,6 +396,7 @@ impl Orchestrator {
         let preroll: Vec<f32> = audio.preroll.drain(..).collect();
         audio.capture = if keep_preroll { preroll } else { Vec::new() };
         audio.recording = true;
+        audio.capture.len()
     }
 
     /// Retire de l'enregistrement tout ce qui a été capté, rééchantillonné en 16 kHz.
@@ -361,7 +417,7 @@ impl Orchestrator {
     fn start_listening(&mut self, pressed: Instant) {
         self.answering = self.deps.confirm.begin_answer();
         self.interrupted = self.turn.is_some() || self.deps.voice.playing();
-        self.start_recording(pressed);
+        let skip = self.start_recording(pressed);
         if self.answering.is_some() {
             // L'utilisateur répond à une question : le tour continue.
             self.deps.voice.silence();
@@ -376,12 +432,14 @@ impl Orchestrator {
         if self.answering.is_none() {
             self.look_target = crate::agent::LookTarget::pin(&self.deps.agent);
             if self.look_target.is_none() {
+                self.ptt_live = Some(LiveText { skip, ..Default::default() });
                 self.deps.hud.status(hud::State::Listening, tr("enregistrement", "recording"));
             }
         }
     }
 
     fn stop_listening(&mut self, released: Instant) {
+        self.ptt_live = None;
         if self.audio_lost() { return; }
         self.deps.audio_state.lock().expect("audio").recording = false;
         crate::keyblock::clear();
@@ -623,6 +681,15 @@ impl Orchestrator {
     fn tick(&mut self) {
         if self.audio_lost() { return; }
         self.follow_transcription();
+        if let Some(live) = &mut self.ptt_live {
+            if self.deps.hud.state() == hud::State::Listening
+                && !self.deps.confirm.is_pending() && self.deps.confirm.available() {
+                live.tick(&self.deps, None);
+            } else {
+                self.ptt_live = None;
+                self.deps.hud.live_text("", None);
+            }
+        }
         if self.dictating.is_some() {
             self.mute.update(Some(self.pressed.elapsed()));
             let ended = {
@@ -787,6 +854,7 @@ impl Orchestrator {
     fn interrupt(&mut self, why: &str, key_at: Option<Instant>) {
         self.drop_listener();
         self.dictating = None;
+        self.ptt_live = None;
         self.answering = None;
         self.cancel_turn(why, key_at);
         self.deps.confirm.clear();
@@ -1020,6 +1088,79 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_audio_skips_preroll_and_copies_only_recent_speech_at_most_every_700_ms() {
+        let mut live = LiveText { skip: 300, ..Default::default() };
+        let mut audio = vec![0.9; 300];
+        audio.extend([0.3; 699]);
+        assert!(live.snapshot(&audio, 1000).is_none());
+        audio.push(0.3);
+        assert_eq!(live.snapshot(&audio, 1000).unwrap(), vec![0.3; 700]);
+        audio.extend([0.4; 699]);
+        assert!(live.snapshot(&audio, 1000).is_none());
+        audio.extend([0.5; 20_000]);
+        assert_eq!(live.snapshot(&audio, 1000).unwrap(), vec![0.5; 6000]);
+        assert_eq!(audio.len(), 21_699, "la passe finale garde tout l’audio");
+    }
+
+    #[tokio::test]
+    async fn ptt_preview_is_local_and_expires_on_release_escape_or_sensitive_text() {
+        Deps::simulated(async |deps, _, messages| {
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            let start = Instant::now();
+            for escape in [false, true] {
+                orch.start_listening(start);
+                messages.try_iter().for_each(drop);
+                let (tx, rx) = oneshot::channel();
+                orch.ptt_live.as_mut().unwrap().pending = Some(rx);
+                orch.tick();
+                assert!(messages.try_recv().is_err());
+                tx.send("provisoire f4-private".into()).unwrap();
+                orch.tick();
+                assert!(matches!(messages.try_recv(), Ok(hud::AppMsg::Live { text, presented: None }) if text == "provisoire f4-private"));
+                assert!(orch.turn.is_none());
+                let (late, rx) = oneshot::channel();
+                orch.ptt_live.as_mut().unwrap().pending = Some(rx);
+                if escape { orch.escape(Some(start)); } else { orch.stop_listening(start + Duration::from_secs(2)); }
+                assert!(orch.idle() && orch.ptt_live.is_none() && late.is_closed());
+                assert!(!messages.try_iter().any(|m| matches!(m, hud::AppMsg::Live { .. })));
+            }
+            orch.start_listening(start);
+            let (tx, rx) = oneshot::channel();
+            orch.ptt_live.as_mut().unwrap().pending = Some(rx);
+            tx.send("password=f4-private-123".into()).unwrap();
+            orch.tick();
+            assert!(orch.ptt_live.as_ref().unwrap().hidden);
+            assert!(matches!(messages.try_iter().last(), Some(hud::AppMsg::Live { text, .. }) if text.is_empty()));
+            orch.escape(Some(start));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn dictation_and_confirmation_never_start_a_preview() {
+        Deps::simulated(async |deps, _, messages| {
+            let mut cfg = (*config::get()).clone();
+            cfg.dictation.mute_output = false;
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+                let now = Instant::now();
+                orch.start_dictation(now, 42);
+                orch.tick();
+                assert!(orch.ptt_live.is_none());
+                orch.escape(Some(now));
+                let confirm = orch.deps.confirm.clone();
+                let mut prompt = Box::pin(confirm.ask("Lire ?", "Lire A ?"));
+                assert!(futures::poll!(&mut prompt).is_pending());
+                orch.start_listening(now);
+                orch.tick();
+                assert!(orch.answering.is_some() && orch.ptt_live.is_none());
+                orch.escape(Some(now));
+                assert!(!prompt.await);
+                assert!(!messages.try_iter().any(|m| matches!(m, hud::AppMsg::Live { .. })));
+            }).await;
+        }).await;
+    }
 
     #[tokio::test]
     async fn stream_loss_interrupts_capture_without_reporting_silence() {

@@ -100,6 +100,8 @@ impl State {
 #[derive(Debug, Clone)]
 pub enum AppMsg {
     Status { state: State, detail: String, presented: Option<Arc<AtomicBool>> },
+    /// Transcription provisoire de l’écoute affichée, jamais transmise au modèle.
+    Live { text: String, presented: Option<Arc<AtomicBool>> },
     /// Les réglages ont changé : replacer le HUD (coin, écran).
     Place,
     OpenSettings,
@@ -110,17 +112,50 @@ pub(crate) const DETAIL_LIMIT: usize = 160;
 const HUD_WIDTH: f32 = 420.;
 const CONFIRM_HEIGHT: f32 = 196.;
 const HUD_HEIGHT: f32 = 116.; // en-tête et quatre lignes de 17 px
+/// Caractères gardés avant la mesure de la ligne provisoire.
+const LIVE_LIMIT: usize = 96;
+
+/// Fin de la transcription provisoire, sur une seule ligne : sans contrôle ni
+/// marque de direction qui pourrait déplacer le libellé voisin, à partir d’un
+/// début de mot si possible, jamais sur une marque combinante. « … » si coupée.
+fn live_tail(text: &str) -> String {
+    let format = |c: char| matches!(c as u32, 0x61c | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff);
+    let clean: String = text.chars().filter(|&c| !format(c)).collect();
+    let clean = clean.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let Some((cut, _)) = clean.char_indices().rev().nth(LIVE_LIMIT - 1).filter(|&(i, _)| i > 0) else { return clean };
+    let start = if clean[..cut].ends_with(' ') { cut } else { next_start(&clean, cut) };
+    format!("…{}", &clean[start..])
+}
+
+/// Début lisible suivant `from` : après une espace, sinon après un caractère.
+fn next_start(text: &str, from: usize) -> usize {
+    let joins = |c: char| matches!(c as u32, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff
+        | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff | 0xe0000..=0xe01ef);
+    let rest = &text[from..];
+    let skip = match rest.find(' ') {
+        Some(i) if i + 1 < rest.len() => i + 1,
+        _ => rest.chars().next().map_or(0, char::len_utf8),
+    };
+    let rest = &rest[skip..];
+    from + skip + rest.find(|c| !joins(c)).unwrap_or(rest.len())
+}
 
 /// Poignée d'envoi vers le HUD, clonable et utilisable depuis tout thread.
 #[derive(Clone)]
 pub struct Handle {
     tx: Sender<AppMsg>,
-    last: std::sync::Arc<std::sync::Mutex<State>>,
+    last: Arc<std::sync::Mutex<Shown>>,
+}
+
+/// Dernier statut envoyé et son témoin de présentation éventuel.
+struct Shown {
+    state: State,
+    presented: Option<Arc<AtomicBool>>,
 }
 
 impl Handle {
     pub fn new(tx: Sender<AppMsg>) -> Self {
-        Self { tx, last: std::sync::Arc::new(std::sync::Mutex::new(State::Boot)) }
+        Self { tx, last: Arc::new(std::sync::Mutex::new(Shown { state: State::Boot, presented: None })) }
     }
 
     pub fn status(&self, state: State, detail: &str) {
@@ -144,16 +179,25 @@ impl Handle {
         let mut last = self.last.lock().expect("hud");
         // Les retours de dictée et de parole peuvent arriver depuis un autre
         // thread. Seule la clôture de la question peut remplacer son libellé.
-        if *last == State::Confirm { return; }
-        *last = state;
+        if last.state == State::Confirm { return; }
+        *last = Shown { state, presented: presented.clone() };
         let _ = self.tx.send(AppMsg::Status { state, detail, presented });
+    }
+
+    /// Texte provisoire sous l’écoute en cours. `shown` : témoin de l’invite
+    /// mains libres, conservé tel quel ; `None` : écoute PTT sans
+    /// témoin. Tout autre statut, même envoyé ensuite, efface ou ignore ce texte.
+    pub(crate) fn live_text(&self, text: &str, shown: Option<&Arc<AtomicBool>>) {
+        let last = self.last.lock().expect("hud");
+        if last.state != State::Listening || !Hud::same(shown, last.presented.as_ref()) { return; }
+        let _ = self.tx.send(AppMsg::Live { text: live_tail(text), presented: shown.cloned() });
     }
 
     pub(crate) fn dismiss_prompt(&self) {
         let mut last = self.last.lock().expect("hud");
-        if *last != State::Confirm { return; }
-        *last = State::Thinking;
-        let _ = self.tx.send(AppMsg::Status { state: *last, detail: String::new(), presented: None });
+        if last.state != State::Confirm { return; }
+        *last = Shown { state: State::Thinking, presented: None };
+        let _ = self.tx.send(AppMsg::Status { state: State::Thinking, detail: String::new(), presented: None });
     }
 
     /// Replace le HUD selon les réglages courants (coin, écran).
@@ -167,7 +211,7 @@ impl Handle {
 
     /// Dernier état envoyé.
     pub fn state(&self) -> State {
-        *self.last.lock().expect("hud")
+        self.last.lock().expect("hud").state
     }
 }
 
@@ -417,6 +461,7 @@ fn pin_audio_fault(h: &mut Hud, faults: &crate::audio::StreamFaults, resize: &mu
     let Some(detail) = faults.message() else { return false };
     if h.state == State::Error && h.detail.as_ref() == detail { return false; }
     if let Some(flag) = h.presented.take() { flag.store(false, Ordering::Release); }
+    h.live = SharedString::default();
     *resize = h.state.resize_for(State::Error).or(*resize);
     h.state = State::Error;
     h.detail = detail.into();
@@ -459,8 +504,13 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                                 h.state = state;
                                 h.detail = detail.into();
                                 h.presented = presented;
+                                h.live = SharedString::default();
                                 h.retry_prompt = false;
                                 cx.notify();
+                            }),
+                            // Le pont revérifie : un statut du même lot l’emporte.
+                            AppMsg::Live { text, presented } => hud.update(app, |h, cx| {
+                                if h.live_text(text, presented.as_ref()) { cx.notify(); }
                             }),
                             AppMsg::Quit => {}
                         }
@@ -878,6 +928,8 @@ struct Hud {
     state: State,
     detail: SharedString,
     presented: Option<Arc<AtomicBool>>,
+    /// Transcription provisoire (`live_tail`), vide hors écoute.
+    live: SharedString,
     /// Première trame occultée : attendre le retour de visibilité avant de redessiner.
     retry_prompt: bool,
     opacity: f32,
@@ -887,6 +939,24 @@ struct Hud {
 }
 
 impl Hud {
+    /// Même écoute : le témoin présenté, toujours valide, ou aucun des deux (PTT).
+    fn same(shown: Option<&Arc<AtomicBool>>, presented: Option<&Arc<AtomicBool>>) -> bool {
+        match (shown, presented) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) && a.load(Ordering::Acquire),
+            _ => false,
+        }
+    }
+
+    /// Le pont revérifie : un statut ou un retrait du témoin l’emporte. Vrai si redessin.
+    fn live_text(&mut self, text: String, shown: Option<&Arc<AtomicBool>>) -> bool {
+        if self.state != State::Listening || !Self::same(shown, self.presented.as_ref()) || self.live.as_ref() == text {
+            return false;
+        }
+        self.live = text.into();
+        true
+    }
+
     /// Le pont appelle cette méthode même si les compteurs restent fixes.
     fn tick(&mut self, count: usize) -> bool {
         let changed = self.running != count;
@@ -898,6 +968,7 @@ impl Hud {
                 if !visible() {
                     flag.store(false, Ordering::Release);
                     self.presented = None;
+                    return !std::mem::take(&mut self.live).is_empty();
                 }
             } else if self.retry_prompt && visible() {
                 self.retry_prompt = false;
@@ -908,11 +979,29 @@ impl Hud {
     }
 }
 
+/// Ligne provisoire mesurée : retirer des mots en tête jusqu’à ce que la fin tienne.
+fn live_line(window: &Window, text: &SharedString, max: gpui::Pixels) -> SharedString {
+    let body = text.strip_prefix('…').unwrap_or(text);
+    let (mut start, mut cut) = (0, body.len() != text.len());
+    loop {
+        let line: SharedString = if cut { format!("…{}", &body[start..]).into() } else { text.clone() };
+        let mut run = window.text_style().to_run(line.len());
+        run.font = gpui::font(theme::FONT_UI);
+        if start == body.len() || window.text_system().shape_line(line.clone(), px(12.), &[run], None).width <= max {
+            return line;
+        }
+        start = next_start(body, start);
+        cut = true;
+    }
+}
+
 impl Render for Hud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Ni fondu ni troncature pour une question ou une destination à acquitter.
         let full_text = self.state == State::Confirm || self.presented.is_some();
         self.retry_prompt = false;
+        // La ligne provisoire n’est ajoutée que si le libellé intégral garde sa place.
+        let mut live_room = self.presented.is_none();
         if let Some(flag) = &self.presented {
             let viewport = window.viewport_size();
             let mut run = window.text_style().to_run(self.detail.len());
@@ -920,11 +1009,18 @@ impl Render for Hud {
             let layout = window.text_system().shape_text(
                 self.detail.clone(), px(12.), &[run], Some(viewport.width - px(36.)), None,
             );
-            let fits = layout.is_ok_and(|lines| lines.len() == 1 && lines[0].size(px(17.)).height + px(48.) <= viewport.height);
+            let fits = layout.is_ok_and(|lines| lines.len() == 1 && {
+                let height = lines[0].size(px(17.)).height + px(48.);
+                live_room = height + px(23.) <= viewport.height;
+                height <= viewport.height
+            });
             if !fits {
                 // Si une question déjà présentée ne tient plus, aucun rendu
                 // suivant ne peut rétablir l’accord pour cette même question.
-                if flag.swap(false, Ordering::AcqRel) { self.presented = None; }
+                if flag.swap(false, Ordering::AcqRel) {
+                    self.presented = None;
+                    self.live = SharedString::default();
+                }
             } else if !flag.load(Ordering::Acquire) {
                 let flag = flag.clone();
                 cx.on_next_frame(window, move |h, window, _| {
@@ -940,6 +1036,8 @@ impl Render for Hud {
                 });
             }
         }
+        let live = (!self.live.is_empty() && live_room)
+            .then(|| live_line(window, &self.live, window.viewport_size().width - px(36.)));
         // Surface, ligne et textes : jetons sombres de Prime Agent Studio.
         div()
             .size_full()
@@ -978,9 +1076,19 @@ impl Render for Hud {
                     .line_height(px(17.))
                     .text_color(gpui::rgb(if full_text { theme::TEXT } else { theme::MUTED }))
                     .when(full_text, |d| d.font_family(theme::FONT_MONO))
-                    .when(!full_text, |d| d.line_clamp(4).text_ellipsis())
+                    .when(!full_text, |d| d.line_clamp(if live.is_some() { 2 } else { 4 }).text_ellipsis())
                     .child(self.detail.clone()),
             )
+            // Provisoire : fin des derniers mots, une ligne, sans troncature du libellé.
+            .children(live.map(|text| {
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(gpui::rgb(theme::TEXT))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(text)
+            }))
     }
 }
 
@@ -1023,6 +1131,7 @@ pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>)
                     state: State::Boot,
                     detail: tr("chargement", "loading").into(),
                     presented: None,
+                    live: SharedString::default(),
                     retry_prompt: false,
                     opacity: 1.0,
                     unread: crate::inbox::visible_count(),
@@ -1160,7 +1269,7 @@ mod tests {
         let faults = crate::audio::StreamFaults::default();
         let shown = Arc::new(AtomicBool::new(true));
         let mut h = Hud {
-            state: State::Confirm, detail: "?".into(), presented: Some(shown.clone()),
+            state: State::Confirm, detail: "?".into(), presented: Some(shown.clone()), live: "x".into(),
             retry_prompt: false, opacity: 1., unread: 2, running: 0,
         };
         let mut resize = None;
@@ -1170,7 +1279,7 @@ mod tests {
             TEST_CONFIG.sync_scope(Config { language, ..Default::default() }.into(), || {
                 assert!(pin_audio_fault(&mut h, &faults, &mut resize));
                 assert_eq!(h.state, State::Error);
-                assert!(h.detail.contains(word));
+                assert!(h.detail.contains(word) && h.live.is_empty());
                 assert!(!pin_audio_fault(&mut h, &faults, &mut resize));
             });
         }
@@ -1201,6 +1310,99 @@ mod tests {
     }
 
     #[test]
+    fn live_text_only_follows_the_same_listening() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hud = Handle::new(tx);
+        let live = |rx: &Receiver<AppMsg>| match rx.try_recv() {
+            Ok(AppMsg::Live { text, presented }) => Some((text, presented)),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        };
+        // PTT : écoute sans témoin.
+        hud.status(State::Listening, "PTT");
+        let _ = rx.try_recv();
+        hud.live_text(" bonjour\n  Albert\u{202e} ", None);
+        let (text, presented) = live(&rx).unwrap();
+        assert!(text == "bonjour Albert" && presented.is_none());
+        let other = Arc::new(AtomicBool::new(true));
+        hud.live_text("x", Some(&other));
+        assert!(live(&rx).is_none());
+        // Mains libres : seul le témoin présenté et acquitté, jamais remplacé.
+        let shown = hud.present(State::Listening, "Contexte vers https://model.example.org");
+        let _ = rx.try_recv();
+        hud.live_text("trop tôt", Some(&shown));
+        hud.live_text("PTT", None);
+        hud.live_text("autre", Some(&other));
+        assert!(live(&rx).is_none());
+        shown.store(true, Ordering::Release);
+        hud.live_text("hello there", Some(&shown));
+        let (text, presented) = live(&rx).unwrap();
+        assert_eq!(text, "hello there");
+        assert!(Arc::ptr_eq(&presented.unwrap(), &shown) && shown.load(Ordering::Acquire));
+        hud.live_text("PTT", None);
+        assert!(live(&rx).is_none());
+        shown.store(false, Ordering::Release);
+        hud.live_text("révoqué", Some(&shown));
+        assert!(live(&rx).is_none());
+        // Aucun autre état, ni question, ni dictée.
+        for state in [State::Dictation, State::Thinking, State::Ready, State::Confirm] {
+            hud.status(state, "");
+            let _ = rx.try_recv();
+            hud.live_text("tardif", None);
+            assert!(live(&rx).is_none());
+            assert_eq!(hud.state(), state);
+        }
+        hud.dismiss_prompt();
+        let _ = rx.try_recv();
+        hud.live_text("après", None);
+        assert!(live(&rx).is_none());
+    }
+
+    #[test]
+    fn the_bridge_rechecks_live_text_without_touching_the_label() {
+        let shown = Arc::new(AtomicBool::new(true));
+        let mut h = Hud {
+            state: State::Listening, detail: "dest".into(), presented: Some(shown.clone()), live: "".into(),
+            retry_prompt: false, opacity: 1., unread: 0, running: 0,
+        };
+        assert!(!h.live_text("x".into(), None));
+        assert!(!h.live_text("x".into(), Some(&Arc::new(AtomicBool::new(true)))));
+        assert!(h.live_text("x".into(), Some(&shown)));
+        assert!(!h.live_text("x".into(), Some(&shown)), "same text must not redraw");
+        assert_eq!((h.live.as_ref(), h.detail.as_ref()), ("x", "dest"));
+        shown.store(false, Ordering::Release);
+        assert!(!h.live_text("y".into(), Some(&shown)));
+        h.presented = None;
+        h.state = State::Thinking;
+        assert!(!h.live_text("y".into(), None));
+        assert_eq!(h.live.as_ref(), "x");
+    }
+
+    #[test]
+    fn live_tail_keeps_a_readable_unicode_end() {
+        assert_eq!(live_tail("\t\u{200f}l’été\u{0}  est\r\nlà "), "l’été est là");
+        assert_eq!(live_tail(""), "");
+        let words: Vec<String> = (0..60).map(|i| format!("mot{i}")).collect();
+        let tail = live_tail(&words.join(" "));
+        let body = tail.strip_prefix('…').unwrap();
+        assert!(tail.chars().count() <= LIVE_LIMIT + 1 && body.starts_with("mot") && body.ends_with("mot59"));
+        assert!(words.join(" ").ends_with(&format!(" {body}")), "partial first word");
+        // Mot unique : jamais de marque combinante ni de modificateur en tête.
+        for unit in ["e\u{301}", "👍🏽", "日本", "x"] {
+            let tail = live_tail(&unit.repeat(LIVE_LIMIT + 1));
+            let first = tail.strip_prefix('…').unwrap().chars().next().unwrap();
+            assert!(!matches!(first as u32, 0x300..=0x36f | 0x1f3fb..=0x1f3ff), "{tail:?}");
+            assert!(tail.ends_with(unit) && tail.chars().count() <= LIVE_LIMIT + 1);
+        }
+        for i in 0..400 {
+            let text = "ab 🇫🇷 é\u{301}  ".repeat(i % 40);
+            let start = next_start(&text, 0);
+            assert!(text.is_char_boundary(start));
+            let _ = live_tail(&text);
+        }
+    }
+
+    #[test]
     fn ready_mission_count_is_live_even_without_notifications() {
         use crate::config::{Config, TEST_CONFIG};
         use crate::i18n::Language;
@@ -1213,7 +1415,7 @@ mod tests {
                 cfg.notifications.enabled = enabled;
                 TEST_CONFIG.sync_scope(cfg.into(), || {
                     let mut view = Hud {
-                        state: State::Ready, detail: "PTT".into(), presented: None,
+                        state: State::Ready, detail: "PTT".into(), presented: None, live: "".into(),
                         retry_prompt: false, opacity: 1., unread: 0, running: 0,
                     };
                     for (n, expected) in [(2, many), (1, single), (0, State::Ready.label())] {

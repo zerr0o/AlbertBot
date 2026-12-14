@@ -12,7 +12,7 @@ include!("hud_view.rs");
 
 pub fn check(test: &mut TestAppContext) {
     let (view, cx) = test.add_window_view(|_, _| Hud {
-        state: State::Ready, detail: tr("Essai", "Test").into(), presented: None,
+        state: State::Ready, detail: tr("Essai", "Test").into(), presented: None, live: "".into(),
         retry_prompt: false, opacity: 1., unread: 123, running: 1,
     });
     let resize = |cx: &mut VisualTestContext, height| {
@@ -122,5 +122,62 @@ pub fn check(test: &mut TestAppContext) {
         cx.update(|w, cx| w.test_next_frame(cx));
         assert!(flag.load(Ordering::Acquire), "first complete presentation not acknowledged");
     }
+    live(&view, cx, &destinations);
     resize(cx, HUD_HEIGHT);
+}
+
+// Transcription provisoire : fin lisible sur une ligne, sous un libellé intact,
+// sans retirer l’accusé de la destination présentée ni redessiner pour rien.
+fn live(view: &Entity<Hud>, cx: &mut VisualTestContext, destinations: &str) {
+    cx.simulate_resize(size(px(HUD_WIDTH), px(HUD_HEIGHT)));
+    cx.run_until_parked();
+    CLEAR.set(true);
+    let speech = tr(
+        "je voudrais que tu ouvres le rapport trimestriel puis que tu résumes les trois points importants pour l’équipe de demain matin",
+        "I would like you to open the quarterly report and then summarize the three important points for the team tomorrow morning",
+    );
+    let long_destination = "0123456789abcdef".repeat(10);
+    for (shown, detail, speech, room) in [
+        (false, tr("Parlez", "Speak").to_string(), speech.to_string(), true),
+        (false, "PTT".to_string(), "👍🏽 日本語 é\u{301}".repeat(12) + " fin", true),
+        (true, destinations.to_string(), speech.to_string(), true),
+        (true, long_destination, speech.to_string(), false),
+    ] {
+        let flag = shown.then(|| Arc::new(AtomicBool::new(true)));
+        super::begin_frame();
+        BOXES.set(None);
+        let _ = Window::test_text(true);
+        view.update_in(cx, |v, _, cx| {
+            v.state = State::Listening;
+            v.detail = detail.clone().into();
+            v.presented = flag.clone();
+            v.live = "".into();
+            v.opacity = 1.;
+            assert!(v.live_text(live_tail(&speech), flag.as_ref()), "live text refused");
+            assert!(!v.live_text(live_tail(&speech), flag.as_ref()), "redraw for the same text");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let scene = super::frame();
+        let texts = Window::test_text(false);
+        let (_, b) = BOXES.get().unwrap();
+        let end = speech.rsplit(' ').next().unwrap();
+        let line = texts.iter().find(|(t, _)| t.ends_with(end) && *t != detail);
+        if shown { wrapped(&scene, b, &detail); }
+        if !room {
+            assert!(line.is_none(), "provisional text displaced a full destination");
+        } else {
+            let (text, bounds) = line.expect("provisional text not shown");
+            assert!(text.starts_with('…') && speech.ends_with(text.trim_start_matches('…')), "unreadable end {text:?}");
+            assert!(bounds.top() >= b.bottom() && bounds.bottom() <= px(HUD_HEIGHT) && bounds.right() <= px(HUD_WIDTH - 16.));
+            // Les émojis de la sonde sont polychromes, hors de la trace monochrome.
+            let mut glyphs: Vec<_> = scene.iter().filter(|(x, y, c)| !c.is_whitespace() && bounds.contains(&point(px(*x), px(*y)))).collect();
+            glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert!(glyphs.windows(2).all(|p| (p[1].1 - p[0].1).abs() <= 1.), "provisional text wrapped");
+            assert!(glyphs.iter().map(|g| g.2).eq(text.chars().filter(|c| !c.is_whitespace() && c.len_utf16() == 1)), "clipped provisional text {text:?}");
+        }
+        cx.update(|w, cx| w.test_next_frame(cx));
+        if let Some(flag) = flag { assert!(flag.load(Ordering::Acquire), "acknowledgment lost"); }
+    }
+    view.update_in(cx, |v, _, _| { v.presented = None; v.live = "".into(); v.state = State::Ready; });
 }
