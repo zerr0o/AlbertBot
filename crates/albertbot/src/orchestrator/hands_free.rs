@@ -91,18 +91,27 @@ impl Session {
         }
     }
 
-    fn begin_decode(&mut self, d: &Deps, now: Instant) -> oneshot::Sender<Option<String>> {
-        // Couper dès la fin de phrase, sans prendre la suite ni le bip dans le tampon.
+    fn finish_capture(&mut self, d: &Deps, now: Instant) {
+        // Désarmer avant le bip pour qu’il n’entre jamais dans le tampon.
         d.audio_state.lock().expect("audio").hands_free = None;
         self.trace(d, now, "hf_captured");
         self.listening = None;
-        self.issued = now;
-        self.utterance = Utterance::default();
-        self.samples.clear();
         if self.awake() {
             if config::get().audio.cues { d.voice.cue(false); }
             d.hud.status(hud::State::Thinking, "Transcription · touche de parole pour annuler");
         }
+    }
+
+    fn begin_decode(&mut self, d: &Deps, now: Instant) -> oneshot::Sender<Option<String>> {
+        // Dans la première seconde de reprise (500 ms de silence inclus), un
+        // son bref peut être du bruit ou un vrai « oui ». Vérifier sans couper
+        // le micro, changer de témoin ni renouveler le délai de cinq secondes.
+        let early = self.follow_up && self.listening.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1));
+        if !early { self.finish_capture(d, now); }
+        self.issued = now;
+        self.last_audio = now;
+        self.utterance = Utterance::default();
+        self.samples.clear();
         let (tx, rx) = oneshot::channel();
         self.decoding = Some(rx);
         tx
@@ -110,17 +119,28 @@ impl Session {
 
     fn tick(&mut self, d: &Deps, now: Instant) -> Action {
         if let Some(rx) = &mut self.decoding {
-            let expected = if self.phase == Phase::Request { hud::State::Thinking } else { hud::State::Listening };
+            let checking = self.listening.is_some();
+            let expected = if self.phase == Phase::Request && !checking { hud::State::Thinking } else { hud::State::Listening };
             if d.hud.state() != expected || !self.shown.load(Ordering::Acquire) { return self.reset(d, now, "hf_hud"); }
-            let result = match rx.try_recv() {
-                Ok(Some(text)) => text,
-                Err(oneshot::error::TryRecvError::Empty) if now.duration_since(self.issued) < Duration::from_secs(15) => return Action::Wait,
+            match rx.try_recv() {
+                Ok(Some(text)) => {
+                    self.decoding = None;
+                    if checking && words(&text).is_empty() {
+                        self.trace(d, now, "hf_empty");
+                    } else {
+                        let action = self.decoded(&text, &d.hud, now);
+                        if checking && matches!(action, Action::Send(_)) { self.finish_capture(d, now); }
+                        if action == Action::Reset { self.trace(d, now, "hf_rejected"); }
+                        return action;
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) if now.duration_since(self.issued) < Duration::from_secs(15) => {
+                    if !checking { return Action::Wait; }
+                }
                 _ => return Action::Error,
-            };
-            self.decoding = None;
-            let action = self.decoded(&result, &d.hud, now);
-            if action == Action::Reset { self.trace(d, now, "hf_rejected"); }
-            return action;
+            }
+            // Continuer à vider le tampon pendant la vérification : ne pas
+            // perdre le premier mot prononcé entre-temps.
         }
         if d.hud.state() != hud::State::Listening { return self.reset(d, now, "hf_hud"); }
         if !self.shown.load(Ordering::Acquire) {
@@ -166,6 +186,8 @@ impl Session {
             Segment::Waiting => Action::Wait,
             Segment::Discard if wake => Action::Wait,
             Segment::Discard => self.reset(d, now, "hf_discard"),
+            // Ne jamais écraser une transcription encore en cours (p. ex. « annule »).
+            Segment::Speech(_) if self.decoding.is_some() => self.reset(d, now, "hf_overflow"),
             Segment::Speech(samples) => {
                 let tx = self.begin_decode(d, now);
                 tokio::task::spawn_blocking(move || {
@@ -211,7 +233,6 @@ impl Orchestrator {
     }
 
     fn listen_at(&mut self, now: Instant) {
-        let captured = self.listener.as_ref().is_some_and(|s| s.awake() && s.decoding.is_some());
         if self.listener.is_none() {
             if self.deps.hud.state() != hud::State::Ready || !self.deps.voice.quiet_for_listening(true) {
                 self.follow_up_until = None;
@@ -224,12 +245,13 @@ impl Orchestrator {
             }
             return;
         }
+        let session = self.listener.as_mut().expect("écoute active");
+        let captured = session.awake() && session.decoding.is_some() && session.listening.is_none();
         if !self.deps.voice.quiet_for_listening(captured) {
-            if let Some(s) = &self.listener { s.trace(&self.deps, now, "hf_output"); }
+            session.trace(&self.deps, now, "hf_output");
             self.drop_listener();
             return;
         }
-        let session = self.listener.as_mut().expect("écoute active");
         match session.tick(&self.deps, now) {
             Action::Wait => (),
             Action::Reset => self.drop_listener(),
@@ -240,7 +262,7 @@ impl Orchestrator {
                 self.deps.hud.status(hud::State::Error, stt::load_error());
             }
             Action::Send(text) => {
-                if captured && session.shown.load(Ordering::Acquire) && self.deps.voice.quiet_for_listening(true)
+                if session.listening.is_none() && session.shown.load(Ordering::Acquire) && self.deps.voice.quiet_for_listening(true)
                     && !self.deps.confirm.is_pending() && self.deps.confirm.available() {
                     self.start_turn(Input::HandsFree(text));
                 } else { self.drop_listener(); }
@@ -451,13 +473,82 @@ mod tests {
                 }
                 let tx = s.begin_decode(&orch.deps, now);
                 orch.listen_at(now);
-                assert!(orch.listener.is_some() && !orch.deps.voice.quiet_for_listening(false));
+                assert!(orch.listener.is_some() && orch.deps.voice.quiet_for_listening(false));
+                assert!(queue.lock().unwrap().chunks.is_empty());
                 tx.send(Some("Oui".into())).unwrap();
                 orch.listen_at(now);
                 assert!(orch.turn.is_some() && orch.listener.is_none());
                 assert_eq!(queue.lock().unwrap().chunks.len(), 1, "le bip de fin n'est pas tronqué");
                 orch.cancel_turn("test", None);
             }).await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn empty_early_follow_up_keeps_the_same_window_and_the_words_spoken_during_decode() {
+        Deps::simulated(async |d, queue, _| {
+            let mut cfg = (*config::get()).clone();
+            cfg.audio.cues = true;
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                for (capture_ms, decode_ms, text) in [(686, 202, ""), (699, 203, "…")] {
+                    let now = Instant::now();
+                    let mut s = Session::new(&d.hud, now, true);
+                    s.shown.store(true, Ordering::Release);
+                    assert_eq!(s.tick(&d, now), Action::Wait);
+                    queue.lock().unwrap().render(&mut [0.; 5000], 1);
+                    assert_eq!(s.tick(&d, now), Action::Wait);
+                    let shown = s.shown.clone();
+                    let at = now + Duration::from_millis(capture_ms);
+                    let tx = s.begin_decode(&d, at);
+                    assert!(queue.lock().unwrap().chunks.is_empty(), "bip de fin prématuré");
+                    assert_eq!(d.hud.state(), hud::State::Listening);
+                    for _ in 0..4 { mic(&d, 0.3); }
+                    tx.send(Some(text.into())).unwrap();
+                    let decoded = at + Duration::from_millis(decode_ms);
+                    assert_eq!(s.tick(&d, decoded), Action::Wait);
+                    assert_eq!(s.listening, Some(now));
+                    assert!(Arc::ptr_eq(&shown, &s.shown) && queue.lock().unwrap().chunks.is_empty());
+                    assert_eq!(s.tick(&d, decoded + Duration::from_millis(50)), Action::Wait);
+                    assert!(s.utterance.active(), "début de la vraie réponse perdu");
+                }
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn early_check_preserves_timeout_cancel_filters_and_short_replies() {
+        Deps::simulated(async |d, queue, _| {
+            let start = Instant::now();
+            let mut cfg = (*config::get()).clone();
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                for (text, expected) in [("", Action::Wait), ("Annule !", Action::Reset), ("Stop.", Action::Suspend),
+                    ("password=fake-private-1234", Action::Reset), ("Oui.", Action::Send("Oui.".into())),
+                    ("Non", Action::Send("Non".into()))] {
+                    let mut s = Session::new(&d.hud, start, true);
+                    s.shown.store(true, Ordering::Release);
+                    assert_eq!(s.tick(&d, start), Action::Wait);
+                    let tx = s.begin_decode(&d, start + Duration::from_millis(700));
+                    for i in 15..19 {
+                        mic(&d, 0.);
+                        assert_eq!(s.tick(&d, start + Duration::from_millis(i*50)), Action::Wait);
+                    }
+                    tx.send(Some(text.into())).unwrap();
+                    mic(&d, 0.);
+                    assert_eq!(s.tick(&d, start + Duration::from_millis(950)), expected);
+                    if text.is_empty() {
+                        for i in 20..100 {
+                            mic(&d, 0.);
+                            assert_eq!(s.tick(&d, start + Duration::from_millis(i*50)), Action::Wait);
+                        }
+                        mic(&d, 0.);
+                        assert_eq!(s.tick(&d, start + START_LIMIT), Action::Reset);
+                    }
+                }
+                assert!(queue.lock().unwrap().chunks.is_empty());
+                let log = std::fs::read_to_string(d.lat.path()).unwrap();
+                assert!(log.contains("hf_empty") && log.contains("hf_timeout") && !log.contains("fake-private"));
+            });
         }).await;
     }
 

@@ -21,7 +21,7 @@ fn code(s: &str) -> &str {
         | "auth" | "not_configured" | "timeout" | "network" | "server_error" | "stream_interrupted" | "incomplete"
         | "model_not_found" | "invalid_request" | "provider_error" | "missing_provider" | "model_init"
         | "stt_loaded" | "stt_slow" | "stt_init" | "stt_run"
-        | "hf_request" | "hf_follow_up" | "hf_captured" | "hf_timeout" | "hf_audio_gap" | "hf_overflow"
+        | "hf_request" | "hf_follow_up" | "hf_captured" | "hf_empty" | "hf_timeout" | "hf_audio_gap" | "hf_overflow"
         | "hf_hud" | "hf_guard" | "hf_output" | "hf_discard" | "hf_rejected" | "hf_stt_error" | "hf_cancel" => s,
         _ => "unknown",
     }
