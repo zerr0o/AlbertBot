@@ -1,5 +1,6 @@
-//! Page « Activité » : missions de fond (suivi, arrêt, reprise, décisions,
-//! bilan), puis modèle et limites sous la liste.
+//! Page « Activité » : réglages des missions (modèle et limites), puis missions
+//! de fond paginées (suivi, arrêt, reprise, décisions, bilan) et processus de
+//! fond en lecture seule.
 use super::model::{effort_text, EFFORTS};
 use super::pages::{num, number};
 use super::ui::{self, c, Kind};
@@ -19,6 +20,12 @@ pub struct Subagents {
     list: Vec<Info>,
     /// Identifiant de la rangée dépliée.
     open: Option<String>,
+    /// Page de missions voulue, gardée au rafraîchissement et recalée à l'affichage.
+    page: usize,
+    /// Processus de fond : libellé, état et horaires, non terminé. Actifs d'abord.
+    processes: Vec<(String, String, bool)>,
+    /// Afficher aussi les processus terminés repliés.
+    all_processes: bool,
 }
 
 impl Subagents {
@@ -29,11 +36,16 @@ impl Subagents {
             compact: field(window, cx, "80000", line, |s, v| num(v, &mut s.cfg.subagents.compact_tokens)),
             list: Vec::new(),
             open: None,
+            page: 0,
+            processes: Vec::new(),
+            all_processes: false,
         }
     }
 
     pub fn reload(&mut self) {
         self.list = newest_first(subagents::snapshot());
+        self.page = paging(self.list.len(), self.page).0;
+        self.processes = crate::tools::process::activity();
     }
 }
 
@@ -123,23 +135,12 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     }));
     let a = &s.subagents;
     div()
-        .child(ui::page_title(tr("Activité", "Activity"), tr("Missions · décisions · réglages", "Missions · decisions · settings")))
+        .child(ui::page_title(tr("Activité", "Activity"), tr("Réglages · missions · décisions", "Settings · missions · decisions")))
         .child(ui::help(tr(
             "Les tâches longues tournent en missions de fond. Suivez, arrêtez ou reprenez-les ici : le bilan est le même qu'à la voix. Mêmes outils et autorisations que l'agent principal (PowerShell, MCP, dossiers), sauf Computer Use. Journal accessible si l’historique est activé.",
             "Long tasks run as background missions. Follow, stop or resume them here: the report is the same as by voice. Same tools and permissions as the main agent (PowerShell, MCP, folders), except Computer Use. The journal is available if history is on.",
         )).pb(px(18.)))
-        .child(
-            ui::section(
-                tr("Missions", "Missions"),
-                Some(tr(
-                    "Plus récente en haut · cliquer ou Entrée pour déplier.",
-                    "Newest first · click or press Enter to expand.",
-                )),
-            )
-            .when(!a.list.is_empty(), |d| d.child(ui::status(FAINT, summary(&a.list))))
-            .child(render_list(a, s.compact, cx)),
-        )
-        .child(ui::label(tr("Réglages des missions", "Mission settings")).pt(px(28.)).pb(px(10.)))
+        .child(ui::label(tr("Réglages des missions", "Mission settings")).pb(px(10.)))
         .child(ui::section(tr("Fournisseur", "Provider"), Some(tr("Fournisseurs déclarés sur la page Modèle.", "Providers declared on the Model page."))).child(provider).child(model))
         .child(ui::section(
             tr("Effort de raisonnement par défaut", "Default reasoning effort"),
@@ -166,13 +167,37 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             ),
             number(&a.compact, "tokens"),
         ))
+        .child(ui::label(tr("Suivi", "Monitoring")).pt(px(28.)).pb(px(10.)))
+        .child(
+            ui::section(
+                tr("Missions", "Missions"),
+                Some(tr(
+                    "Plus récente en haut · 10 par page · cliquer ou Entrée pour déplier.",
+                    "Newest first · 10 per page · click or press Enter to expand.",
+                )),
+            )
+            .when(!a.list.is_empty(), |d| d.child(ui::status(FAINT, summary(&a.list))))
+            .child(render_list(a, s.compact, cx)),
+        )
+        .child(
+            ui::section(
+                tr("Processus de fond", "Background processes"),
+                Some(tr(
+                    "Début · état · dernier contrôle (15 s). Arrêt du groupe à la voix, avec les autorisations PowerShell.",
+                    "Start · state · last check (15 s). Ask by voice to stop a group. PowerShell permissions apply.",
+                )),
+            )
+            .child(render_processes(a, s.compact, cx)),
+        )
 }
 
 fn render_list(a: &Subagents, compact: bool, cx: &mut Context<Settings>) -> Div {
     if a.list.is_empty() {
         return ui::status(FAINT, tr("Aucune mission pour l'instant.", "No missions yet."));
     }
-    div().flex().flex_col().children(a.list.iter().map(|info| {
+    let (page, pages, rows) = paging(a.list.len(), a.page);
+    let total = a.list.len();
+    div().flex().flex_col().children(a.list[rows.clone()].iter().map(|info| {
         let open = a.open.as_deref() == Some(info.id.as_str());
         let key = info.id.clone();
         let stop_id = info.id.clone();
@@ -257,12 +282,107 @@ fn render_list(a: &Subagents, compact: bool, cx: &mut Context<Settings>) -> Div 
                 )
             })
     }))
+    .when(pages > 1, |d| {
+        // Précédent et Suivant restent en place aux bornes, grisés et inactifs.
+        let step = |id: &'static str, text: &'static str, to: Option<usize>| {
+            ui::button(id, text, Kind::Secondary)
+                .when(to.is_none(), |b| b.tab_stop(false).cursor_default().opacity(0.5))
+                .when_some(to, |b, to| b.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    if e.click_count() != 1 { return; }
+                    this.page_focus.focus(window);
+                    this.subagents.page = to;
+                    cx.notify();
+                })))
+        };
+        let (first, last, n) = (rows.start + 1, rows.end, page + 1);
+        let count = crate::tr_fmt!("{first}–{last} sur {total} · page {n}/{pages}", "{first}–{last} of {total} · page {n}/{pages}");
+        d.child(
+            div()
+                .pt(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(step("sub-prev", tr("Précédent", "Previous"), page.checked_sub(1)))
+                .child(div().flex_1().min_w(px(0.)).truncate().text_center().text_size(px(TEXT_META)).text_color(c(MUTED)).child(count))
+                .child(step("sub-next", tr("Suivant", "Next"), (page + 1 < pages).then_some(page + 1))),
+        )
+    })
+}
+
+/// Missions par page.
+const PAGE: usize = 10;
+
+/// Page affichée (recalée si la liste a rétréci), nombre de pages et rangées visibles.
+fn paging(len: usize, wanted: usize) -> (usize, usize, std::ops::Range<usize>) {
+    let pages = len.div_ceil(PAGE).max(1);
+    let page = wanted.min(pages - 1);
+    (page, pages, page * PAGE..len.min((page + 1) * PAGE))
+}
+
+/// Terminés visibles sans dépliage, après tous les actifs.
+const RECENT: usize = 3;
+
+/// Nombre de rangées affichées : tous les actifs, puis quelques terminés.
+fn shown(list: &[(String, String, bool)], all: bool) -> usize {
+    if all { list.len() } else { (list.iter().filter(|p| p.2).count() + RECENT).min(list.len()) }
+}
+
+fn render_processes(a: &Subagents, compact: bool, cx: &mut Context<Settings>) -> Div {
+    if a.processes.is_empty() {
+        return ui::status(FAINT, tr("Aucun processus lancé pour l'instant.", "No processes started yet."));
+    }
+    let n = shown(&a.processes, a.all_processes);
+    let folded = shown(&a.processes, false);
+    let more = a.processes.len() - folded;
+    div()
+        .flex()
+        .flex_col()
+        .children(a.processes[..n].iter().map(|(name, state, active)| {
+            let row = div().flex().overflow_hidden().border_b_1().border_color(c(LINE_SOFT));
+            // Compact : horaires sous le nom pour ne rien tronquer.
+            let row = if compact { row.flex_col().gap(px(2.)).py(px(6.)) } else { row.h(px(ROW_H)).items_center().gap(px(12.)) };
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w(px(0.))
+                    .when(!compact, |d| d.flex_1())
+                    .child(ui::dot(if *active { BLUE } else { FAINT }))
+                    .child(ui::mono(name.clone()).min_w(px(0.)).truncate().text_color(c(if *active { TEXT } else { MUTED }))),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .when(compact, |d| d.pl(px(14.)))
+                    .when(!compact, |d| d.flex_none())
+                    .text_size(px(TEXT_META))
+                    .text_color(c(if *active { MUTED } else { FAINT }))
+                    .child(state.clone()),
+            )
+        }))
+        .when(more > 0, |d| {
+            let text = if a.all_processes {
+                tr("Masquer les terminés", "Hide finished").to_string()
+            } else {
+                crate::tr_fmt!("Afficher les terminés (+{more})", "Show finished (+{more})")
+            };
+            d.child(div().pt(px(8.)).flex().child(ui::button("proc-more", text, Kind::Secondary).on_click(cx.listener(
+                |this, e: &ClickEvent, window, cx| {
+                    if e.click_count() != 1 { return; }
+                    this.page_focus.focus(window);
+                    this.subagents.all_processes = !this.subagents.all_processes;
+                    cx.notify();
+                },
+            ))))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     // Imports explicites : le glob `gpui::*` apporte un attribut `test` qui masque celui de std.
-    use super::{chosen_model, newest_first, one_line, summary};
+    use super::{chosen_model, newest_first, one_line, paging, shown, summary, RECENT};
     use crate::config::{Config, Provider};
     use crate::subagents::{Info, State};
 
@@ -296,5 +416,26 @@ mod tests {
         let text = summary(&list);
         assert!(text.starts_with("1 ") && text.contains("· 2 "), "{text}");
         assert_eq!(one_line("Corrige\r\n  le  test\tvite"), "Corrige le test vite");
+    }
+
+    #[test]
+    fn all_active_processes_stay_visible_when_folded() {
+        let row = |active| (String::new(), String::new(), active);
+        let mut list = vec![row(true); 5];
+        list.extend(vec![row(false); 10]);
+        assert_eq!(shown(&list, false), 5 + RECENT);
+        assert_eq!(shown(&list, true), 15);
+        assert_eq!(shown(&list[5..7], false), 2);
+        assert_eq!(shown(&[], false), 0);
+    }
+
+    #[test]
+    fn missions_page_by_ten_and_clamp_when_list_shrinks() {
+        assert_eq!(paging(0, 0), (0, 1, 0..0));
+        assert_eq!(paging(10, 1), (0, 1, 0..10));
+        assert_eq!(paging(23, 0), (0, 3, 0..10));
+        assert_eq!(paging(23, 2), (2, 3, 20..23));
+        // Liste réduite de 23 à 12 : la page 3 devient la dernière, la 2.
+        assert_eq!(paging(12, 2), (1, 2, 10..12));
     }
 }

@@ -167,8 +167,8 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::setting_row(
             tr("Confirmer chaque commande PowerShell", "Confirm each PowerShell command"),
             tr(
-                "Désactivé : l’agent principal exécute PowerShell sans demander, avec vos droits Windows actuels. Une commande peut modifier ou supprimer des fichiers hors des dossiers autorisés. Activez puis appliquez pour demander un accord à chaque commande. Les missions de fond suivent les mêmes règles.",
-                "Off: the main agent runs PowerShell without asking, with your current Windows rights. A command can change or delete files outside the allowed folders. Turn on and apply to approve each command. Background missions follow the same rules.",
+                "Désactivé : l’agent principal exécute PowerShell sans demander, avec vos droits Windows actuels. Une commande peut modifier ou supprimer des fichiers hors des dossiers autorisés. Activez puis appliquez pour demander un accord à chaque commande. S’applique aussi aux missions de fond et aux lancements ou arrêts de processus de fond.",
+                "Off: the main agent runs PowerShell without asking, with your current Windows rights. A command can change or delete files outside the allowed folders. Turn on and apply to approve each command. Also applies to background missions and to starting or stopping background processes.",
             ),
             ui::toggle("ask-powershell", s.cfg.files.ask_powershell, false, cx.listener(
                 |this, checked: &bool, _, cx| {
@@ -179,7 +179,10 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
         ))
         .child(ui::setting_row(
             tr("Délai maximal d'une commande", "Command timeout"),
-            tr("Au-delà, la commande PowerShell est arrêtée. Vide : 60 s.", "After this time, the PowerShell command is stopped. Empty: 60 s."),
+            tr(
+                "Commandes courtes seulement : au-delà, la commande PowerShell est arrêtée. Les processus de fond n’ont pas de délai. Vide : 60 s.",
+                "Short commands only: after this time, the PowerShell command is stopped. Background processes have no timeout. Empty: 60 s.",
+            ),
             number(&s.tools.timeout, "s"),
         ))
 }

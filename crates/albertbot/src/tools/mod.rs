@@ -6,6 +6,7 @@ pub(crate) use files::{Evidence, Expected};
 mod heure;
 pub mod mcp;
 mod shell;
+pub mod process;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -28,11 +29,13 @@ pub struct Ctx {
     confirm: Arc<Confirm>,
     background: bool,
     blocked: AtomicBool,
+    // Un arrêt doit viser une entrée réellement observée pendant ce tour.
+    listed_jobs: std::sync::Mutex<Vec<String>>,
 }
 
 impl Ctx {
     pub fn new(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
-        Self { cancel, confirm, background: false, blocked: AtomicBool::new(false) }
+        Self { cancel, confirm, background: false, blocked: AtomicBool::new(false), listed_jobs: Default::default() }
     }
 
     pub(crate) fn background(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
@@ -87,6 +90,7 @@ pub struct Registry {
     /// Absent quand le pilotage de l’écran est désactivé.
     desktop: Option<Arc<Desktop>>,
     files: files::Files,
+    jobs: Arc<process::Manager>,
     /// Chemin original pour détecter les redirections avant de toucher une fiche.
     pub(crate) skills_dir: std::path::PathBuf,
     mcp: mcp::Hub,
@@ -113,7 +117,7 @@ impl Registry {
         let (mcp, errors) = mcp::Hub::connect(&cfg.mcp).await;
         let files = files::Files::new(&cfg.files, &log_path.with_file_name(crate::agent::PROJECTS_FILE));
         let desktop = cfg.agent.computer_use.then_some(desktop);
-        (Self { desktop, files, skills_dir: crate::config::skills_dir(), mcp, log_path, agenda_wake: Arc::default() }, errors)
+        (Self { desktop, files, jobs: process::shared(), skills_dir: crate::config::skills_dir(), mcp, log_path, agenda_wake: Arc::default() }, errors)
     }
 
     /// Vrai registre sans bureau ni MCP : seul `root/ok` (créé par l’appelant)
@@ -121,6 +125,7 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn simulated(root: &std::path::Path) -> Self {
         Self {
+            jobs: Arc::new(process::Manager::new(root.join(process::FILE))),
             desktop: None, files: files::Files::simulated(&root.join("ok"), &root.join(crate::agent::PROJECTS_FILE)), mcp: mcp::Hub::default(),
             skills_dir: root.join("ok/skills"), log_path: root.join("latency.jsonl"), agenda_wake: Arc::default(),
         }
@@ -171,6 +176,7 @@ impl Registry {
         }
         schemas.extend(files::schemas());
         schemas.push(shell::spec(self.files.ask_powershell));
+        schemas.extend(process::schemas());
         schemas.extend(self.mcp.schemas());
         schemas
     }
@@ -199,6 +205,10 @@ impl Registry {
     /// Réveil partagé avec `agenda_watch::run`.
     pub(crate) fn agenda_wake(&self) -> Arc<crate::agenda_watch::Wake> {
         self.agenda_wake.clone()
+    }
+
+    pub(crate) async fn process(&self, name: &str, args: &Value, ctx: &Ctx, request: &str) -> Result<Output> {
+        self.jobs.execute(&self.files, name, args, ctx, request).await.map(Output::Text)
     }
 
     pub async fn execute(&self, name: &str, args: Value, ctx: &Ctx) -> Result<Output> {

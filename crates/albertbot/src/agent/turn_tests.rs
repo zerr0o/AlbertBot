@@ -593,6 +593,44 @@ async fn look_is_explicit_read_only_and_not_remembered() {
 }
 
 #[tokio::test]
+async fn a_server_is_found_and_stopped_in_a_later_turn_without_the_desktop() {
+    bilingual(async |c| {
+        let result = |query: &Value| -> Value {
+            let last = query["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["role"], "tool");
+            serde_json::from_str(last["content"].as_str().unwrap()).unwrap()
+        };
+        let label = tr("Page web 8000", "Website 8000");
+        let args = json!({"kind":"server", "label":label, "command":"demo.cmd"});
+        let launch = async {
+            let first = c.send(json!({"tool_calls":[action(0,"process_start",&args.to_string())]})).await;
+            let tools = first["tools"].as_array().unwrap();
+            for name in ["process_start", "process_list", "process_stop"] {
+                assert!(tools.iter().any(|t| t["function"]["name"] == name));
+            }
+            assert!(!tools.iter().any(|t| t["function"]["name"] == "computer_act"));
+            let started = result(&c.send(json!({"content":tr("Lancement actif.", "Process running.")})).await);
+            assert_eq!(started["status"], "running");
+        };
+        tokio::join!(c.agent.turn(tr("Lance le serveur.", "Start the server.").into(), Arc::default()), launch);
+        c.agent.conversation.clear().unwrap();
+        let stop = async {
+            c.send(json!({"tool_calls":[action(0,"process_list","{}")]})).await;
+            let list = result(&c.send(json!({"tool_calls":[action(0,"process_stop",r#"{"id":"p1"}"#)]})).await);
+            assert_eq!(list[0]["label"], label);
+            assert_eq!(list[0]["id"], "p1");
+            let stopped = result(&c.send(json!({"content":tr("Serveur arrêté.", "Server stopped.")})).await);
+            assert_eq!(stopped["status"], "stopped");
+        };
+        tokio::join!(c.agent.turn(tr("Arrête le serveur de la page web.", "Stop the web page server.").into(), Arc::default()), stop);
+        assert_eq!(c.events("tool_exec"), 3);
+        let file = c.root.0.join("processes.json");
+        assert!(!fs::read_to_string(&file).unwrap().contains(label));
+        fs::remove_file(file).unwrap();
+    }).await;
+}
+
+#[tokio::test]
 async fn weather_request_runs_a_long_shell_command_without_any_question() {
     bilingual(async |c| {
         // Objet météo fictif, converti en JSON puis relu. Ni Web, ni profil, ni secret.

@@ -395,6 +395,8 @@ pub(crate) fn redact_value(v: &Value) -> Value {
             o.iter()
                 .map(|(k, v)| {
                     let v = match v {
+                        // Ni la commande ni son dossier dans les archives de tours et missions.
+                        _ if k == "arguments" && o.get("name").and_then(Value::as_str) == Some("process_start") => json!("{}"),
                         Value::String(s) if is_key(k) && !s.is_empty() => Value::String(MASK.into()),
                         _ => redact_value(v),
                     };

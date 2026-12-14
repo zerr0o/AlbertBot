@@ -167,8 +167,8 @@ fn deletion(s: &Settings, cx: &mut Context<Settings>) -> Div {
         let question = match kind {
             Erase::Diagnostics => tr("Effacer les mesures de cette session et les 32 derniers diagnostics ? Les nouvelles mesures continueront.",
                 "Clear this session’s metrics and the last 32 diagnostics? New metrics will still be recorded."),
-            Erase::History => tr("Effacer la conversation, les tours, les captures archivées, les missions et leurs alertes ? Les rappels, l’agenda, les fichiers produits et les exports de diagnostic restent en place. Action irréversible.",
-                "Clear conversation, turns, archived images, missions and their alerts? Reminders, calendar entries, output files and diagnostic exports are kept. This cannot be undone."),
+            Erase::History => tr("Effacer la conversation, les tours, les captures archivées, les missions, leurs alertes et les processus terminés ? Les processus actifs, rappels, événements, fichiers produits et exports restent en place. Action irréversible.",
+                "Clear conversation, turns, archived images, missions, their alerts and finished process records? Active processes, reminders, events, output files and exports are kept. This cannot be undone."),
         };
         // Même identifiant que le bouton d’origine : le focus passe à Annuler,
         // jamais à la confirmation. Un second Entrée annule la demande.
@@ -230,8 +230,8 @@ fn privacy(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 s.journal.confirm = None;
                 cx.notify();
             })))))
-        .child(ui::help(tr("Fichiers non chiffrés. Le modèle choisi reçoit le contenu nécessaire, même sans historique. Les rappels demandés sont enregistrés séparément.",
-            "Files are not encrypted. The selected model receives the required content even with history off. Requested reminders are saved separately.")))
+        .child(ui::help(tr("Fichiers non chiffrés. Le modèle choisi reçoit le contenu nécessaire, même sans historique. Les rappels et le suivi des processus actifs restent enregistrés même sans historique.",
+            "Files are not encrypted. The selected model receives the required content even with history off. Reminders and active process records are saved even with history off.")))
         .child(deletion(s, cx))
 }
 

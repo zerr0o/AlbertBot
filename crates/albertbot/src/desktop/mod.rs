@@ -36,8 +36,23 @@ pub enum Action {
 
 #[derive(Debug)]
 pub struct ActOutcome {
+    /// Actions terminées. Si le lot s'arrête, l'action suivante a pu commencer.
     pub executed: usize,
-    pub stopped_early: bool,
+    pub foreground_changed: bool,
+}
+
+/// Un changement de premier plan arrête le lot sans erreur : rien n'est
+/// rejoué ni tapé dans la nouvelle fenêtre. L'annulation reste une erreur.
+fn run_batch(len: usize, cancelled: &dyn Fn() -> bool, moved: &dyn Fn() -> bool,
+    mut step: impl FnMut(usize, &dyn Fn() -> bool) -> Result<()>) -> Result<ActOutcome> {
+    let stop = || cancelled() || moved();
+    for idx in 0..len {
+        if let Err(e) = step(idx, &stop) {
+            if cancelled() || !moved() { return Err(e); }
+            return Ok(ActOutcome { executed: idx, foreground_changed: true });
+        }
+    }
+    Ok(ActOutcome { executed: len, foreground_changed: false })
 }
 
 impl Action {
@@ -212,7 +227,8 @@ impl Desktop {
 
     /// Exécute des actions sur la capture `frame_id`, qui doit être la dernière.
     /// `cancelled` (Échap, nouvelle demande) interrompt la séquence entre deux
-    /// actions, pendant une frappe et pendant une attente.
+    /// actions, pendant une frappe et pendant une attente. Un changement de
+    /// premier plan l'arrête aussi, sans erreur : voir `run_batch`.
     pub fn act(&self, frame_id: &str, actions: Vec<Action>, cancelled: &dyn Fn() -> bool) -> Result<ActOutcome> {
         if actions.is_empty() || actions.len() > 12 {
             bail!("INVALID : 1 à 12 actions par act");
@@ -224,29 +240,25 @@ impl Desktop {
             .ok_or_else(|| anyhow::anyhow!("STALE_FRAME : {frame_id} n'est plus la dernière capture, reobserve"))?;
         let _slot = self.input.lock().expect("input mutex");
         let mut inp = InputSession::new();
-        let stop = || cancelled() || windows::foreground_hwnd() != frame_meta.foreground_window_id;
+        let moved = || windows::foreground_hwnd() != frame_meta.foreground_window_id;
         let cfg = &crate::config::get().agent;
-        let mut executed = 0usize;
-        let mut stopped_early = false;
-        for (idx, action) in actions.iter().enumerate() {
+        run_batch(actions.len(), cancelled, &moved, |idx, stop| {
+            let action = &actions[idx];
             if idx > 0 {
-                inp.wait(gap_before(&actions[idx - 1], action, cfg) as u32, &stop)?;
+                inp.wait(gap_before(&actions[idx - 1], action, cfg) as u32, stop)?;
             }
-            if stop() {
-                stopped_early = true;
-                break;
-            }
+            if stop() { bail!("STOPPED"); }
             // La capture, et non le rectangle courant, sert de référence.
             windows::validate_expected(frame_meta.window_id, frame_meta.window_rect, frame_meta.foreground_window_id, true)
                 .map_err(|code| anyhow::anyhow!("{code} : l'écran a changé depuis la capture, reobserve"))?;
             match action {
                 Action::Click { x, y, button } => {
                     let (px, py) = to_physical(*x, *y, &frame_meta);
-                    inp.click(px, py, *button, &stop)?;
+                    inp.click(px, py, *button, stop)?;
                 }
                 Action::DoubleClick { x, y, button } => {
                     let (px, py) = to_physical(*x, *y, &frame_meta);
-                    inp.double_click(px, py, *button, &stop)?;
+                    inp.double_click(px, py, *button, stop)?;
                 }
                 Action::Move { x, y } => {
                     let (px, py) = to_physical(*x, *y, &frame_meta);
@@ -261,10 +273,10 @@ impl Desktop {
                         .iter()
                         .map(|(a, b)| to_physical(*a, *b, &frame_meta))
                         .collect();
-                    inp.drag(px, py, &phys, *button, &stop)?;
+                    inp.drag(px, py, &phys, *button, stop)?;
                 }
                 Action::Scroll { delta_x, delta_y } => {
-                    inp.scroll(*delta_x, *delta_y, &stop)?;
+                    inp.scroll(*delta_x, *delta_y, stop)?;
                 }
                 Action::KeyPress { keys } => {
                     if keys.len() > 8 {
@@ -282,18 +294,17 @@ impl Desktop {
                     inp.key_press(&vks)?;
                 }
                 Action::Type { text } => {
-                    inp.type_text(text, cfg.type_delay_ms, &stop)?;
+                    inp.type_text(text, cfg.type_delay_ms, stop)?;
                 }
                 Action::Wait { ms } => {
                     if !(1..=5000).contains(ms) {
                         bail!("INVALID : wait hors 1-5000 ms");
                     }
-                    inp.wait(*ms, &stop)?;
+                    inp.wait(*ms, stop)?;
                 }
             }
-            executed += 1;
-        }
-        Ok(ActOutcome { executed, stopped_early })
+            Ok(())
+        })
     }
 
     /// Le modèle prend la main : affiche la bordure orange jusqu'à `release`.
@@ -346,6 +357,29 @@ mod tests {
         assert_eq!(export_image(&dir, stamp, "f1", b"second").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(dir.join(format!("{stamp}-f1.jpg"))).unwrap(), b"first");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Win+R, wait 800, type, Enter : le lot s'arrête sans erreur dès que la
+    /// boîte Exécuter prend le premier plan. Le texte et Enter ne partent jamais.
+    #[test]
+    fn a_foreground_change_stops_the_batch_without_typing_the_rest() {
+        use std::cell::Cell;
+        let moved = Cell::new(false);
+        let steps = Cell::new(0);
+        let out = run_batch(4, &|| false, &|| moved.get(), |idx, stop| {
+            if idx > 0 { InputSession::new().wait(800, stop)?; }
+            steps.set(steps.get() + 1);
+            moved.set(true); // la première touche ouvre une autre fenêtre
+            Ok(())
+        }).unwrap();
+        assert_eq!((out.executed, out.foreground_changed, steps.get()), (1, true, 1));
+        // Sans changement, le lot va jusqu'au bout.
+        let out = run_batch(4, &|| false, &|| false, |_, _| Ok(())).unwrap();
+        assert_eq!((out.executed, out.foreground_changed), (4, false));
+        // Échap reste une erreur, même si la fenêtre a aussi changé.
+        assert!(run_batch(4, &|| true, &|| true, |_, stop| InputSession::new().wait(1, stop)).is_err());
+        // Une autre erreur, sans changement de fenêtre, n'est pas masquée.
+        assert!(run_batch(2, &|| false, &|| false, |_, _| bail!("INVALID")).is_err());
     }
 
     #[test]

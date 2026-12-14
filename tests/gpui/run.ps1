@@ -138,6 +138,11 @@ function Prepare-Form {
     $label = Replace-One $label 'State::Interrupted => ' ''
     $badge = Slice $missions '.child(ui::status(color(&info.state)' '.child(ui::mono(info.id.'
     $badge = Replace-One $badge 'color(&info.state), state_text(&info.state)' ('AMBER, ' + $label)
+    # Réglages des sous-agents avant les listes (la page entière n'est pas importée).
+    $order = Slice $missions 'pub fn render(' 'fn render_list('
+    $settingsAt = $order.IndexOf('"Mission settings"', [StringComparison]::Ordinal)
+    $listsAt = $order.IndexOf('tr("Missions", "Missions")', [StringComparison]::Ordinal)
+    if ($settingsAt -lt 0 -or $listsAt -lt $settingsAt) { throw 'Activity settings must precede the mission list' }
     # Vraie liste « Activité » : arrêt et reprise passent par les bouchons de activity.rs.
     $view = (Slice $missions '/// Les sous-agents sont listés' '/// Fournisseur retenu') +
         (Slice $missions '/// Libellé affiché' 'pub fn render(') + (Slice $missions 'fn render_list(' '#[cfg(test)]')

@@ -130,6 +130,7 @@ pub fn erase_idle(kind: Erase, lat: &LatencyLog, conversation: Option<&crate::co
             conversation.and(crate::journal::clear())
                 .and(crate::inbox::clear_missions())
                 .and(crate::subagents::clear_history())
+                .and(crate::tools::process::clear_history())
         }
     };
     if result.is_ok() { Erased::Done } else { Erased::Failed }

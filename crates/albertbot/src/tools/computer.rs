@@ -26,7 +26,7 @@ pub fn schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "computer_act",
-                "description": crate::i18n::tr("Exécute 1-12 actions sur la frame donnée. Coordonnées normalisées 0-1000 (0,0 = coin haut-gauche de la frame ; 1000,1000 = bas-droite). Une pause est insérée automatiquement entre deux actions, et une plus longue entre un clic et une frappe ; pour tout ce qui charge (navigation, vidéo, application), ajoute une action wait explicite de 800-2000 ms avant de reobserver, sinon la capture ne reflétera pas le résultat du clic. Actions : click/double_click/move {x,y,button?}, drag {x,y,path[{x,y}≤20],button?}, scroll {deltaX?,deltaY? ±100, positif=bas/droite}, keypress {keys≤8 noms}, type {text≤2000}, wait {ms 1-5000}. Noms de touches : enter, escape, tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, ctrl, alt, shift, win, f1-f24, a-z, 0-9. Après act, la capture est périmée : reobserve pour agir à nouveau.", "Executes 1–12 actions on the latest foreground frame. Coordinates are normalized from 0 to 1000, top-left to bottom-right. Actions: click/double_click/move {x,y,button?}, drag {x,y,path up to 20 points,button?}, scroll {deltaX?,deltaY? ±100, positive = down/right}, keypress {up to 8 keys}, type {text up to 2000 characters}, wait {ms 1-5000}. Allow 800–2000 ms for loading. The frame expires after an attempt: observe again."),
+                "description": crate::i18n::tr("Exécute 1-12 actions sur la frame donnée. Coordonnées normalisées 0-1000 (0,0 = coin haut-gauche de la frame ; 1000,1000 = bas-droite). Une pause est insérée automatiquement entre deux actions, et une plus longue entre un clic et une frappe ; pour tout ce qui charge (navigation, vidéo, application), ajoute une action wait explicite de 800-2000 ms avant de reobserver, sinon la capture ne reflétera pas le résultat du clic. Actions : click/double_click/move {x,y,button?}, drag {x,y,path[{x,y}≤20],button?}, scroll {deltaX?,deltaY? ±100, positif=bas/droite}, keypress {keys≤8 noms}, type {text≤2000}, wait {ms 1-5000}. Noms de touches : enter, escape, tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, ctrl, alt, shift, win, f1-f24, a-z, 0-9. Un changement de fenêtre au premier plan (menu, boîte de dialogue, Alt+Tab, Win+R) arrête le lot sans rien rejouer : mets l'action qui change de fenêtre en dernier, puis observe à nouveau. N'utilise pas Win+R pour lancer une application. Après act, la capture est périmée : reobserve pour agir à nouveau.", "Executes 1–12 actions on the latest foreground frame. Coordinates are normalized from 0 to 1000, top-left to bottom-right. Actions: click/double_click/move {x,y,button?}, drag {x,y,path up to 20 points,button?}, scroll {deltaX?,deltaY? ±100, positive = down/right}, keypress {up to 8 keys}, type {text up to 2000 characters}, wait {ms 1-5000}. Allow 800–2000 ms for loading. A foreground window change (menu, dialog, Alt+Tab, Win+R) stops the batch and replays nothing: put the action that changes windows last, then observe again. Do not use Win+R to launch apps. The frame expires after an attempt: observe again."),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -146,13 +146,24 @@ pub(super) async fn dispatch(desktop: Arc<impl Seen>, name: &str, mut args: Valu
     if name == "computer_act" {
         let batch = args["actions"].as_array().filter(|a| (1..=12).contains(&a.len()))
             .ok_or_else(|| anyhow::anyhow!(tr("INVALID : 1 à 12 actions.", "INVALID: 1 to 12 actions.")))?;
-        for step in batch {
-            if let Action::Type { text } = parse_action(step)? {
-                if !crate::confirm::safe_text(&text) {
+        let mut run_dialog = false;
+        for (i, step) in batch.iter().enumerate() {
+            match parse_action(step)? {
+                Action::Type { text } if !crate::confirm::safe_text(&text) => {
                     ctx.deny();
                     bail!(tr("Saisie sensible ou illisible refusée.", "Sensitive or unreadable input refused."));
                 }
+                Action::KeyPress { keys } if i + 1 < batch.len() => {
+                    let has = |vk| keys.iter().any(|k| crate::desktop::input::name_to_vk(k) == Some(vk));
+                    run_dialog |= has(0x5B) && has(b'R' as u16);
+                }
+                _ => (),
             }
+        }
+        // Aucun préfixe exécuté : il reste possible d'utiliser l'outil PowerShell autorisé.
+        if run_dialog {
+            bail!(tr("Rien exécuté. Win+R change de fenêtre. Pour lancer, appelle process_start (ou shell pour une commande courte), pas le clavier.",
+                "Nothing executed. Win+R changes windows. Launch via process_start (or shell for a short command), not the keyboard."));
         }
     }
     let cancel = ctx.cancel.clone();
@@ -209,11 +220,21 @@ fn execute(desktop: &Desktop, name: &str, args: &Value, stop: &dyn Fn() -> bool)
             for v in arr {
                 actions.push(parse_action(v)?);
             }
+            let total = actions.len();
             let out = desktop.act(frame_id, actions, stop)?;
+            // Jamais de reprise automatique : le modèle observe la nouvelle fenêtre.
+            let note = if out.foreground_changed {
+                let (done, next) = (out.executed, out.executed + 1);
+                crate::tr_fmt!("Le premier plan a changé : {done}/{total} actions faites, action {next} interrompue (peut-être en partie), suite non exécutée et jamais rejouée. Observer la nouvelle fenêtre avant d’agir.",
+                    "The foreground changed: {done}/{total} actions done, action {next} interrupted (maybe partly), the rest not run and never replayed. Observe the new window before acting.")
+            } else {
+                tr("Capture consommée. Observer à nouveau avant d’agir.", "Frame consumed. Observe again before acting.").to_string()
+            };
             Ok(Output::Text(json!({
                 "executed": out.executed,
-                "stoppedEarly": out.stopped_early,
-                "note": tr("Capture consommée. Observer à nouveau avant d’agir.", "Frame consumed. Observe again before acting."),
+                "stoppedEarly": out.foreground_changed,
+                "foregroundChanged": out.foreground_changed,
+                "note": note,
             }).to_string()))
         }
         "computer_windows" => {
@@ -424,6 +445,16 @@ mod tests {
     }
 
     fn act(actions: Value) -> Value { json!({ "frameId": "f3", "actions": actions }) }
+
+    #[tokio::test]
+    async fn run_then_wait_and_type_is_redirected_before_the_first_key() {
+        let (d, _, ctx) = fixture("normal");
+        let args = act(json!([{"type":"keypress","keys":["Win","R"]}, {"type":"wait","ms":800},
+            {"type":"type","text":"test.cmd"}, {"type":"keypress","keys":["enter"]}]));
+        let err = dispatch(d.clone(), "computer_act", args, &ctx).await.err().unwrap();
+        assert!(err.to_string().contains("process_start") && !ctx.stopped());
+        assert_eq!(d.steps.load(Ordering::Relaxed), 0);
+    }
 
     #[tokio::test]
     async fn enabled_computer_use_never_asks_per_action_in_either_language() {

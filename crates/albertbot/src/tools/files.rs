@@ -159,7 +159,8 @@ impl Files {
         if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
         let paths = raws.map(|r| access::resolve(r, &self.work_dir));
         // Ni lecture de clés ou de notes privées, ni élévation de droits au prochain démarrage.
-        let private = [&self.settings, &self.projects];
+        let jobs = self.projects.with_file_name(super::process::FILE);
+        let private = [&self.settings, &self.projects, &jobs];
         if paths.iter().map(|p| lower(p)).any(|p| private.iter().any(|f| **f == p || (write && f.starts_with(&p)))) {
             ctx.deny();
             bail!(crate::i18n::tr("Fichier protégé. Utilisez les Réglages d’AlbertBot.", "Protected file. Use AlbertBot Settings."));
@@ -378,6 +379,9 @@ mod tests {
             let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());
             let projects = crate::agent::PROJECTS_FILE.to_uppercase();
             assert!(files.one(&projects, write, &ctx, "Accès", "Access").await.is_err(), "notes projets privées, même autorisées");
+            assert!(ctx.blocked() && !confirm.is_pending());
+            let ctx = Ctx::new(Arc::default(), confirm.clone());
+            assert!(files.one("PROCESSES.JSON", write, &ctx, "Accès", "Access").await.is_err());
             assert!(ctx.blocked() && !confirm.is_pending());
         }
         let long = format!("skills/{}.md", "x".repeat(crate::hud::DETAIL_LIMIT));

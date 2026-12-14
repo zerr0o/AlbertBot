@@ -84,7 +84,7 @@ impl Checks {
         };
         if !name.starts_with("file_") {
             // Empreinte seule, jamais le texte de la commande. Sans reçu de fin, l’effet reste incertain.
-            let key = (!matches!(name, "get_time" | "log_read")).then(|| crate::agent::signature(&llm::ToolCall {
+            let key = (!matches!(name, "get_time" | "log_read" | "process_list")).then(|| crate::agent::signature(&llm::ToolCall {
                 id: String::new(), name: name.into(), arguments: args.to_string(),
             }));
             if let Some(key) = key {
@@ -157,6 +157,10 @@ impl Checks {
 fn proves(name: &str, text: &str) -> bool {
     match name {
         "shell" => text.starts_with("[code 0]\n"),
+        "process_start" | "process_stop" => {
+            let expected = if name == "process_start" { "running" } else { "stopped" };
+            serde_json::from_str::<Value>(text).is_ok_and(|v| v["status"] == expected)
+        }
         "reminder_set" => true,
         _ => name.contains("__"),
     }

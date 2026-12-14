@@ -105,6 +105,15 @@ Profil d’essai, serveur de modèle de test : observer les requêtes sans les c
 3. Refaire avec « Lis mes notifications » : même résultat. Puis interrompre une lecture (touche ou Échap), rendre la sortie audio indisponible, ou utiliser « Tout marquer comme lu » : rien d’ajouté au fil. Aucune réponse spontanée après une notification. / Repeat with “Lis mes notifications”: same result. Interrupt a readout (key or Esc), mute the audio output, or use “mark all as read”: nothing added. No spontaneous answer after a notification.
 4. Maintenir la touche agent 3 s sans parler, puis relâcher : retour au repos, aucune erreur affichée, aucune requête. Mains libres actif : « Albert » réveille ensuite normalement. Débrancher le micro pendant un appui : erreur signalée. / Hold the talk key 3 s silently and release: back to idle, no error shown, no request. With hands-free on, “Albert” then wakes normally. Unplug the microphone during a press: the error is reported.
 
+## 1.0 · Activité et lancement direct / Activity and direct launch
+
+Profil de test isolé, sans documents ouverts ; deux serveurs jetables sur des ports locaux distincts. / Isolated test profile with no open work; two disposable servers on distinct local ports.
+
+1. Contrôle du PC désactivé : « Lance le serveur de démo ». Vérifier l’absence de fenêtre Exécuter. Tester la page séparément ; noter l’id et le changement de l’heure de contrôle dans Activité après 15 s. / Disable computer use. “Start the demo server.” No Run dialog. Check the page separately, note the id and verify the check time advances after 15 s in Activity.
+2. Changer de sujet, quitter réellement AlbertBot puis rouvrir dans la même session Windows. « Quels serveurs tournent ? » Un groupe introuvable est indiqué comme tel. Aucun arrêt par PID. / Change topic, quit AlbertBot fully and reopen in the same Windows session. “Which servers are running?” No PID fallback for a missing group.
+3. Lancer le second serveur. « Arrête le serveur » doit demander lequel. Nommer son id. Avec la confirmation PowerShell activée, refuser : les deux doivent rester actifs. Nouvelle demande, accepter : seul le groupe choisi doit disparaître. Arrêter le serveur restant et vérifier les deux ports. / Launch the second server. “Stop the server” needs clarification. Name its id. With PowerShell confirmation enabled, decline: both stay up. Ask again, approve: only the chosen group stops. Stop the remaining server and check both ports.
+4. Avec au moins 11 missions, vérifier les réglages en haut, 10 lignes par page et une navigation sans perte après rafraîchissement. / With at least 11 missions, check settings at the top, 10 rows per page and navigation after refresh.
+
 ## Fiche à remplir séparément / Record separately
 
 Une fiche par machine et tentative. Ne pas noter de noms, chemins, clés, adresses, texte privé ni données audio. / One record per machine and attempt. Exclude names, paths, keys, addresses, private text and audio data.

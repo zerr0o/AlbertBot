@@ -110,6 +110,7 @@ fn main() {
     }
     let confirm = Arc::new(Confirm::new(voice.clone(), hud_handle.clone()));
     albertbot::subagents::init(lat.clone(), confirm.clone());
+    rt.spawn(albertbot::tools::process::monitor());
     let desktop = desktop::Desktop::new();
     albertbot::keyblock::spawn();
 
