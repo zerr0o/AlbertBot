@@ -159,7 +159,7 @@ fn main() {
         }
     };
     let hud_for_errors = hud_handle.clone();
-    rt.spawn(async move {
+    let session = rt.spawn(async move {
         if let Err(e) = boot.await {
             hud_for_errors.status(hud::State::Error, &format!("{e:#}"));
             // Sans modèle utilisable, la suite se règle dans les réglages.
@@ -170,6 +170,10 @@ fn main() {
     hud::spawn_tray(app_tx);
     // Bloque le thread principal jusqu'à « Quitter ».
     hud::run(app_rx, voice);
+    // Le runtime est statique : sans cela, une sourdine en cours ne serait jamais
+    // rendue. L'abandon de la tâche lâche l'écoute, qui rétablit le son.
+    session.abort();
+    let _ = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(2), session).await });
 
     lat.event("app_exit", json!({}));
 }

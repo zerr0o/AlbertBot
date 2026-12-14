@@ -1,18 +1,25 @@
-//! Sourdine de dictée : ne jamais agir sur une nouvelle sortie par défaut.
+//! Sourdine de dictée ou de demande après « Albert » : ne jamais agir sur une
+//! nouvelle sortie par défaut, ne rétablir que ce qu’on a coupé.
 use std::time::Duration;
-use windows::core::{HSTRING, Result};
+use windows::core::HSTRING;
+#[cfg(not(test))]
+use windows::core::Result;
+#[cfg(not(test))]
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+#[cfg(not(test))]
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+#[cfg(not(test))]
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 
 // Sous STA, utiliser l’appartement existant sans en prendre la propriété.
 // S_OK et S_FALSE demandent chacun un CoUninitialize sur le même thread.
-pub(crate) fn must_uninitialize(hr: windows::core::HRESULT) -> Result<bool> {
+pub(crate) fn must_uninitialize(hr: windows::core::HRESULT) -> windows::core::Result<bool> {
     if hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE { return Ok(false); }
     hr.ok().map(|()| true)
 }
 
 // Seul l’identifiant passe d’un thread Tokio à l’autre, jamais une interface COM.
+#[cfg(not(test))]
 fn devices<T>(use_devices: impl FnOnce(IMMDeviceEnumerator) -> Result<T>) -> Result<T> {
     unsafe {
         let cleanup = must_uninitialize(CoInitializeEx(None, COINIT_MULTITHREADED))?;
@@ -22,6 +29,17 @@ fn devices<T>(use_devices: impl FnOnce(IMMDeviceEnumerator) -> Result<T>) -> Res
     }
 }
 
+#[cfg(not(test))]
+fn default_output() -> Option<HSTRING> {
+    devices(|devices| unsafe {
+        let id = devices.GetDefaultAudioEndpoint(eRender, eConsole)?.GetId()?;
+        let copy = id.to_hstring();
+        CoTaskMemFree(Some(id.0.cast()));
+        Ok(copy)
+    }).ok()
+}
+
+#[cfg(not(test))]
 fn change(id: &HSTRING, mute: bool) -> bool {
     devices(|devices| unsafe {
         let output: IAudioEndpointVolume = devices.GetDevice(id)?.Activate(CLSCTX_ALL, None)?;
@@ -31,6 +49,35 @@ fn change(id: &HSTRING, mute: bool) -> bool {
     }).unwrap_or(false)
 }
 
+// Tests : sortie simulée par thread, aucune API de périphérique.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SIMULATED: std::cell::RefCell<(bool, Vec<bool>)> = Default::default();
+}
+
+#[cfg(test)]
+fn default_output() -> Option<HSTRING> { Some("sortie simulée".into()) }
+
+#[cfg(test)]
+fn change(_: &HSTRING, mute: bool) -> bool {
+    SIMULATED.with_borrow_mut(|(muted, calls)| {
+        if *muted == mute { return false; }
+        *muted = mute;
+        calls.push(mute);
+        true
+    })
+}
+
+/// Rétablit le son de cette sortie quand on la lâche, quel que soit le chemin
+/// de sortie, y compris l’arrêt de la tâche à la fermeture.
+pub(crate) struct Restore(HSTRING);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        change(&self.0, false); // Sortie retirée : ne jamais se rabattre sur une autre.
+    }
+}
+
 /// Une seule boucle décide de couper puis de rétablir le son. Aucune tâche
 /// différée ne survit à la dictée, même après un second appui très rapide.
 #[derive(Default)]
@@ -38,37 +85,36 @@ pub(crate) enum DictationMute {
     #[default]
     Idle,
     Waiting(HSTRING),
-    Muted(HSTRING),
+    Muted { _restore: Restore },
 }
 
 impl DictationMute {
     pub(crate) fn prepare() -> Self {
-        devices(|devices| unsafe {
-            let id = devices.GetDefaultAudioEndpoint(eRender, eConsole)?.GetId()?;
-            let copy = id.to_hstring();
-            CoTaskMemFree(Some(id.0.cast()));
-            Ok(Self::Waiting(copy))
-        }).unwrap_or_default()
+        default_output().map_or(Self::Idle, Self::Waiting)
+    }
+
+    /// Mains libres : couper tout de suite la sortie par défaut actuelle.
+    pub(crate) fn now() -> Self {
+        let mut output = Self::prepare();
+        output.update(Some(Duration::MAX));
+        output
     }
 
     pub(crate) fn update(&mut self, held: Option<Duration>) {
-        self.update_with(held, change);
-    }
-
-    fn update_with(&mut self, held: Option<Duration>, set: impl FnOnce(&HSTRING, bool) -> bool) {
         match (held, &*self) {
             // Laisser passer le son d’appui. Ne rétablir que ce qu’on a coupé.
             (Some(d), Self::Waiting(id)) if d >= Duration::from_millis(130) => {
-                *self = if set(id, true) { Self::Muted(id.clone()) } else { Self::Idle };
-            }
-            (None, Self::Muted(id)) => {
-                set(id, false); // Sortie retirée : ne jamais se rabattre sur une autre.
-                *self = Self::Idle;
+                *self = if change(id, true) { Self::Muted { _restore: Restore(id.clone()) } } else { Self::Idle };
             }
             (None, _) => *self = Self::Idle,
             _ => (),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn simulated_calls() -> Vec<bool> {
+    SIMULATED.with_borrow_mut(|(_, calls)| std::mem::take(calls))
 }
 
 #[cfg(test)]
@@ -86,22 +132,33 @@ mod tests {
 
     #[test]
     fn dictation_mute_never_follows_the_default_device_or_a_late_timer() {
-        let mut output = DictationMute::Waiting("A".into());
         let after = Some(Duration::from_millis(150));
-        output.update_with(Some(Duration::from_millis(129)), |_, _| panic!());
-        output.update_with(None, |_, _| panic!());
-        output.update_with(after, |_, _| panic!());
-        for changed in [false, true] {
-            let mut output = DictationMute::Waiting("B".into());
-            let mut calls = vec![];
-            for held in [after, after, None, None] {
-                output.update_with(held, |id, mute| {
-                    assert_eq!(id, &HSTRING::from("B"));
-                    calls.push(mute);
-                    changed
-                });
-            }
-            assert_eq!(calls, if changed { vec![true, false] } else { vec![true] });
+        let mut output = DictationMute::prepare();
+        output.update(Some(Duration::from_millis(129)));
+        output.update(None);
+        output.update(after);
+        assert!(simulated_calls().is_empty());
+        for already_muted in [false, true] {
+            SIMULATED.with_borrow_mut(|(muted, _)| *muted = already_muted);
+            let mut output = DictationMute::prepare();
+            for held in [after, after, None, None] { output.update(held); }
+            // Déjà muet avant l’appui : rien à couper ni à rétablir.
+            assert_eq!(simulated_calls(), if already_muted { vec![] } else { vec![true, false] });
+            assert_eq!(SIMULATED.with_borrow(|s| s.0), already_muted);
         }
+        SIMULATED.with_borrow_mut(|(muted, _)| *muted = false);
+    }
+
+    #[test]
+    fn immediate_mute_is_restored_once_when_dropped() {
+        let output = DictationMute::now();
+        assert_eq!(simulated_calls(), vec![true]);
+        drop(output);
+        assert_eq!(simulated_calls(), vec![false]);
+        // Remise à zéro puis abandon : un seul rétablissement.
+        let mut output = DictationMute::now();
+        output.update(None);
+        drop(output);
+        assert_eq!(simulated_calls(), vec![true, false]);
     }
 }

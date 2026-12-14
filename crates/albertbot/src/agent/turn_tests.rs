@@ -156,14 +156,14 @@ impl Case {
             }
             Deny => {
                 confirm.answer(ticket, Some(false));
-                assert!(!turn.await);
+                assert!(turn.await.is_none());
             }
             CancelThenYes => {
                 // abort() n’est pas synchrone. La réponse peut arriver pendant
                 // que l'outil est encore actif, après le signal d'annulation.
                 cancel.store(true, Ordering::Release);
                 confirm.answer(ticket, Some(true));
-                assert!(!turn.await);
+                assert!(turn.await.is_none());
             }
             Abort => {
                 cancel.store(true, Ordering::Release);
@@ -185,7 +185,7 @@ async fn a_final_spoken_reply_invites_a_follow_up_without_a_question_mark() {
                 case.agent.turn(tr("Un exemple.", "An example.").into(), Arc::default()),
                 case.send(json!({"content":text})),
             );
-            assert_eq!(spoken, expected, "{text}");
+            assert_eq!(matches!(spoken, Some(TurnReply::Spoken)), expected, "{text}");
         }
     }).await;
 }
@@ -266,6 +266,79 @@ async fn cancellation_wins_if_yes_arrives_before_the_task_exits() {
         assert_eq!(c.events("llm_end"), 0);
         assert!(!c.agent.conversation.pending_effects());
         assert!(c.agent.conversation.messages().is_empty());
+    }).await;
+}
+
+/// Vrai si la requête propose l’outil de fin silencieuse.
+fn offers_silence(body: &Value) -> bool {
+    body["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "finish_silently"))
+}
+
+#[tokio::test]
+async fn an_obvious_successful_edit_can_end_silently_without_another_request() {
+    bilingual(async |c| {
+        let prompt = tr("Modifie la note.", "Edit the note.");
+        let exchange = async {
+            let first = c.send(json!({"tool_calls":[edit(0)]})).await;
+            assert!(!offers_silence(&first));
+            let second = c.send(json!({"tool_calls":[action(0, "finish_silently", "{}")]})).await;
+            assert!(offers_silence(&second));
+            let result = second["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!((&result["role"], &result["tool_call_id"]), (&json!("tool"), &json!("c0")));
+            assert!(result["content"].as_str().unwrap().starts_with(tr("modifié : ", "edited: ")));
+        };
+        // Un troisième appel au modèle bloquerait ici jusqu’au délai du test.
+        let (outcome, ()) = tokio::join!(c.agent.turn(prompt.into(), Arc::default()), exchange);
+        assert!(matches!(outcome, Some(TurnReply::SilentAction)));
+        assert_eq!(c.note(), "AB");
+        assert!(!c.agent.conversation.pending_effects());
+        assert_eq!(c.events("llm_request"), 2);
+        assert_eq!(c.events("forced_response"), 0);
+        assert_eq!(c.events("llm_first_clause"), 0);
+        let history = c.agent.conversation.messages();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], json!({"role":"user","content":prompt}));
+        assert_eq!(history[1]["role"], "assistant");
+        let neutral = history[1]["content"].as_str().unwrap();
+        assert!(!neutral.trim().is_empty());
+        for leak in ["finish_silently", "file_edit", "note.txt", "<|", "{", "erreur"] {
+            assert!(!neutral.contains(leak), "{neutral}");
+        }
+        assert!(c.hud.try_iter().all(|msg| !matches!(msg, hud::AppMsg::Status { detail, .. } if detail.contains("finish_silently"))));
+    }).await;
+}
+
+#[tokio::test]
+async fn silent_finish_is_refused_before_a_success_and_a_spoken_reply_follows() {
+    bilingual(async |c| {
+        let answer = tr("La note n’a pas changé.", "The note did not change.");
+        let refused = |body: &Value| {
+            assert!(!offers_silence(body));
+            let result = body["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!((&result["role"], &result["tool_call_id"]), (&json!("tool"), &json!("c0")));
+            assert!(result["content"].as_str().unwrap().starts_with("erreur :"));
+        };
+        let exchange = async {
+            // Appel inventé dès la première réponse : l’outil n’était pas proposé.
+            let first = c.send(json!({"tool_calls":[action(0, "finish_silently", "{}")]})).await;
+            assert!(!offers_silence(&first));
+            // Retour outil du refus, puis édition en échec.
+            let failed = action(0, "file_edit", r#"{"path":"note.txt","old":"Z","new":"AB"}"#);
+            let second = c.send(json!({"tool_calls":[failed]})).await;
+            refused(&second);
+            let third = c.send(json!({"tool_calls":[action(0, "file_read", r#"{"path":"note.txt"}"#)]})).await;
+            refused(&third);
+            // Une lecture pure n’est pas un effet : toujours pas de fin silencieuse.
+            let fourth = c.send(json!({"content":answer})).await;
+            assert!(!offers_silence(&fourth));
+            assert_eq!(fourth["messages"].as_array().unwrap().last().unwrap()["role"], "tool");
+        };
+        let (outcome, ()) = tokio::join!(c.agent.turn(tr("Modifie la note.", "Edit the note.").into(), Arc::default()), exchange);
+        assert!(matches!(outcome, Some(TurnReply::Spoken)));
+        assert_eq!(c.note(), "A");
+        assert_eq!(c.events("llm_request"), 4);
+        assert_eq!(c.events("llm_first_clause"), 1);
+        assert_eq!(c.agent.conversation.messages()[1]["content"], answer);
     }).await;
 }
 

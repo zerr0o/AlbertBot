@@ -5,7 +5,7 @@ use crate::i18n::Language;
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::oneshot;
 
-const LISTEN: &str = "Micro actif · dites « Albert » seul · Échap : suspendre";
+const LISTEN: &str = "Micro actif · dites « Albert » seul";
 const SPEAK: &str = "Parlez · touche de parole pour annuler";
 const PAUSED: &str = "Mains libres suspendu · touche de parole disponible";
 const START_LIMIT: Duration = Duration::from_secs(5);
@@ -29,6 +29,9 @@ pub(super) struct Session {
     live: LiveText,
     decoding: Option<oneshot::Receiver<Option<String>>>,
     samples: Vec<f32>,
+    /// Sourdine de la première demande : rendue en fin de capture ou quand la
+    /// session est lâchée (Échap, touche, délai, arrêt), jamais tenue en veille.
+    mute: crate::sysaudio::DictationMute,
 }
 
 fn words(text: &str) -> String {
@@ -61,7 +64,7 @@ impl Session {
         Self {
             phase, follow_up, shown: hud.present(hud::State::Listening, prompt), issued: now,
             listening: None, last_audio: now, utterance: Utterance::default(),
-            decoding: None, live: LiveText::default(), samples: Vec::new(),
+            decoding: None, live: LiveText::default(), samples: Vec::new(), mute: Default::default(),
         }
     }
 
@@ -114,6 +117,7 @@ impl Session {
     fn finish_capture(&mut self, d: &Deps, now: Instant) {
         // Désarmer avant le bip pour qu’il n’entre jamais dans le tampon.
         d.audio_state.lock().expect("audio").hands_free = None;
+        self.mute = Default::default(); // avant le bip de fin et la transcription finale
         self.trace(d, now, "hf_captured");
         self.listening = None;
         if self.awake() {
@@ -183,6 +187,10 @@ impl Session {
             }
             // Commencer à neuf, sans le pré-roll de la touche ni le mot « Albert ».
             self.trace(d, now, if self.follow_up { "hf_follow_up" } else { "hf_request" });
+            // Après le bip d’ouverture (ou tout de suite sans bips), jamais en relance.
+            if self.phase == Phase::Request && !self.follow_up && config::get().dictation.mute_output {
+                self.mute = crate::sysaudio::DictationMute::now();
+            }
             self.listening = Some(now);
             self.last_audio = now;
             d.audio_state.lock().expect("audio").hands_free = Some(Vec::with_capacity(cap));
@@ -226,13 +234,14 @@ impl Session {
                 // Revenir en veille en conservant la garde de fin de phrase :
                 // la suite de la demande ne peut pas servir de mot de réveil.
                 d.audio_state.lock().expect("audio").hands_free = None;
+                self.mute = Default::default();
                 self.phase = Phase::Wake;
                 self.follow_up = false;
                 self.listening = None;
                 self.issued = now;
                 self.shown = d.hud.present(hud::State::Listening, super::tr(
-                    "Plus de 60 s · rien envoyé. Utilisez la touche. Micro actif · « Albert » · Échap : suspendre",
-                    "Over 60 s · nothing sent. Hold the talk key to speak longer. Mic on · “Albert” · Esc: pause",
+                    "Plus de 60 s · rien envoyé. Utilisez la touche. Micro actif · « Albert »",
+                    "Over 60 s · nothing sent. Hold the talk key to speak longer. Mic on · “Albert”",
                 ));
                 Action::Wait
             }
@@ -268,7 +277,7 @@ impl Orchestrator {
         }
     }
 
-    pub(super) fn suspend_listener(&mut self) {
+    fn suspend_listener(&mut self) {
         self.drop_listener();
         self.free_paused = true;
         if self.idle() { self.deps.hud.status(hud::State::Ready, PAUSED); }
@@ -327,7 +336,7 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{audio, rawinput::PtEvent};
+    use crate::{agent::TurnReply, audio, rawinput::PtEvent};
 
     #[test]
     fn french_opt_in_only_and_no_spoken_approvals() {
@@ -567,9 +576,112 @@ mod tests {
         }).await;
     }
 
-    async fn finished_turn(orch: &mut Orchestrator, reply: bool) {
+    fn awake(d: &Deps, now: Instant) -> Session {
+        let mut s = ready(d, now);
+        s.begin_decode(d, now).send(Some("Albert".into())).unwrap();
+        assert_eq!(s.tick(d, now), Action::Wait);
+        s.shown.store(true, Ordering::Release);
+        s
+    }
+
+    #[tokio::test]
+    async fn first_request_mutes_only_its_capture_and_every_exit_restores_it() {
+        use crate::sysaudio::simulated_calls as calls;
+        Deps::simulated(async |d, queue, _| {
+            let start = Instant::now();
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = true;
+            cfg.dictation.mute_output = true;
+            calls();
+            config::TEST_CONFIG.sync_scope(cfg.clone().into(), || {
+                // Veille : jamais coupé. Bip d’ouverture audible, puis coupure.
+                let mut s = ready(&d, start);
+                mic(&d, 0.3);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                drop(s);
+                let mut s = awake(&d, start);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert!(d.voice.wake_pending() && calls().is_empty());
+                queue.lock().unwrap().render(&mut [0.; 5000], 1);
+                assert_eq!(s.tick(&d, start + Duration::from_millis(100)), Action::Wait);
+                assert_eq!(calls(), [true]);
+                // Rendu avant le bip de fin et la transcription finale, une seule fois.
+                let tx = s.begin_decode(&d, start + Duration::from_secs(1));
+                assert_eq!(calls(), [false]);
+                assert_eq!(queue.lock().unwrap().chunks[0].0, audio::CUE);
+                tx.send(Some("Quelle heure est-il ?".into())).unwrap();
+                assert_eq!(s.tick(&d, start + Duration::from_secs(1)), Action::Send("Quelle heure est-il ?".into()));
+                drop(s);
+                assert!(calls().is_empty());
+                queue.lock().unwrap().chunks.clear();
+            });
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.sync_scope(cfg.clone().into(), || {
+                // Relance orale : jamais coupée.
+                let mut s = Session::new(&d.hud, start, true);
+                s.shown.store(true, Ordering::Release);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert!(s.listening.is_some() && calls().is_empty());
+                drop(s);
+                // Trop long : retour en veille avec le son rendu.
+                let mut s = awake(&d, start);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert_eq!(calls(), [true]);
+                for i in 1..=1220 {
+                    mic(&d, 0.3);
+                    assert_eq!(s.tick(&d, start + Duration::from_millis(i * 50)), Action::Wait);
+                    if !s.awake() { break; }
+                }
+                assert!(!s.awake() && calls() == [false]);
+                drop(s);
+                assert!(calls().is_empty());
+                // Échap, touche de parole, 5 s sans parole, arrêt de la tâche.
+                let copy = Deps {
+                    audio_state: d.audio_state.clone(), native_rate: d.native_rate, agent: d.agent.clone(), voice: d.voice.clone(),
+                    confirm: d.confirm.clone(), desktop: d.desktop.clone(), hud: d.hud.clone(), lat: d.lat.clone(),
+                };
+                let mut orch = Orchestrator::new(copy, tokio::sync::mpsc::unbounded_channel().0);
+                let open = |o: &mut Orchestrator| {
+                    let mut s = awake(&o.deps, start);
+                    assert_eq!(s.tick(&o.deps, start), Action::Wait);
+                    o.listener = Some(s);
+                    assert_eq!(calls(), [true]);
+                };
+                open(&mut orch);
+                let vkey = super::super::VK_ESCAPE;
+                orch.on_ptt(PtEvent::KeyDown { vkey }, start);
+                orch.on_ptt(PtEvent::KeyUp { vkey }, start);
+                assert!(orch.listener.is_none() && calls() == [false]);
+                open(&mut orch);
+                orch.start_listening(start);
+                assert!(orch.listener.is_none() && calls() == [false]);
+                orch.deps.audio_state.lock().unwrap().recording = false;
+                orch.set_ready("");
+                assert!(calls().is_empty());
+                open(&mut orch);
+                for i in 1..=100 {
+                    mic(&orch.deps, 0.);
+                    orch.listen_at(start + Duration::from_millis(50 * i));
+                }
+                assert!(orch.listener.is_none() && calls() == [false]);
+                open(&mut orch);
+                drop(orch);
+                assert_eq!(calls(), [false]);
+            });
+            cfg.dictation.mute_output = false;
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                let mut s = awake(&d, start);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert!(s.listening.is_some() && calls().is_empty());
+            });
+        }).await;
+    }
+
+    async fn finished_turn(orch: &mut Orchestrator, reply: Option<TurnReply>) {
         let (replied, rx) = oneshot::channel();
-        if reply { replied.send(()).unwrap(); }
+        if let Some(reply) = reply { replied.send(reply).unwrap(); }
         let task = tokio::spawn(async {});
         while !task.is_finished() { tokio::task::yield_now().await; }
         orch.state = super::super::State::Working { speaking: false };
@@ -587,7 +699,7 @@ mod tests {
             for (audible, success, cancelled) in [(false, true, false), (true, false, false), (true, true, true), (true, true, false)] {
                 orch.deps.voice.begin_turn();
                 orch.deps.voice.simulated_delivery(success);
-                finished_turn(&mut orch, false).await;
+                finished_turn(&mut orch, None).await;
                 let batch = crate::inbox::simulated_reading();
                 let expected = batch.context.clone();
                 let turn = orch.turn.as_ref().unwrap();
@@ -640,6 +752,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_silent_success_reopens_once_but_not_after_cancel_or_delivery_failure() {
+        Deps::simulated(async |d, queue, _| {
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = true;
+            let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                for (cancelled, success) in [(true, true), (false, false), (false, true)] {
+                    orch.deps.voice.begin_turn();
+                    orch.deps.voice.simulated_delivery(success);
+                    finished_turn(&mut orch, Some(TurnReply::SilentAction)).await;
+                    orch.turn.as_ref().unwrap().cancel.store(cancelled, Ordering::Release);
+                    orch.follow_turn(false);
+                    assert!(orch.idle() && orch.deps.voice.speech_timing().callback.is_none());
+                    assert_eq!(orch.follow_up_until.is_some(), !cancelled && success);
+                    assert!(queue.lock().unwrap().chunks.is_empty());
+                }
+                let now = Instant::now();
+                orch.listen_at(now);
+                let s = orch.listener.as_mut().expect("relance sans parole");
+                assert!(s.follow_up && s.phase == Phase::Cue && orch.follow_up_until.is_none());
+                s.shown.store(true, Ordering::Release);
+                orch.listen_at(now);
+                orch.listen_at(now);
+                assert!(orch.deps.voice.wake_pending());
+                assert_eq!(queue.lock().unwrap().chunks.len(), 1);
+                orch.escape(Some(now));
+                assert!(orch.follow_up_until.is_none() && !orch.free_paused && !orch.deps.voice.wake_pending());
+            }).await;
+        }).await;
+    }
+
+    #[tokio::test]
     async fn only_delivered_replies_reopen_once_after_echo_and_accept_conversational_yes_no() {
         Deps::simulated(async |d, queue, _| {
             let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
@@ -651,7 +797,7 @@ mod tests {
                 for (replied, audible, success) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
                     orch.deps.voice.begin_turn();
                     orch.deps.voice.simulated_delivery(success);
-                    finished_turn(&mut orch, replied).await;
+                    finished_turn(&mut orch, replied.then_some(TurnReply::Spoken)).await;
                     queue.lock().unwrap().push(0, vec![if audible { 0.2 } else { 0. }].into());
                     orch.follow_turn(false);
                     assert!(orch.turn.is_some() && orch.follow_up_until.is_none());
@@ -811,6 +957,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn escape_preserves_standby_and_only_cancels_the_active_request() {
+        Deps::simulated(async |d, _, messages| {
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+                let now = Instant::now();
+                let escape = |o: &mut Orchestrator| {
+                    let vkey = super::super::VK_ESCAPE;
+                    o.on_ptt(PtEvent::KeyDown { vkey }, now);
+                    o.on_ptt(PtEvent::KeyDown { vkey }, now);
+                    o.on_ptt(PtEvent::KeyUp { vkey }, now);
+                };
+                // Échap dans une autre application : même témoin, même tampon, sans coupure.
+                let wake = ready(&orch.deps, now);
+                let shown = wake.shown.clone();
+                orch.listener = Some(wake);
+                mic(&orch.deps, 0.1);
+                messages.try_iter().for_each(drop);
+                escape(&mut orch);
+                assert!(!orch.free_paused && messages.try_recv().is_err());
+                assert_eq!(orch.deps.audio_state.lock().unwrap().hands_free.as_ref().unwrap().len(), 800);
+                let s = orch.listener.as_mut().unwrap();
+                assert!(Arc::ptr_eq(&shown, &s.shown) && !s.awake());
+                s.begin_decode(&orch.deps, now).send(Some("Albert".into())).unwrap();
+                orch.listen_at(now);
+                let s = orch.listener.as_mut().unwrap();
+                assert!(s.awake());
+                s.shown.store(true, Ordering::Release);
+                assert_eq!(s.tick(&orch.deps, now), Action::Wait);
+                let late = s.begin_decode(&orch.deps, now);
+                escape(&mut orch);
+                assert!(late.is_closed() && orch.listener.is_none() && orch.idle() && !orch.free_paused);
+                orch.listen_at(now);
+                assert!(!orch.listener.as_ref().expect("retour à Albert").awake());
+                // Un changement de configuration doit toujours désarmer l’ancienne écoute.
+                orch.escape(None);
+                assert!(orch.listener.is_none());
+            });
+        }).await;
+    }
+
+    #[tokio::test]
     async fn no_late_follow_up_after_escape_timeout_or_confirmation_and_no_cues_if_disabled() {
         Deps::simulated(async |d, queue, _| {
             let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
@@ -822,8 +1013,11 @@ mod tests {
             config::TEST_CONFIG.scope(cfg.into(), async {
                 orch.follow_up_until = Some(now + Duration::from_secs(2));
                 orch.escape(Some(now));
-                assert!(orch.follow_up_until.is_none() && orch.free_paused);
-                orch.free_paused = false;
+                assert!(orch.follow_up_until.is_none() && !orch.free_paused);
+                finished_turn(&mut orch, Some(TurnReply::Spoken)).await;
+                let cancelled = orch.turn.as_ref().unwrap().cancel.clone();
+                orch.escape(Some(now));
+                assert!(cancelled.load(Ordering::Acquire) && orch.idle() && !orch.free_paused);
                 orch.follow_up_until = Some(now);
                 orch.listen_at(now);
                 assert!(!orch.listener.as_ref().unwrap().awake());
@@ -873,9 +1067,15 @@ mod tests {
                     let a = orch.deps.audio_state.lock().unwrap();
                     assert!(!a.recording && a.hands_free.is_none() && a.capture.is_empty());
                 }
-                orch.listener = Some(ready(&orch.deps, start));
-                orch.escape(Some(start));
+                // Une suspension demandée à la voix reste volontaire, même après Échap.
+                let mut s = ready(&orch.deps, start);
+                s.phase = Phase::Request;
+                s.begin_decode(&orch.deps, start).send(Some("Suspends l’écoute".into())).unwrap();
+                orch.listener = Some(s);
+                orch.listen_at(start);
                 assert!(orch.free_paused && orch.listener.is_none());
+                orch.escape(Some(start));
+                assert!(orch.free_paused);
                 orch.start_recording(start);
                 assert!(orch.deps.audio_state.lock().unwrap().recording);
             });

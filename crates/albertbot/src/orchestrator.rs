@@ -7,7 +7,7 @@
 //! la réponse sans couper le tour.
 //! Mode dictée : tant que la touche est tenue, chaque phrase terminée est
 //! transcrite et tapée au clavier, sans passer par le modèle.
-//! Échap arrête tout.
+//! Échap interrompt l’action en cours sans suspendre la veille mains libres.
 mod hands_free;
 mod utterance;
 use crate::rawinput::{self, MouseButton, PtEvent, PttConfig};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, TurnReply};
 use crate::audio::{self, AudioState};
 use crate::config::{self, Config};
 use crate::confirm::Confirm;
@@ -277,7 +277,7 @@ struct Turn {
     cancel: Arc<AtomicBool>,
     reading: Arc<Mutex<Option<crate::inbox::Reading>>>,
     // Propre au tour : aucun résultat tardif ne peut relancer une autre écoute.
-    reply: Option<tokio::sync::oneshot::Receiver<()>>,
+    reply: Option<tokio::sync::oneshot::Receiver<TurnReply>>,
 }
 
 /// Durées depuis le même repère. Une absence n'est jamais un zéro mesuré.
@@ -636,8 +636,9 @@ impl Orchestrator {
             // de mots. Laisser follow_turn revenir au repos et réarmer « Albert ».
             if text.trim().is_empty() { return; }
             hud.status(hud::State::Thinking, &format!("« {text} »"));
-            if !agent.look(&text, look, desktop, turn_cancel.clone()).await && agent.turn(text, turn_cancel).await {
-                let _ = replied.send(());
+            if agent.look(&text, look, desktop, turn_cancel.clone()).await { return; }
+            if let Some(outcome) = agent.turn(text, turn_cancel).await {
+                let _ = replied.send(outcome);
             }
         });
         self.turn = Some(Turn { started: t0, ptt, task, cancel, reading, reply });
@@ -758,17 +759,23 @@ impl Orchestrator {
             if let Some(mut turn) = self.turn.take() {
                 let timing = self.deps.voice.speech_timing();
                 self.deps.lat.event("turn_done", turn_stats(turn.started, turn.ptt, timing));
-                if timing.callback.is_some() && self.deps.voice.delivery_ok() && !turn.cancel.load(Ordering::Acquire) {
+                if self.deps.voice.delivery_ok() && !turn.cancel.load(Ordering::Acquire) {
                     let reading = turn.reading.lock().expect("notification").take();
                     if let Some(mut batch) = reading {
-                        // Un même reçu valide la boîte et le fil, jamais au lancement
-                        // de la synthèse. Le prochain tour verra ce qui a été lu.
-                        let context = std::mem::take(&mut batch.context);
-                        acknowledge(batch);
-                        self.deps.agent.conversation.record_reading(context);
-                    } else if turn.reply.as_mut().is_some_and(|q| q.try_recv().is_ok()) {
-                        // Laisser passer l'écho, jamais une relance différée après une pause.
-                        self.follow_up_until = Some(Instant::now() + Duration::from_secs(2));
+                        // Une lecture de notifications exige toujours un son effectivement joué.
+                        if timing.callback.is_some() {
+                            let context = std::mem::take(&mut batch.context);
+                            acknowledge(batch);
+                            self.deps.agent.conversation.record_reading(context);
+                        }
+                    } else {
+                        // Seule une action explicitement terminée sans voix dispense du reçu audio.
+                        let reopen = match turn.reply.as_mut().and_then(|q| q.try_recv().ok()) {
+                            Some(TurnReply::SilentAction) => true,
+                            Some(TurnReply::Spoken) => timing.callback.is_some(),
+                            None => false,
+                        };
+                        if reopen { self.follow_up_until = Some(Instant::now() + Duration::from_secs(2)); }
                     }
                 }
             }
@@ -872,17 +879,20 @@ impl Orchestrator {
     /// Échap reste disponible pour la capture d’une combinaison, même sans audio.
     fn escape(&mut self, key_at: Option<Instant>) {
         self.cancel_press = false;
-        let pause = key_at.is_some() && hands_free::enabled(&config::get());
-        if pause { self.suspend_listener(); } else { self.drop_listener(); }
         keys::capture_cancel();
         crate::keyblock::clear();
         self.dictation_stop.store(true, Ordering::Release);
         self.deps.voice.stop_preview();
-        if self.state == State::Ready && self.dictating.is_none() && !self.deps.confirm.is_pending() {
+        if self.idle() {
+            // Échap est global : ne pas couper la veille « Albert » dans une autre application.
+            // Annuler en revanche une relance imminente, le bip ou la demande déjà ouverte.
+            if key_at.is_none() || self.listener.as_ref().is_none_or(hands_free::Session::awake) {
+                self.drop_listener();
+            }
             return;
         }
         self.interrupt("escape_stop", key_at);
-        self.set_ready(if pause { "Arrêté · mains libres suspendu" } else { tr("arrêté", "stopped") });
+        self.set_ready(tr("arrêté", "stopped"));
     }
 
     fn interrupt(&mut self, why: &str, key_at: Option<Instant>) {
@@ -1092,7 +1102,7 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
                 Reload::AfterTurn if !cfg.same_protected_settings(&config::get()) => (),
                 Reload::AfterTurn if !orch.idle() => orch.pending_reload = Some(cfg),
                 _ => {
-                    // Seul le bouton Appliquer réarme une suspension volontaire par Échap.
+                    // Appliquer réarme aussi une écoute suspendue à la voix.
                     if matches!(mode, Reload::Now) { orch.free_paused = false; }
                     orch.pending_reload = None;
                     downloads = false;

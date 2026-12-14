@@ -44,8 +44,9 @@ pub struct Dictation {
     pub silence_ms: u64,
     /// Pause après chaque caractère tapé.
     pub type_delay_ms: u64,
-    /// Coupe le son du PC tant que la touche de dictée est tenue, puis remet
-    /// l'état qu'il avait à l'appui.
+    /// Coupe le son du PC tant que la touche de dictée est tenue, ou pendant la
+    /// capture d'une première demande après « Albert » (après le bip d'ouverture,
+    /// jamais en veille ni en relance), puis remet l'état qu'il avait avant.
     pub mute_output: bool,
 }
 

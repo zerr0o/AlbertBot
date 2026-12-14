@@ -145,8 +145,8 @@ fn hands_free(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let french = s.cfg.language == Language::Fr;
     let about = if french {
         tr(
-            "Désactivé par défaut. Au repos, bandeau vert : dites « Albert » seul, attendez le bip d'appui, puis dites une seule demande. Après 0,5 s de silence, bip de fin : elle part avec les droits de l'agent. Après chaque réponse vocale jouée, bip : répondez sans redire « Albert » ; « oui » ou « non » suffit. Sans parole sous 5 s : retour en veille, « Albert » requis. Touche de parole ou « Annule » : annulation. « Merci », « OK » ou « Stop » seul : fin de l'échange, retour en veille. Bips si Sons d'appui est actif, sinon attendez le bandeau. Toute voix audible peut déclencher une demande. Reconnaissance locale. Échap suspend le mode jusqu'à Appliquer ou redémarrage. Pas de réponse directe après erreur, interruption ou notification. Confirmations sensibles : touche seulement, jamais « oui » ou « non ».",
-            "Off by default. At rest, green banner: say « Albert » alone, wait for the press beep, then say one request. After 0.5 s of silence, end beep: it runs with the agent's rights. After each spoken reply played, beep: answer without saying « Albert » again; « oui » or « non » is enough. No speech within 5 s: back to standby, « Albert » needed. Talk key or « Annule »: cancel. « Merci », « OK » or « Stop » alone: ends the exchange, back to standby. Beeps if Press sounds is on, otherwise wait for the banner. Any audible voice can trigger a request. Local recognition. Esc suspends the mode until Apply or restart. No direct reply after an error, interruption or notification. Sensitive confirmations: key only, never « oui » or « non ».",
+            "Désactivé par défaut. Au repos, bandeau vert : dites « Albert » seul, attendez le bip d'appui, puis dites une seule demande. Après 0,5 s de silence, bip de fin : elle part avec les droits de l'agent. Après chaque réponse vocale jouée ou action réussie sans annonce, bip : répondez sans redire « Albert » ; « oui » ou « non » suffit. Sans parole sous 5 s : retour en veille, « Albert » requis. Touche de parole ou « Annule » : annulation. « Merci », « OK » ou « Stop » seul : fin de l'échange, retour en veille. Bips si Sons d'appui est actif, sinon attendez le bandeau. Toute voix audible peut déclencher une demande. Reconnaissance locale. Échap annule sans couper la veille. « Suspends l’écoute » suspend le mode jusqu’à Appliquer ou redémarrage. Pas de réponse directe après erreur, interruption ou notification. Confirmations sensibles : touche seulement, jamais « oui » ou « non ».",
+            "Off by default. At rest, green banner: say « Albert » alone, wait for the press beep, then say one request. After 0.5 s of silence, end beep: it runs with the agent's rights. After each spoken reply played or successful silent action, beep: answer without saying « Albert » again; « oui » or « non » is enough. No speech within 5 s: back to standby, « Albert » needed. Talk key or « Annule »: cancel. « Merci », « OK » or « Stop » alone: ends the exchange, back to standby. Beeps if Press sounds is on, otherwise wait for the banner. Any audible voice can trigger a request. Local recognition. Esc cancels without turning off standby. « Suspends l’écoute » pauses the mode until Apply or restart. No direct reply after an error, interruption or notification. Sensitive confirmations: key only, never « oui » or « non ».",
         )
     } else {
         tr(
@@ -168,8 +168,8 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     div()
         .child(ui::page_title(tr("Touches", "Shortcuts"), tr("Mode agent · mode dictée", "Agent mode · dictation mode")))
         .child(div().pb(px(14.)).child(ui::help(tr(
-            "Maintenir la touche ou la combinaison pour parler. Les touches ne sont pas bloquées : elles arrivent aussi à l'application active. Échap arrête tout. « Merci », « OK » ou « Stop » dit seul termine l'échange vocal, sans requête au modèle. Une combinaison est active quand toutes ses touches sont tenues.",
-            "Hold the key or combination to speak. Keys are not blocked: they also reach the active app. Esc stops everything. “Merci”, “OK” or “Stop” said alone ends the voice exchange, with no model request. A combination is active when all its keys are held.",
+            "Maintenir la touche ou la combinaison pour parler. Les touches ne sont pas bloquées : elles arrivent aussi à l'application active. Échap interrompt l’action en cours. « Merci », « OK » ou « Stop » dit seul termine l'échange vocal, sans requête au modèle. Une combinaison est active quand toutes ses touches sont tenues.",
+            "Hold the key or combination to speak. Keys are not blocked: they also reach the active app. Esc cancels the current action. “Merci”, “OK” or “Stop” said alone ends the voice exchange, with no model request. A combination is active when all its keys are held.",
         ))))
         .child(group(s, cx, tr("Mode agent · la demande va au modèle", "Agent mode · the request goes to the model"), false))
         .child(group(
@@ -195,10 +195,10 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             number(&s.keys.type_delay, "ms"),
         ))
         .child(ui::setting_row(
-            tr("Couper le son du PC pendant la dictée", "Mute PC sound during dictation"),
+            tr("Couper le son du PC pendant la dictée ou après “Albert”", "Mute PC sound during dictation or after “Albert”"),
             tr(
-                "Sourdine tant que la touche est tenue. Au relâchement, le son revient à l'état qu'il avait à l'appui.",
-                "Muted while the key is held. On release, sound returns to its state at the press.",
+                "Sourdine tant que la touche de dictée est tenue, et pendant une demande après « Albert » seul, à partir du bip d'ouverture. Jamais en veille ni pendant une réponse sans « Albert ». À la fin, le son revient à l'état qu'il avait avant.",
+                "Muted while the dictation key is held, and during a request after « Albert » alone, from the opening beep. Never in standby or during a reply without « Albert ». At the end, sound returns to its previous state.",
             ),
             ui::toggle("mute-output", s.cfg.dictation.mute_output, false, cx.listener(
                 |this, checked: &bool, _, cx| {

@@ -72,12 +72,14 @@ pub fn check(test: &mut TestAppContext) -> usize {
                     tr("0,5 s de silence", "0.5 s of silence"), tr("sous 5 s", "within 5 s"), tr("veille", "standby"), tr("Touche de parole", "Talk key"),
                     "« Annule »", tr("droits de l'agent", "agent's rights"), tr("Toute voix audible", "Any audible voice"),
                     tr("Reconnaissance locale", "Local recognition"), tr("Désactivé par défaut", "Off by default"),
-                    tr("Échap", "Esc"), tr("Appliquer", "Apply"), tr("touche", "key")] {
+                    tr("Échap annule sans couper la veille", "Esc cancels without turning off standby"),
+                    "« Suspends l’écoute »", tr("Appliquer", "Apply"), tr("touche", "key")] {
                     assert!(about.contains(word), "help lacks {word:?}");
                 }
                 // Bip de fin, réponse directe après toute réponse jouée (même affirmation), retour au mot après silence,
                 // protections : pas après erreur, interruption ou notification ; confirmations sensibles à la touche.
                 for word in [tr("bip de fin", "end beep"), tr("Après chaque réponse vocale jouée", "After each spoken reply played"),
+                    tr("action réussie sans annonce", "successful silent action"),
                     tr("sans redire « Albert »", "without saying « Albert » again"), tr("« oui » ou « non »", "« oui » or « non »"),
                     tr("veille, « Albert » requis", "standby, « Albert » needed"), tr("attendez le bandeau", "wait for the banner"),
                     tr("erreur, interruption ou notification", "error, interruption or notification"),
