@@ -72,10 +72,8 @@ impl Engine {
                 params.set_temperature_inc(0.0);
                 params.set_suppress_nst(true);
                 if let Some(tx) = live {
-                    // 384 trames de 20 ms suffisent aux six dernières secondes.
-                    // Ne pas calculer les 30 s de contexte de la passe finale.
-                    params.set_audio_ctx(384);
-                    params.set_single_segment(true);
+                    // Même contexte acoustique que la passe finale. Le raccourcir sur
+                    // les extraits incomplets peut faire boucler le décodeur sur une lettre.
                     // `full` appelle le rappel de façon synchrone et n'en garde
                     // pas le pointeur. Le Sender reste emprunté jusqu'au retour.
                     unsafe {

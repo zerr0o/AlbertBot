@@ -384,7 +384,10 @@ mod tests {
         let mut asking = Box::pin(files.one(&long, true, &ctx, "Modifier", "Edit"));
         assert!(futures::poll!(&mut asking).is_ready() && !confirm.is_pending() && ctx.stopped());
         let ctx = Ctx::background(Arc::new(AtomicBool::new(false)), confirm.clone());
-        assert!(files.one("skills/x.md", true, &ctx, "Modifier", "Edit").await.is_err() && !confirm.is_pending());
+        let mut question = Box::pin(files.one("skills/x.md", true, &ctx, "Modifier", "Edit"));
+        assert!(futures::poll!(&mut question).is_pending());
+        confirm.answer(confirm.simulated_press(), Some(false));
+        assert!(question.await.is_err() && ctx.blocked() && !confirm.is_pending());
         std::fs::remove_dir_all(root).ok();
     }
 }

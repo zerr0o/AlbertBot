@@ -309,9 +309,9 @@ impl Agent {
         (self.schemas, self.schema_tokens) = Self::tool_schemas(cfg, &self.tools);
     }
 
-    fn tool_schemas(cfg: &Config, tools: &Registry) -> (Vec<Value>, u64) {
+    pub(crate) fn tool_schemas(cfg: &Config, tools: &Registry) -> (Vec<Value>, u64) {
         let mut schemas: Vec<Value> = tools.schemas().into_iter().chain(crate::subagents::schemas()).collect();
-        // Outils de consultation privés : jamais inscrits au registre des sous-agents.
+        // Le même réglage contrôle l’accès à l’historique pour tous les agents.
         if cfg.agent.keep_history { schemas.push(crate::journal::schema()); }
         schemas.push(crate::tools::schema("reminder_set",
             tr("Crée un rappel personnel local AlbertBot, sans écrire dans l’agenda. Pour un délai relatif utilise uniquement delay_seconds (deux minutes = 120). Pour une échéance absolue utilise uniquement at (date ISO 8601 avec décalage). message est le texte bref à restituer sur demande, vide si aucun. Pas d'action ni d'annonce vocale automatique.",
@@ -422,6 +422,27 @@ impl Agent {
         Ok((reply, spoke))
     }
 
+    /// Même routage et mêmes garde-fous pour les appels directs et délégués.
+    pub(crate) async fn dispatch(tools: &Arc<Registry>, name: &str, args: Value, ctx: &Ctx, request: &str, requested: i64) -> anyhow::Result<Output> {
+        if ctx.stopped() { anyhow::bail!(tr("Annulé.", "Cancelled.")); }
+        match name {
+            "reminder_set" => crate::inbox::set_reminder(&args, requested).map(Output::Text),
+            _ if name.ends_with("__agenda_creer") && personal_reminder(request, language()) => {
+                Err(anyhow::anyhow!(tr("Rappel personnel : utilise reminder_set, pas de création dans l’agenda.",
+                    "Personal reminder: use reminder_set, do not create a calendar entry.")))
+            }
+            "journal_read" if crate::config::get().agent.keep_history => {
+                tokio::task::spawn_blocking(move || crate::journal::read(&args)).await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!(tr("lecture du journal interrompue", "journal read interrupted"))))
+            }
+            "notifications_read" if crate::config::get().notifications.enabled => crate::inbox::index(&args).map(Output::Text),
+            _ if crate::subagents::handles(name) => {
+                crate::subagents::execute(name, &args, tools, request).map(Output::Text)
+            }
+            _ => tools.execute(name, args, ctx).await,
+        }
+    }
+
     /// Exécute un appel d'outil ; renvoie son résultat et, s'il y en a une, la
     /// capture d'écran à joindre.
     async fn run_tool(&self, call: &llm::ToolCall, key: [u8; 32], ctx: &Ctx, request: &str, requested: i64) -> (String, Option<Value>) {
@@ -439,20 +460,7 @@ impl Agent {
         self.hud.status(hud::State::Tool, &call.name);
         let started = Instant::now();
         let result = match args {
-            Ok(args) if call.name == "reminder_set" => crate::inbox::set_reminder(&args, requested).map(Output::Text),
-            Ok(_) if call.name.ends_with("__agenda_creer") && personal_reminder(request, language()) => {
-                Err(anyhow::anyhow!(tr("Rappel personnel : utilise reminder_set, pas de création dans l’agenda.",
-                    "Personal reminder: use reminder_set, do not create a calendar entry.")))
-            }
-            Ok(args) if call.name == "journal_read" => {
-                tokio::task::spawn_blocking(move || crate::journal::read(&args)).await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!(tr("lecture du journal interrompue", "journal read interrupted"))))
-            }
-            Ok(args) if call.name == "notifications_read" => crate::inbox::index(&args).map(Output::Text),
-            Ok(args) if crate::subagents::handles(&call.name) => {
-                crate::subagents::execute(&call.name, &args, &self.tools, request).map(Output::Text)
-            }
-            Ok(args) => self.tools.execute(&call.name, args, ctx).await,
+            Ok(args) => Self::dispatch(&self.tools, &call.name, args, ctx, request, requested).await,
             Err(e) => Err(anyhow::anyhow!(crate::tr_fmt!("INVALID : arguments JSON illisibles ({e})", "INVALID: unreadable JSON arguments ({e})"))),
         };
         // Avant la prochaine suspension : une panne du modèle ou l'abandon de

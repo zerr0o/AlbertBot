@@ -1,4 +1,4 @@
-//! Outil `shell` de l’agent principal : PowerShell direct ou confirmé selon les réglages.
+//! Outil `shell` de l’agent principal et des missions déléguées : PowerShell direct ou confirmé selon les réglages.
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -29,13 +29,10 @@ pub fn spec(ask: bool) -> Value {
     )
 }
 
-/// Aucun droit PowerShell pour les tâches de fond, même sans confirmation.
+/// Mêmes règles pour l’agent principal et les missions déléguées : réglage de
+/// confirmation, filtre de texte, contrôle du dossier, annulation et refus terminal.
 async fn authorize(files: &Files, args: &Value, ctx: &Ctx) -> Result<(String, PathBuf)> {
     if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
-    if ctx.background {
-        ctx.deny();
-        bail!(crate::i18n::tr("PowerShell interdit en arrière-plan.", "PowerShell is not allowed in the background."));
-    }
     let command = args["command"].as_str().context("INVALID : command requis")?.trim().to_string();
     let raw = args["cwd"].as_str().unwrap_or("");
     let cwd = access::resolve(raw, &files.work_dir);
@@ -92,7 +89,7 @@ mod tests {
     use std::sync::{atomic::AtomicBool, Arc};
 
     #[tokio::test]
-    async fn direct_mode_skips_the_hud_but_not_cancellation_or_background_restrictions() {
+    async fn direct_mode_skips_the_hud_but_not_cancellation_or_unsafe_text() {
         let dir = std::env::temp_dir().canonicalize().unwrap();
         let files = Files::simulated(&dir, &dir.join("notes.json"));
         let confirm = Arc::new(Confirm::simulated());
@@ -104,8 +101,6 @@ mod tests {
         assert!(!confirm.is_pending());
         ctx.cancel.store(true, std::sync::atomic::Ordering::Release);
         assert!(authorize(&files, &args, &ctx).await.is_err());
-        let bg = Ctx::background(Arc::default(), confirm.clone());
-        assert!(authorize(&files, &args, &bg).await.is_err() && bg.blocked());
         for command in ["Get-Date\u{202e}", "Write-Output password=example"] {
             let stopped = fresh();
             assert!(authorize(&files, &json!({"command":command}), &stopped).await.is_err());
@@ -139,7 +134,62 @@ mod tests {
             let mut asking = Box::pin(authorize(&files, &args, &ctx));
             assert!(futures::poll!(&mut asking).is_ready() && !confirm.is_pending() && ctx.stopped());
         }
-        let ctx = Ctx::background(Arc::new(AtomicBool::new(false)), confirm.clone());
-        assert!(authorize(&files, &args, &ctx).await.is_err() && !confirm.is_pending());
+    }
+
+    // Données factices : seul `authorize` est appelé, aucune commande n’est lancée.
+    fn both(confirm: &Arc<Confirm>) -> [(&'static str, Ctx); 2] {
+        [("main", Ctx::new(Arc::default(), confirm.clone())), ("mission", Ctx::background(Arc::default(), confirm.clone()))]
+    }
+
+    #[tokio::test]
+    async fn delegated_missions_follow_exactly_the_main_agent_rules_in_direct_mode() {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let files = Files::simulated(&dir, &dir.join("notes.json"));
+        let confirm = Arc::new(Confirm::simulated());
+        let absent = dir.join("albertbot-absent-folder-for-tests");
+        let cases = [
+            (json!({"command":"Get-Date"}), true),
+            (json!({"command":"python --version", "cwd": show(&dir)}), true),
+            (json!({"command":"Get-Date\u{202e}"}), false),
+            (json!({"command":"Write-Output password=example"}), false),
+            (json!({"command":" "}), false),
+            (json!({"cwd": show(&dir)}), false),
+            (json!({"command":"Get-Date", "cwd": show(&absent)}), false),
+        ];
+        for (args, allowed) in &cases {
+            for (who, ctx) in both(&confirm) {
+                assert_eq!(authorize(&files, args, &ctx).await.is_ok(), *allowed, "{who} {args}");
+                assert!(!confirm.is_pending(), "{who} {args}");
+            }
+        }
+        let ok = json!({"command":"Get-Date"});
+        for (who, ctx) in both(&confirm) {
+            ctx.cancel.store(true, std::sync::atomic::Ordering::Release);
+            assert!(authorize(&files, &ok, &ctx).await.is_err(), "{who} : annulé");
+        }
+        for (who, ctx) in both(&confirm) {
+            ctx.deny();
+            assert!(authorize(&files, &ok, &ctx).await.is_err(), "{who} : refus terminal");
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_missions_ask_through_the_same_confirm_and_never_get_an_implicit_grant() {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let mut files = Files::simulated(&dir, &dir.join("notes.json"));
+        files.ask_powershell = true;
+        let confirm = Arc::new(Confirm::simulated());
+        let args = json!({ "command": "Get-ChildItem" });
+        for (who, ctx) in both(&confirm) {
+            let mut asking = Box::pin(authorize(&files, &args, &ctx));
+            assert!(futures::poll!(&mut asking).is_pending(), "{who} : question obligatoire");
+            confirm.answer(confirm.simulated_press(), Some(true));
+            assert_eq!(asking.await.unwrap(), ("Get-ChildItem".to_string(), dir.clone()), "{who}");
+            let mut again = Box::pin(authorize(&files, &args, &ctx));
+            assert!(futures::poll!(&mut again).is_pending(), "{who} : accord non réutilisé");
+            confirm.answer(confirm.simulated_press(), None);
+            assert!(again.await.is_err() && ctx.stopped(), "{who}");
+            assert!(authorize(&files, &args, &ctx).await.is_err() && !confirm.is_pending(), "{who} : refus terminal");
+        }
     }
 }

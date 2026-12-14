@@ -343,9 +343,9 @@ fn has_secret(v: &Value) -> bool {
 }
 
 impl Hub {
-    /// Appel du modèle sans question ni limite de longueur. Outil inconnu, secret
-    /// ou caractère invisible dans le JSON, arrière-plan ou tour arrêté : refus
-    /// terminal. `agenda_read` (rappels) ne passe pas par ici.
+    /// Appel du modèle (principal ou mission déléguée) sans question ni limite de
+    /// longueur. Outil inconnu, secret ou caractère invisible dans le JSON, ou tour
+    /// arrêté : refus terminal. `agenda_read` (rappels) et la surveillance ne passent pas par ici.
     pub(super) fn authorize(&self, exposed: &str, args: &Value, ctx: &super::Ctx) -> Result<()> {
         self.check(exposed, args, ctx).inspect_err(|_| ctx.deny())
     }
@@ -356,12 +356,6 @@ impl Hub {
             bail!(crate::i18n::tr(
                 "Paramètres sensibles ou illisibles : appel MCP refusé. Ne pas réessayer.",
                 "Sensitive or unreadable parameters: MCP call refused. Do not retry."
-            ));
-        }
-        if ctx.background {
-            bail!(crate::i18n::tr(
-                "Appel MCP non autorisé en arrière-plan. Ne pas réessayer.",
-                "MCP call not allowed in the background. Do not retry."
             ));
         }
         if ctx.stopped() {
@@ -588,7 +582,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_secret_hidden_background_or_cancelled_calls_are_terminal_refusals() {
+    async fn unknown_secret_hidden_or_cancelled_calls_are_terminal_refusals() {
         let h = hub(&[("fs", "write_file", "", false)]);
         for args in [
             json!({ "headers": { "Authorization": "x" } }),
@@ -602,12 +596,42 @@ pub(super) mod tests {
         }
         let (_, ctx) = new_ctx(false);
         assert!(h.authorize("fs__autre", &json!({}), &ctx).is_err() && ctx.stopped());
-        let (c, bg) = new_ctx(true);
-        assert!(h.authorize("fs__write_file", &json!({}), &bg).is_err());
-        assert!(bg.stopped() && !c.is_pending());
         let (_, ctx) = new_ctx(false);
         ctx.cancel.store(true, std::sync::atomic::Ordering::Release);
         assert!(h.authorize("fs__write_file", &json!({}), &ctx).is_err());
+    }
+
+    /// Hub factice : aucun serveur n’est lancé, seul le garde est appelé.
+    #[tokio::test]
+    async fn delegated_missions_get_exactly_the_main_agent_mcp_rights() {
+        let h = hub(&[("fs", "write_file", "", false), ("agenda", "agenda_creer", "", false)]);
+        let long = "x".repeat(crate::hud::DETAIL_LIMIT * 4);
+        let cases = [
+            ("fs__write_file", json!({ "path": "a.txt" }), true),
+            ("agenda__agenda_creer", json!({ "titre": long, "lignes": "a\nb" }), true),
+            ("fs__write_file", Value::Null, true),
+            ("fs__absent", json!({}), false),
+            ("write_file", json!({}), false),
+            ("fs__write_file", json!({ "headers": { "Authorization": "x" } }), false),
+            ("fs__write_file", json!({ "v": ["sk-abc"] }), false),
+            ("fs__write_file", json!({ "v": "a\u{202E}b" }), false),
+        ];
+        for (tool, args, allowed) in &cases {
+            for background in [false, true] {
+                let (c, ctx) = new_ctx(background);
+                assert_eq!(h.authorize(tool, args, &ctx).is_ok(), *allowed, "{background} {tool} {args}");
+                assert_eq!(ctx.stopped(), !*allowed, "{background} {tool}");
+                assert!(!c.is_pending());
+            }
+        }
+        for background in [false, true] {
+            let (_, ctx) = new_ctx(background);
+            ctx.cancel.store(true, std::sync::atomic::Ordering::Release);
+            assert!(h.authorize("fs__write_file", &json!({}), &ctx).is_err(), "{background} : annulé");
+            let (_, ctx) = new_ctx(background);
+            ctx.deny();
+            assert!(h.authorize("fs__write_file", &json!({}), &ctx).is_err(), "{background} : refus terminal");
+        }
     }
 
     #[tokio::test]

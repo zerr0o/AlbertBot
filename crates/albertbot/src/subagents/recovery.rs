@@ -45,6 +45,8 @@ impl Checks {
                             checks.seen.insert(key);
                             checks.pending.insert(key);
                         }
+                        // Commande ou outil non fichier terminé dans le processus : effet connu du modèle.
+                        Some("done") => ensure!(checks.pending.remove(&key), "invalid file receipt"),
                         Some("verified") => {
                             let targets: Vec<(Key, Expected)> = serde_json::from_value(line["targets"].clone())?;
                             ensure!(checks.pending.remove(&key) && !targets.is_empty(), "invalid file receipt");
@@ -75,16 +77,34 @@ impl Checks {
         Ok(checks)
     }
 
-    pub(super) async fn execute(&mut self, sub: &Sub, name: &str, args: &Value, tools: &Registry, ctx: &Ctx) -> Result<String> {
+    pub(super) async fn execute(&mut self, sub: &Sub, name: &str, args: &Value, tools: &Arc<Registry>, ctx: &Ctx) -> Result<String> {
         ensure!(!ctx.stopped(), tr("Mission arrêtée.", "Mission stopped."));
-        if !name.starts_with("file_") {
-            let (Output::Text(text) | Output::Image(text, _)) = tools.execute(name, args.clone(), ctx).await?;
-            return Ok(text);
-        }
-        let key = effect(name, args, tools);
         let checkpoint = |key: Key, result: &str, targets: &[(Key, Expected)]| {
             record_at(sub, json!({"kind":"effect", "key":key, "result":result, "targets":targets}), &dir(), keep())
         };
+        if !name.starts_with("file_") {
+            // Empreinte seule, jamais le texte de la commande. Sans reçu de fin, l’effet reste incertain.
+            let key = (!matches!(name, "get_time" | "log_read")).then(|| crate::agent::signature(&llm::ToolCall {
+                id: String::new(), name: name.into(), arguments: args.to_string(),
+            }));
+            if let Some(key) = key {
+                ensure!(!self.pending.contains(&key), tr("Action interrompue, effet incertain : non répétée. Vérifie l’état actuel avant de conclure.",
+                    "Interrupted action with an uncertain effect: not repeated. Check the current state before concluding."));
+                ensure!(self.ready(), tr("Vérifie les fichiers déjà modifiés avant toute autre action.",
+                    "Verify previously changed files before taking another action."));
+                self.pending.insert(key);
+                checkpoint(key, "pending", &[])?;
+            }
+            let result = crate::agent::Agent::dispatch(tools, name, args.clone(), ctx, &sub.task, chrono::Utc::now().timestamp()).await;
+            if let Some(key) = key {
+                checkpoint(key, "done", &[])?;
+                self.pending.remove(&key);
+            }
+            let (Output::Text(text) | Output::Image(text, _)) = result?;
+            self.observed |= proves(name, &text);
+            return Ok(text);
+        }
+        let key = effect(name, args, tools);
         // Un refus ou un argument incorrect ne doit pas laisser une fausse intention en suspens.
         let (text, proof) = tools.file_operation(name, args, ctx, || {
             let key = key.context("invalid file action")?;
@@ -130,6 +150,16 @@ impl Checks {
     }
 
     pub(super) fn verified(&self) -> bool { self.observed && self.ready() }
+}
+
+/// Preuve sans fichier : commande réellement exécutée avec le code 0, ou appel MCP réussi.
+/// Ni un refus, ni une erreur, ni l’heure, le journal ou un rechargement de réglages.
+fn proves(name: &str, text: &str) -> bool {
+    match name {
+        "shell" => text.starts_with("[code 0]\n"),
+        "reminder_set" => true,
+        _ => name.contains("__"),
+    }
 }
 
 pub(super) fn unchecked() -> String {
@@ -178,7 +208,7 @@ mod tests {
         std::fs::create_dir(root.join("ok")).unwrap();
         let path = root.join("ok/note.txt");
         std::fs::write(&path, "A").unwrap();
-        let tools = Registry::simulated(&root);
+        let tools = Arc::new(Registry::simulated(&root));
         let sub = load(r#"{"kind":"meta","id":"s1","task":"test"}"#).unwrap();
         sub.persist.store(false, Ordering::Release);
         let ctx = Ctx::background(sub.cancel.clone(), Arc::new(Confirm::simulated()));
@@ -222,7 +252,7 @@ mod tests {
     async fn restart_checks_both_ends_of_a_move_and_all_written_files() {
         let root = std::env::temp_dir().join(format!("ab-move-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
         std::fs::create_dir_all(root.join("ok")).unwrap();
-        let tools = Registry::simulated(&root);
+        let tools = Arc::new(Registry::simulated(&root));
         let meta = json!({"kind":"meta", "id":"s1", "task":"move"});
         let sub = load(&meta.to_string()).unwrap();
         let confirm = Arc::new(Confirm::simulated());
@@ -230,7 +260,12 @@ mod tests {
         let mut run = Checks::default();
         sub.persist.store(false, Ordering::Release);
         let outside = json!({"path":"../outside.txt", "content":"no"});
-        assert!(run.execute(&sub, "file_write", &outside, &tools, &ctx).await.is_err());
+        {
+            let mut denied = Box::pin(run.execute(&sub, "file_write", &outside, &tools, &ctx));
+            assert!(futures::poll!(&mut denied).is_pending());
+            confirm.answer(confirm.simulated_press(), Some(false));
+            assert!(denied.await.is_err());
+        }
         assert!(ctx.blocked() && !confirm.is_pending() && sub.memo.lock().unwrap().is_empty());
         let ctx = Ctx::background(sub.cancel.clone(), confirm);
         for path in ["a.txt", "b.txt"] {
@@ -257,6 +292,51 @@ mod tests {
         std::fs::write(root.join("ok/a.txt"), "recreated").unwrap();
         resumed.execute(&sub, "file_list", &json!({"path":"."}), &tools, &ctx).await.unwrap();
         assert!(!resumed.verified());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_commands_are_not_replayed_and_only_real_success_counts() {
+        let root = std::env::temp_dir().join(format!("ab-shell-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        std::fs::create_dir_all(root.join("ok")).unwrap();
+        std::fs::write(root.join("ok/note.txt"), "A").unwrap();
+        let tools = Arc::new(Registry::simulated(&root));
+        let sub = load(r#"{"kind":"meta","id":"s1","task":"shell"}"#).unwrap();
+        sub.persist.store(false, Ordering::Release);
+        let confirm = Arc::new(Confirm::simulated());
+        let ctx = || Ctx::background(sub.cancel.clone(), confirm.clone());
+        let memo = || sub.memo.lock().unwrap().len();
+        // Commande vide : rejetée avant tout lancement, jamais une preuve.
+        let empty = json!({"command":" "});
+        let mut run = Checks::default();
+        assert!(run.execute(&sub, "shell", &empty, &tools, &ctx()).await.is_err());
+        assert!(!run.verified() && run.ready() && memo() == 2);
+        let journal = sub.memo.lock().unwrap().join("\n");
+        assert!(!journal.contains("command"), "empreinte seule");
+        assert!(Checks::restore(&journal, &tools).unwrap().ready());
+        // Interruption pendant la commande : seul le reçu d’intention existe.
+        let mut cut = Checks::restore(journal.lines().next().unwrap(), &tools).unwrap();
+        for (name, args) in [("shell", &empty), ("srv__tool", &json!({})), ("file_write", &json!({"path":"new.txt","content":"X"}))] {
+            assert!(cut.execute(&sub, name, args, &tools, &ctx()).await.is_err());
+            assert_eq!(memo(), 2, "{name} refusé avant tout effet");
+        }
+        assert!(!root.join("ok/new.txt").exists());
+        cut.execute(&sub, "get_time", &json!({}), &tools, &ctx()).await.unwrap();
+        assert!(!cut.verified());
+        // Après reprise, aucune commande avant la relecture des fichiers modifiés.
+        run.execute(&sub, "file_edit", &json!({"path":"note.txt","old":"A","new":"AB"}), &tools, &ctx()).await.unwrap();
+        let mut resumed = Checks::restore(&sub.memo.lock().unwrap().join("\n"), &tools).unwrap();
+        let n = memo();
+        assert!(resumed.execute(&sub, "shell", &empty, &tools, &ctx()).await.is_err());
+        assert_eq!(memo(), n);
+        resumed.execute(&sub, "file_read", &json!({"path":"note.txt"}), &tools, &ctx()).await.unwrap();
+        assert!(resumed.execute(&sub, "shell", &empty, &tools, &ctx()).await.is_err());
+        assert_eq!(memo(), n + 2, "garde franchi, effet connu");
+        assert!(proves("shell", "[code 0]\nok") && proves("srv__tool", "ok"));
+        for (name, text) in [("shell", "[code 1]\n"), ("shell", "[code -1]\n"), ("shell", "erreur : [code 0]\n"),
+                             ("get_time", "x"), ("log_read", "x"), ("settings_reload", "x")] {
+            assert!(!proves(name, text), "{name} {text}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

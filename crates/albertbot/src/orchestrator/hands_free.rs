@@ -12,7 +12,7 @@ const START_LIMIT: Duration = Duration::from_secs(5);
 const GAP: Duration = Duration::from_millis(450);
 
 #[derive(Debug, PartialEq)]
-enum Action { Wait, Reset, Suspend, Error, Send(String) }
+enum Action { Wait, Reset, End, Suspend, Error, Send(String) }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Phase { Wake, Cue, Request }
@@ -35,10 +35,18 @@ fn words(text: &str) -> String {
     text.trim().trim_end_matches(|c: char| c.is_whitespace() || ",.;:!?…".contains(c)).to_lowercase()
 }
 
+/// « Merci », « OK » ou « stop » seul (casse, blancs et ponctuation ignorés) :
+/// fin volontaire de l’échange, sans tour ni action. Texte final uniquement.
+pub(super) fn ends_exchange(text: &str) -> bool {
+    let word = text.trim_matches(|c: char| c.is_whitespace() || ",.;:!?…«»“”\"".contains(c)).to_lowercase();
+    matches!(word.as_str(), "merci" | "ok" | "okay" | "o.k" | "o. k" | "o k" | "stop")
+}
+
 fn command(text: &str, follow_up: bool) -> Action {
     let body = text.trim();
+    if ends_exchange(body) { return Action::End; }
     match words(body).as_str() {
-        "stop" | "arrête l'écoute" | "arrête l’écoute" | "suspends l'écoute" | "suspends l’écoute" => Action::Suspend,
+        "arrête l'écoute" | "arrête l’écoute" | "suspends l'écoute" | "suspends l’écoute" => Action::Suspend,
         "" | "albert" | "annule" | "annuler" => Action::Reset,
         "non" | "oui" if !follow_up => Action::Reset,
         // La durée borne déjà la demande. Seul l’affichage du HUD est abrégé.
@@ -74,6 +82,17 @@ impl Session {
     fn reset(&self, d: &Deps, now: Instant, code: &'static str) -> Action {
         self.trace(d, now, code);
         Action::Reset
+    }
+
+    /// N'enregistrer que la catégorie, jamais les mots ni un extrait audio.
+    fn rejected(&self, d: &Deps, text: &str, now: Instant) {
+        let reason = match words(text).as_str() {
+            "annule" | "annuler" => "hf_cancel",
+            "albert" | "non" | "oui" => "hf_rejected",
+            _ if !crate::confirm::safe_text(text.trim()) => "hf_filtered",
+            _ => "hf_unclear",
+        };
+        self.trace(d, now, reason);
     }
 
     fn decoded(&mut self, text: &str, hud: &hud::Handle, now: Instant) -> Action {
@@ -135,7 +154,8 @@ impl Session {
                     } else {
                         let action = self.decoded(&text, &d.hud, now);
                         if checking && matches!(action, Action::Send(_)) { self.finish_capture(d, now); }
-                        if action == Action::Reset { self.trace(d, now, "hf_rejected"); }
+                        if action == Action::Reset { self.rejected(d, &text, now); }
+                        if action == Action::End { self.trace(d, now, "hf_end"); }
                         return action;
                     }
                 }
@@ -286,7 +306,8 @@ impl Orchestrator {
         }
         match session.tick(&self.deps, now) {
             Action::Wait => (),
-            Action::Reset => self.drop_listener(),
+            // Fin volontaire : fermer la fenêtre, puis veille réactivable par « Albert ».
+            Action::Reset | Action::End => self.drop_listener(),
             Action::Suspend => self.suspend_listener(),
             Action::Error => {
                 session.trace(&self.deps, now, "hf_stt_error");
@@ -322,6 +343,16 @@ mod tests {
             if !matches!(text, "oui" | "Non.") { assert_eq!(command(text, true), Action::Reset); }
         }
         assert_eq!(command("arrête l’écoute", true), Action::Suspend);
+        for text in ["merci", " Merci ! ", "OK", "ok.", "Okay", "O.K.", "« O. K. »", "STOP", "Stop…", "stop !"] {
+            assert!(ends_exchange(text), "{text}");
+            assert_eq!(command(text, false), Action::End);
+            assert_eq!(command(text, true), Action::End);
+        }
+        for text in ["ok continue", "OK, continue", "merci de lire mes mails", "Merci beaucoup Albert", "stop la musique", "Stop, la musique", "", "okk", "stops"] {
+            assert!(!ends_exchange(text), "{text}");
+        }
+        assert_eq!(command("stop la musique", false), Action::Send("stop la musique".into()));
+        assert_eq!(command("OK, continue", true), Action::Send("OK, continue".into()));
         assert_eq!(command("Quelle heure est-il ?", false), Action::Send("Quelle heure est-il ?".into()));
     }
 
@@ -641,7 +672,8 @@ mod tests {
             let mut cfg = (*config::get()).clone();
             cfg.audio.cues = false;
             config::TEST_CONFIG.sync_scope(cfg.into(), || {
-                for (text, expected) in [("", Action::Wait), ("Annule !", Action::Reset), ("Stop.", Action::Suspend),
+                for (text, expected) in [("", Action::Wait), ("Annule !", Action::Reset), ("Stop.", Action::End),
+                    ("Merci !", Action::End), ("O.K.", Action::End),
                     ("password=fake-private-1234", Action::Reset), ("Oui.", Action::Send("Oui.".into())),
                     ("Non", Action::Send("Non".into()))] {
                     let mut s = Session::new(&d.hud, start, true);
@@ -666,7 +698,55 @@ mod tests {
                 }
                 assert!(queue.lock().unwrap().chunks.is_empty());
                 let log = std::fs::read_to_string(d.lat.path()).unwrap();
-                assert!(log.contains("hf_empty") && log.contains("hf_timeout") && !log.contains("fake-private"));
+                assert!(log.contains("hf_empty") && log.contains("hf_timeout") && log.contains("hf_end") && !log.contains("fake-private"));
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn post_capture_diagnostic_only_records_the_reason() {
+        Deps::simulated(async |d, _, _| {
+            let start = Instant::now();
+            for (text, reason) in [("…", "hf_unclear"), ("password=f4-private", "hf_filtered"), ("annuler", "hf_cancel")] {
+                let mut s = ready(&d, start);
+                s.phase = Phase::Request;
+                s.begin_decode(&d, start).send(Some(text.into())).unwrap();
+                assert_eq!(s.tick(&d, start), Action::Reset);
+                let log = std::fs::read_to_string(d.lat.path()).unwrap();
+                assert!(log.contains(reason) && !log.contains("f4-private"));
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn closing_words_end_the_window_without_turn_and_rearm_on_albert() {
+        Deps::simulated(async |d, queue, _| {
+            let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+            let now = Instant::now();
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                for (follow_up, text) in [(false, "Merci."), (true, "OK"), (false, "Stop !"), (true, "stop")] {
+                    let mut s = ready(&orch.deps, now);
+                    s.phase = Phase::Request;
+                    s.follow_up = follow_up;
+                    let tx = s.begin_decode(&orch.deps, now + Duration::from_secs(2));
+                    orch.listener = Some(s);
+                    tx.send(Some(text.into())).unwrap();
+                    orch.listen_at(now + Duration::from_secs(2));
+                    assert!(orch.listener.is_none() && orch.turn.is_none() && orch.idle());
+                    assert!(!orch.free_paused && orch.follow_up_until.is_none());
+                    assert_eq!(orch.deps.hud.state(), hud::State::Ready);
+                    orch.listen_at(now + Duration::from_secs(3));
+                    let s = orch.listener.as_ref().expect("veille réarmée");
+                    assert!(!s.awake() && !s.follow_up);
+                    orch.drop_listener();
+                }
+                assert!(queue.lock().unwrap().chunks.is_empty());
+                let log = std::fs::read_to_string(orch.deps.lat.path()).unwrap();
+                assert!(log.contains("hf_end") && !log.contains("hf_rejected") && !log.contains("Merci"));
             });
         }).await;
     }

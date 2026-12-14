@@ -74,8 +74,8 @@ impl Ctx {
     }
 
     pub async fn confirm(&self, spoken: &str, shown: &str) -> bool {
-        // Ni question spontanée en arrière-plan, ni accord obtenu après Échap.
-        if self.stopped() || self.background || !self.confirm.ask(spoken, shown).await || self.stopped() {
+        // Même question à usage unique pour une mission. Un refus est terminal.
+        if self.stopped() || !self.confirm.ask_for(spoken, shown, self.background).await || self.stopped() {
             self.deny();
             return false;
         }
@@ -124,6 +124,14 @@ impl Registry {
             desktop: None, files: files::Files::simulated(&root.join("ok"), &root.join(crate::agent::PROJECTS_FILE)), mcp: mcp::Hub::default(),
             skills_dir: root.join("ok/skills"), log_path: root.join("latency.jsonl"), agenda_wake: Arc::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulated_mission_tools(root: &std::path::Path) -> Self {
+        let mut tools = Self::simulated(root);
+        tools.desktop = Some(Desktop::simulated());
+        tools.mcp = mcp::tests::hub(&[("test", "read", "", false)]);
+        tools
     }
 
     pub(crate) async fn file_operation(&self, name: &str, args: &Value, ctx: &Ctx, before_change: impl FnOnce() -> Result<()>) -> Result<(String, Evidence)> {
@@ -222,6 +230,10 @@ impl Registry {
                 Ok(Output::Text(log_tail(&text, args["last"].as_u64().unwrap_or(100) as usize, args["contains"].as_str())))
             }
             n if n.starts_with("computer_") => {
+                if ctx.background {
+                    ctx.deny();
+                    bail!(crate::i18n::tr("Contrôle du PC réservé à l’agent principal.", "Computer use is reserved for the main agent."));
+                }
                 let Some(desktop) = &self.desktop else {
                     ctx.deny();
                     bail!(crate::i18n::tr("Contrôle du PC désactivé.", "Computer use is off."));
@@ -303,10 +315,8 @@ mod tests {
             let first = batch.next().unwrap().unwrap();
             assert_eq!(first.name, "shell");
             let mut question = Box::pin(ctx.require("Allow?", "Allow test?"));
-            if !background {
-                assert!(futures::poll!(&mut question).is_pending());
-                c.answer(c.simulated_press(), Some(false));
-            }
+            assert!(futures::poll!(&mut question).is_pending());
+            c.answer(c.simulated_press(), Some(false));
             assert!(question.await.is_err());
             for call in &calls[1..] {
                 let Err(skipped) = batch.next().unwrap() else { panic!("a later call was allowed") };
@@ -331,14 +341,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_cannot_speak_or_obtain_a_grant() {
-        let (tx, rx) = std::sync::mpsc::channel();
+    async fn mission_approvals_use_the_talk_key_and_never_steal_another_question() {
+        let (tx, _) = std::sync::mpsc::channel();
+        let hud = crate::hud::Handle::new(tx);
         let voice = Arc::new(crate::voice::Voice::new(Default::default(), 48000, tokio::runtime::Handle::current()));
-        let confirm = Arc::new(Confirm::new(voice, crate::hud::Handle::new(tx)));
-        let ctx = Ctx::background(Arc::new(AtomicBool::new(false)), confirm.clone());
-        let answer = tokio::time::timeout(std::time::Duration::from_millis(100), ctx.confirm("Accès ?", "Accès ?")).await.unwrap();
-        assert!(!answer && ctx.blocked() && !confirm.is_pending());
-        assert!(rx.try_recv().is_err());
+        let c = Arc::new(Confirm::simulated_with(voice, hud.clone()));
+        let first = Ctx::background(Arc::default(), c.clone());
+        let other = Ctx::background(Arc::default(), c.clone());
+        let mut question = Box::pin(first.confirm("Lire ?", "Lire A ?"));
+        assert!(futures::poll!(&mut question).is_pending());
+        assert!(!other.confirm("Lire ?", "Lire B ?").await && other.blocked());
+        c.answer(c.simulated_press(), Some(true));
+        assert!(question.await && !c.is_pending());
+        assert_eq!(hud.state(), crate::hud::State::Ready);
+        let mut again = Box::pin(first.confirm("Lire ?", "Lire A ?"));
+        assert!(futures::poll!(&mut again).is_pending());
+        c.clear();
+        assert!(!again.await && first.stopped());
     }
 
     #[test]

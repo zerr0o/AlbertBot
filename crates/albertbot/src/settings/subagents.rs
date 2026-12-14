@@ -125,8 +125,8 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     div()
         .child(ui::page_title(tr("Activité", "Activity"), tr("Missions · décisions · réglages", "Missions · decisions · settings")))
         .child(ui::help(tr(
-            "Les tâches longues tournent en missions de fond. Suivez, arrêtez ou reprenez-les ici : le bilan est le même qu'à la voix.",
-            "Long tasks run as background missions. Follow, stop or resume them here: the report is the same as by voice.",
+            "Les tâches longues tournent en missions de fond. Suivez, arrêtez ou reprenez-les ici : le bilan est le même qu'à la voix. Mêmes outils et autorisations que l'agent principal (PowerShell, MCP, dossiers), sauf Computer Use. Journal accessible si l’historique est activé.",
+            "Long tasks run as background missions. Follow, stop or resume them here: the report is the same as by voice. Same tools and permissions as the main agent (PowerShell, MCP, folders), except Computer Use. The journal is available if history is on.",
         )).pb(px(18.)))
         .child(
             ui::section(

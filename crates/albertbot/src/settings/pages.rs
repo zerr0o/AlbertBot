@@ -167,8 +167,8 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::setting_row(
             tr("Confirmer chaque commande PowerShell", "Confirm each PowerShell command"),
             tr(
-                "Désactivé : l’agent principal exécute PowerShell sans demander, avec vos droits Windows actuels. Une commande peut modifier ou supprimer des fichiers hors des dossiers autorisés. Activez puis appliquez pour demander un accord à chaque commande. Pas de PowerShell en arrière-plan.",
-                "Off: the main agent runs PowerShell without asking, with your current Windows rights. A command can change or delete files outside the allowed folders. Turn on and apply to approve each command. No PowerShell in the background.",
+                "Désactivé : l’agent principal exécute PowerShell sans demander, avec vos droits Windows actuels. Une commande peut modifier ou supprimer des fichiers hors des dossiers autorisés. Activez puis appliquez pour demander un accord à chaque commande. Les missions de fond suivent les mêmes règles.",
+                "Off: the main agent runs PowerShell without asking, with your current Windows rights. A command can change or delete files outside the allowed folders. Turn on and apply to approve each command. Background missions follow the same rules.",
             ),
             ui::toggle("ask-powershell", s.cfg.files.ask_powershell, false, cx.listener(
                 |this, checked: &bool, _, cx| {
@@ -222,8 +222,8 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::setting_row(
             tr("Contrôle du PC", "Computer use"),
             tr(
-                "Après Appliquer, l’agent principal peut lister et activer les fenêtres, voir l’écran, cliquer et taper sans confirmation. « Regarde ça » envoie la sélection au modèle ; « Regarde cette fenêtre » envoie une image de la zone active. Le bandeau indique la destination. Échap arrête la demande. Désactivez puis appliquez pour retirer l’accès.",
-                "After Apply, the main agent can list and focus windows, see the screen, click and type without confirmation. “Look at this” sends the selection to the model. “Look at this window” sends an image of the active window. The overlay shows the destination. Esc stops the request. Turn off and apply to revoke access.",
+                "Après Appliquer, seul l’agent principal peut lister et activer les fenêtres, voir l’écran, cliquer et taper sans confirmation. « Regarde ça » envoie la sélection au modèle ; « Regarde cette fenêtre » envoie une image de la zone active. Le bandeau indique la destination. Échap arrête la demande. Désactivez puis appliquez pour retirer l’accès.",
+                "After Apply, only the main agent can list and focus windows, see the screen, click and type without confirmation. “Look at this” sends the selection to the model. “Look at this window” sends an image of the active window. The overlay shows the destination. Esc stops the request. Turn off and apply to revoke access.",
             ),
             ui::toggle("computer-use", s.cfg.agent.computer_use, false, cx.listener(
                 |this, checked: &bool, _, cx| {

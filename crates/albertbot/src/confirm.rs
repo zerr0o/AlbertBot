@@ -27,6 +27,7 @@ struct Question {
     deadline: Instant,
     presented: Arc<AtomicBool>,
     recording: bool,
+    mission: bool,
     reply: oneshot::Sender<bool>,
 }
 
@@ -54,6 +55,10 @@ impl Confirm {
 
     /// Une seule question visible. Ne pas solliciter un oui pour un détail tronqué.
     pub async fn ask(&self, spoken: &str, shown: &str) -> bool {
+        self.ask_for(spoken, shown, false).await
+    }
+
+    pub(crate) async fn ask_for(&self, spoken: &str, shown: &str, mission: bool) -> bool {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         if !self.available() || !displayable(shown) {
             return false;
@@ -64,12 +69,13 @@ impl Confirm {
             let mut slot = self.pending.lock().expect("confirm");
             if slot.is_some() || self.audio_failed() { return false; }
             let presented = self.hud.present(hud::State::Confirm, shown);
-            *slot = Some(Question { id, deadline: Instant::now() + TIMEOUT, presented, recording: false, reply });
+            *slot = Some(Question { id, deadline: Instant::now() + TIMEOUT, presented, recording: false, mission, reply });
         }
         let _waiting = Waiting(self, id);
+        let origin = if mission { crate::i18n::tr("Mission en arrière-plan. ", "Background mission. ") } else { "" };
         self.voice.say(&crate::tr_fmt!(
-            "{spoken} Pour cette demande seulement, dites oui ou non.",
-            "{spoken} Say yes or no for this request only."
+            "{origin}{spoken} Pour cette demande seulement, dites oui ou non.",
+            "{origin}{spoken} Say yes or no for this request only."
         ));
         matches!(tokio::time::timeout(TIMEOUT, rx).await, Ok(Ok(true))) && self.available()
     }
@@ -106,7 +112,10 @@ impl Confirm {
         let mut slot = self.pending.lock().expect("confirm");
         if slot.as_ref()?.id != id { return None; }
         self.hud.dismiss_prompt();
-        slot.take()
+        let q = slot.take()?;
+        // Une mission peut demander un accord sans tour vocal à terminer.
+        if q.mission { self.hud.status(hud::State::Ready, ""); }
+        Some(q)
     }
 
     /// Hors délai, sans parole, ambigu ou session verrouillée : refuser. Une

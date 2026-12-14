@@ -211,6 +211,19 @@ struct LiveText {
 }
 
 impl LiveText {
+    /// Ignorer l’hypothèse entière plutôt que corriger ou couper des mots.
+    /// Certains décodeurs espacent la même lettre répétée (« p p p p p »).
+    fn repeats_letter(text: &str) -> bool {
+        let (mut last, mut count) = (' ', 0);
+        for c in text.chars().filter(|c| !c.is_whitespace()) {
+            let c = c.to_ascii_lowercase();
+            count = if c == last { count + 1 } else { 1 };
+            if count >= 5 && c.is_alphabetic() { return true; }
+            last = c;
+        }
+        false
+    }
+
     fn snapshot(&mut self, samples: &[f32], rate: usize) -> Option<Vec<f32>> {
         let speech = samples.get(self.skip..)?;
         if rate == 0 || speech.len().saturating_sub(self.sampled) < rate * 7 / 10 { return None; }
@@ -227,7 +240,9 @@ impl LiveText {
                     // Vérifier avant toute coupe d’affichage. Si un secret est
                     // détecté, ne pas en montrer la suite au prochain extrait.
                     self.hidden = !crate::confirm::safe_text(&text);
-                    d.hud.live_text(if self.hidden { "" } else { &text }, request.map(|(_, flag)| flag));
+                    if self.hidden || !Self::repeats_letter(&text) {
+                        d.hud.live_text(if self.hidden { "" } else { &text }, request.map(|(_, flag)| flag));
+                    }
                 }
                 _ => (),
             }
@@ -356,7 +371,7 @@ impl Orchestrator {
     }
 
     fn idle(&self) -> bool {
-        self.state == State::Ready && self.turn.is_none() && self.dictating.is_none()
+        self.state == State::Ready && self.turn.is_none() && self.dictating.is_none() && !self.deps.confirm.is_pending()
     }
 
     fn set_ready(&mut self, detail: &str) {
@@ -582,6 +597,9 @@ impl Orchestrator {
                     match tokio::task::spawn_blocking(move || stt::transcribe_loaded(&samples, || stopped.load(Ordering::Acquire))).await {
                         Ok(Ok(text)) => {
                             lat.event("stt_end", json!({ "ms": t0.elapsed().as_millis(), "chars": text.chars().count() }));
+                            // Uniquement après transcription finale de la touche agent.
+                            // Ni les réponses de confirmation ni la dictée ne passent ici.
+                            if hands_free::ends_exchange(&text) { return; }
                             text
                         }
                         Ok(Err(_)) | Err(_) => {
@@ -778,7 +796,7 @@ impl Orchestrator {
         if !changed || keys::capture_feed(&self.down) || self.audio_lost() {
             return;
         }
-        if down && self.listener.as_ref().is_some_and(hands_free::Session::awake) {
+        if down && !self.deps.confirm.is_pending() && self.listener.as_ref().is_some_and(hands_free::Session::awake) {
             if let Some(chord) = keys::active_chord(&config::get().keys.agent, &self.down) {
                 self.hold_chord(&chord, false);
                 self.cancel_press = true;
@@ -905,6 +923,7 @@ impl Orchestrator {
             crate::journal::invalidate();
         }
         if !cfg.agent.keep_history { crate::subagents::pause_history(); }
+        if !previous.same_protected_settings(&cfg) { crate::subagents::permissions_changed(); }
         self.deps.agent.conversation.set_retention(cfg.agent.keep_history);
         self.deps.hud.status(hud::State::Boot, tr("application des réglages", "applying settings"));
         // Même si la reconnexion échoue, aucune surveillance n'utilise l'ancien registre.
@@ -1102,6 +1121,25 @@ mod tests {
         audio.extend([0.5; 20_000]);
         assert_eq!(live.snapshot(&audio, 1000).unwrap(), vec![0.5; 6000]);
         assert_eq!(audio.len(), 21_699, "la passe finale garde tout l’audio");
+    }
+
+    #[tokio::test]
+    async fn repeated_letters_never_replace_the_last_readable_preview() {
+        Deps::simulated(async |d, _, messages| {
+            d.hud.status(hud::State::Listening, "");
+            let mut live = LiveText::default();
+            for hypothesis in ["Je voudrais", "pppppppppp", "Je voudrais PPPpppp", "p p p p p p", "appeler Paul à 10 000 000"] {
+                let (tx, rx) = oneshot::channel();
+                live.pending = Some(rx);
+                tx.send(hypothesis.into()).unwrap();
+                live.tick(&d, None);
+            }
+            let seen: Vec<_> = messages.try_iter().filter_map(|m| match m {
+                hud::AppMsg::Live { text, .. } => Some(text), _ => None,
+            }).collect();
+            assert_eq!(seen, ["Je voudrais", "appeler Paul à 10 000 000"]);
+            assert!(!live.hidden);
+        }).await;
     }
 
     #[tokio::test]
