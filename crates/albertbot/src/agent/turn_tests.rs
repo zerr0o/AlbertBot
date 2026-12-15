@@ -52,9 +52,7 @@ impl crate::orchestrator::Deps {
     pub(crate) async fn simulated(check: impl AsyncFn(Self, &crate::audio::PlaybackQueue, &std::sync::mpsc::Receiver<hud::AppMsg>)) {
         bilingual(async |case| {
             let agent = &case.agent;
-            let audio = crate::audio::AudioState {
-                recording: false, preroll: Default::default(), capture: vec![], preroll_cap: 10, hands_free: None,
-            };
+            let audio = crate::audio::AudioState { preroll_cap: 10, ..Default::default() };
             let deps = Self {
                 audio_state: Arc::new(std::sync::Mutex::new(audio)), native_rate: 16_000,
                 agent: Arc::new(agent.clone()), voice: agent.voice.clone(), confirm: agent.confirm.clone(),

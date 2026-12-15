@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use std::time::Instant;
 
+pub(crate) mod input;
+
 pub(crate) const CUE: u64 = u64::MAX;
 pub(crate) const PREVIEW: u64 = u64::MAX - 1;
 /// Même bip que l'appui PTT, mais ne retarde pas l'écoute de 650 ms après sa fin.
@@ -17,8 +19,8 @@ pub(crate) const WAKE_CUE: u64 = u64::MAX - 2;
 
 pub(crate) enum Stream { Input = 1, Output = 2 }
 
-/// WASAPI quitte la boucle du flux après l’erreur (CPAL 0.15). Les deux
-/// indicateurs restent levés jusqu’à l’ouverture d’une nouvelle session.
+/// Une reconnexion bloque immédiatement les accords, comme une panne. Seule
+/// une entrée de nouveau alimentée peut lever ce blocage, jamais une panne de sortie.
 #[derive(Clone, Default)]
 pub(crate) struct StreamFaults(Arc<AtomicU8>);
 
@@ -31,8 +33,11 @@ impl StreamFaults {
     pub(crate) fn failed(&self) -> bool { self.0.load(Ordering::Acquire) != 0 }
 
     pub(crate) fn message(&self) -> Option<&'static str> {
-        Some(match self.0.load(Ordering::Acquire) {
-            0 => return None,
+        let flags = self.0.load(Ordering::Acquire);
+        Some(match flags & (Stream::Input as u8 | Stream::Output as u8) {
+            0 if flags == 0 => return None,
+            0 => tr("Micro interrompu. Reconnexion automatique… Vérifiez l’entrée par défaut de Windows.",
+                    "Microphone interrupted. Reconnecting… Check your default Windows input."),
             1 => tr("Micro indisponible. Vérifiez le micro, puis relancez AlbertBot.",
                     "Microphone unavailable. Check your microphone, then restart AlbertBot."),
             2 => tr("Sortie audio indisponible. Vérifiez la sortie, puis relancez AlbertBot.",
@@ -95,7 +100,9 @@ impl Playback {
     }
 }
 
+#[derive(Default)]
 pub struct AudioState {
+    pub(crate) mic: Option<input::Mic>,
     pub recording: bool,
     /// Anneau du pré-roll (~0,48 s) : garde le début de l'énoncé avant l'appui PTT.
     pub preroll: VecDeque<f32>,
@@ -110,7 +117,6 @@ pub struct Audio {
     pub queue: PlaybackQueue,
     pub native_rate: u32,
     pub device_rate: u32,
-    _in_stream: cpal::Stream,
     _out_stream: cpal::Stream,
 }
 
@@ -159,22 +165,10 @@ fn check_format(cfg: &cpal::SupportedStreamConfig, input: bool) -> Result<()> {
 /// Une tentative. En cas d'échec, les flux déjà ouverts sont relâchés avant la reprise.
 pub fn start() -> Result<Audio> {
     let host = cpal::default_host();
-    let input_error = tr(
-        "Micro indisponible. Autorisez les applications de bureau à utiliser le micro et vérifiez l’entrée par défaut dans Windows.",
-        "Microphone unavailable. Allow desktop apps to use the microphone and check the default Windows input."
-    );
     let output_error = tr(
         "Sortie audio indisponible. Choisissez des haut-parleurs ou un casque par défaut dans les paramètres Son de Windows.",
         "Audio output unavailable. Choose default speakers or headphones in Windows Sound settings."
     );
-    let in_dev = host.default_input_device().context(tr(
-        "Aucun micro détecté. Branchez un micro et sélectionnez-le comme entrée par défaut dans Windows.",
-        "No microphone detected. Connect one and select it as the default Windows input."
-    ))?;
-    let in_cfg = in_dev.default_input_config().context(input_error)?;
-    check_format(&in_cfg, true)?;
-    let native_rate = in_cfg.sample_rate().0;
-
     let out_dev = host.default_output_device().context(tr(
         "Aucune sortie audio détectée. Branchez un casque ou des haut-parleurs et sélectionnez la sortie dans Windows.",
         "No audio output detected. Connect headphones or speakers and select the output in Windows."
@@ -183,54 +177,12 @@ pub fn start() -> Result<Audio> {
     check_format(&out_cfg, false)?;
     let device_rate = out_cfg.sample_rate().0;
 
-    let state = Arc::new(Mutex::new(AudioState {
-        recording: false,
-        hands_free: None,
-        preroll: VecDeque::new(),
-        capture: Vec::new(),
-        preroll_cap: (crate::config::get().audio.preroll_s * native_rate as f64) as usize,
-    }));
-
-    // Config appareil (peut être stéréo) ; déinterleave manuel dans le callback :
-    // moyenne des canaux de chaque trame -> mono. Forcer channels:1 échoue sur ce
-    // micro (« stream configuration not supported », mesuré 08/12/2026) et un flux
-    // mono écrit dans un buffer stéréo entrelacé donne une voix chipmunk 2x rapide.
-    let in_cfg_stream = in_cfg.config();
-    let in_stride = in_cfg_stream.channels.max(1) as usize;
+    let state = Arc::new(Mutex::new(AudioState::default()));
     let queue = PlaybackQueue::default();
     let faults = queue.lock().expect("audio").faults.clone();
-    let in_stream = in_dev
-        .build_input_stream(
-            &in_cfg_stream,
-            {
-                let state = state.clone();
-                let faults = faults.clone();
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let mut st = state.lock().expect("audio state mutex");
-                    if faults.failed() { return; }
-                    for chunk in data.chunks(in_stride) {
-                        let m: f32 = chunk.iter().sum::<f32>() / in_stride as f32;
-                        if st.recording {
-                            st.capture.push(m);
-                        } else {
-                            if let Some(buf) = &mut st.hands_free {
-                                if buf.len() < native_rate as usize / 2 { buf.push(m); }
-                            }
-                            st.preroll.push_back(m);
-                            if st.preroll.len() > st.preroll_cap {
-                                st.preroll.pop_front();
-                            }
-                        }
-                    }
-                }
-            },
-            {
-                let faults = faults.clone();
-                move |err| faults.on_error(Stream::Input, err)
-            },
-            None,
-        )
-        .context(input_error)?;
+    let native_rate = input::start(&state, faults.clone())?;
+    state.lock().expect("audio").preroll_cap = (crate::config::get().audio.preroll_s * native_rate as f64) as usize;
+
 
     // Config appareil ; le callback réplique chaque échantillon mono sur tous les
     // canaux de la trame (L/R identiques) -> vitesse et ton justes en stéréo.
@@ -253,7 +205,6 @@ pub fn start() -> Result<Audio> {
         )
         .context(output_error)?;
 
-    in_stream.play().context(input_error)?;
     out_stream.play().context(output_error)?;
     if let Some(message) = faults.message() { anyhow::bail!(message); }
 
@@ -262,7 +213,6 @@ pub fn start() -> Result<Audio> {
         queue,
         native_rate,
         device_rate,
-        _in_stream: in_stream,
         _out_stream: out_stream,
     })
 }

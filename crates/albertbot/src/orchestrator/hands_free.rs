@@ -86,6 +86,31 @@ impl Session {
         Action::Reset
     }
 
+    fn arm(&mut self, d: &Deps, now: Instant) {
+        self.listening = Some(now);
+        self.last_audio = now;
+        d.audio_state.lock().expect("audio").hands_free = Some(Vec::with_capacity(d.native_rate as usize / 2));
+    }
+
+    /// Veille seule sous son bandeau d’écoute : un incident technique jette
+    /// tampon, parole et décodage sans repasser par Prêt. Un témoin perdu est
+    /// remplacé une seule fois ; aucun tampon avant son acquittement. Sinon,
+    /// remise à zéro complète.
+    fn standby(&mut self, d: &Deps, now: Instant, code: &'static str) -> Action {
+        if self.awake() || d.hud.state() != hud::State::Listening { return self.reset(d, now, code); }
+        self.decoding = None;
+        self.utterance = Utterance::default();
+        self.live = LiveText::default();
+        self.samples.clear();
+        self.issued = now;
+        if self.shown.load(Ordering::Acquire) { self.arm(d, now); } else {
+            d.audio_state.lock().expect("audio").hands_free = None;
+            self.listening = None;
+            self.shown = d.hud.present(hud::State::Listening, LISTEN);
+        }
+        Action::Wait
+    }
+
     /// N'enregistrer que la catégorie, jamais les mots ni un extrait audio.
     fn rejected(&self, d: &Deps, text: &str, now: Instant) {
         let reason = match words(text).as_str() {
@@ -148,7 +173,7 @@ impl Session {
             let expected = if final_request { hud::State::Thinking } else { hud::State::Listening };
             // Une minute de parole peut dépasser les 15 s de décodage sur CPU.
             let timeout = Duration::from_secs(if final_request { 75 } else { 15 });
-            if d.hud.state() != expected || !self.shown.load(Ordering::Acquire) { return self.reset(d, now, "hf_hud"); }
+            if d.hud.state() != expected || !self.shown.load(Ordering::Acquire) { return self.standby(d, now, "hf_hud"); }
             match rx.try_recv() {
                 Ok(Some(text)) => {
                     self.decoding = None;
@@ -157,6 +182,8 @@ impl Session {
                     } else {
                         let action = self.decoded(&text, &d.hud, now);
                         if checking && matches!(action, Action::Send(_)) { self.finish_capture(d, now); }
+                        // Veille : réarmer tout de suite sous le témoin vérifié ci-dessus.
+                        if !self.awake() { self.arm(d, now); }
                         if action == Action::Reset { self.rejected(d, &text, now); }
                         if action == Action::End { self.trace(d, now, "hf_end"); }
                         return action;
@@ -172,6 +199,8 @@ impl Session {
         }
         if d.hud.state() != hud::State::Listening { return self.reset(d, now, "hf_hud"); }
         if !self.shown.load(Ordering::Acquire) {
+            // Veille : attendre l’acquittement, sans tampon ni Prêt intermédiaire.
+            if !self.awake() { return if self.listening.is_some() { self.standby(d, now, "hf_hud") } else { Action::Wait }; }
             if self.listening.is_some() || now.duration_since(self.issued) > Duration::from_secs(2) { return self.reset(d, now, "hf_hud"); }
             return Action::Wait;
         }
@@ -190,9 +219,7 @@ impl Session {
             if self.phase == Phase::Request && config::get().dictation.mute_output {
                 self.mute = crate::sysaudio::CaptureMute::now();
             }
-            self.listening = Some(now);
-            self.last_audio = now;
-            d.audio_state.lock().expect("audio").hands_free = Some(Vec::with_capacity(cap));
+            self.arm(d, now);
             return Action::Wait;
         };
         self.samples.clear();
@@ -202,13 +229,13 @@ impl Session {
                 std::mem::swap(&mut self.samples, buf);
             } else {
                 drop(audio);
-                return self.reset(d, now, "hf_audio_gap");
+                return self.standby(d, now, "hf_audio_gap");
             }
         }
-        if self.samples.len() >= cap { return self.reset(d, now, "hf_overflow"); }
+        if self.samples.len() >= cap { return self.standby(d, now, "hf_overflow"); }
         // Un tick retardé n'est pas une panne du micro si les échantillons sont là.
         let pending = Duration::from_secs_f64(self.samples.len() as f64 / d.native_rate as f64);
-        if now.duration_since(self.last_audio) > GAP + pending { return self.reset(d, now, "hf_audio_gap"); }
+        if now.duration_since(self.last_audio) > GAP + pending { return self.standby(d, now, "hf_audio_gap"); }
         if self.samples.is_empty() { return Action::Wait; }
         self.last_audio = now;
         let wake = self.phase == Phase::Wake;
@@ -247,7 +274,7 @@ impl Session {
             Segment::Discard if wake => Action::Wait,
             Segment::Discard => self.reset(d, now, "hf_discard"),
             // Ne jamais écraser une transcription encore en cours (p. ex. « annule »).
-            Segment::Speech(_) if self.decoding.is_some() => self.reset(d, now, "hf_overflow"),
+            Segment::Speech(_) if self.decoding.is_some() => self.standby(d, now, "hf_overflow"),
             Segment::Speech(samples) => {
                 let tx = self.begin_decode(d, now);
                 tokio::task::spawn_blocking(move || {
@@ -478,7 +505,71 @@ mod tests {
             }
             assert!(queue.lock().unwrap().chunks.is_empty() && messages.try_recv().is_err());
             shown.store(false, Ordering::Release);
-            assert_eq!(s.tick(&d, start), Action::Reset);
+            assert_eq!(s.tick(&d, start), Action::Wait);
+            assert!(!Arc::ptr_eq(&shown, &s.shown) && d.audio_state.lock().unwrap().hands_free.is_none());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn standby_glitches_rearm_without_blinking_and_a_lost_banner_blocks_capture_until_shown_again() {
+        Deps::simulated(async |d, _, messages| {
+            let start = Instant::now();
+            let mut s = ready(&d, start);
+            let shown = s.shown.clone();
+            messages.try_iter().for_each(drop);
+            let speak = |s: &mut Session, at: Instant| {
+                for _ in 0..9 { mic(&d, 0.3); }
+                assert_eq!(s.tick(&d, at), Action::Wait);
+                assert!(s.utterance.active());
+            };
+            // Trou de flux : parole jetée, tampon neuf, même bandeau, aucun message.
+            let mut t = start + Duration::from_millis(460);
+            speak(&mut s, t);
+            for _ in 0..3 {
+                t += GAP + Duration::from_millis(1);
+                assert_eq!(s.tick(&d, t), Action::Wait);
+                assert!(!s.utterance.active() && s.listening == Some(t));
+                assert!(d.audio_state.lock().unwrap().hands_free.as_ref().unwrap().is_empty());
+            }
+            // Reprise, puis débordement : même traitement.
+            t += Duration::from_millis(460);
+            speak(&mut s, t);
+            for _ in 0..10 { mic(&d, 0.3); }
+            t += Duration::from_millis(40);
+            assert_eq!(s.tick(&d, t), Action::Wait);
+            assert!(!s.utterance.active() && d.audio_state.lock().unwrap().hands_free.as_ref().unwrap().is_empty());
+            t += Duration::from_millis(460);
+            speak(&mut s, t);
+            assert!(Arc::ptr_eq(&shown, &s.shown) && messages.try_recv().is_err());
+            assert_eq!(d.hud.state(), hud::State::Listening);
+            // Témoin perdu, même pendant un décodage : une seule nouvelle
+            // présentation, jamais Prêt, aucun tampon avant acquittement.
+            for decoding in [false, true] {
+                let old = s.shown.clone();
+                let late = decoding.then(|| s.begin_decode(&d, t));
+                old.store(false, Ordering::Release);
+                assert_eq!(s.tick(&d, t), Action::Wait);
+                assert!(late.is_none_or(|tx| tx.is_closed()) && s.decoding.is_none() && !s.utterance.active());
+                let sent: Vec<_> = messages.try_iter().collect();
+                let [hud::AppMsg::Status { state: hud::State::Listening, presented: Some(p), .. }] = &sent[..] else { panic!() };
+                assert!(Arc::ptr_eq(p, &s.shown) && !Arc::ptr_eq(p, &old));
+                for i in 1..=100 {
+                    assert_eq!(s.tick(&d, t + Duration::from_millis(50 * i)), Action::Wait);
+                    assert!(d.audio_state.lock().unwrap().hands_free.is_none() && s.listening.is_none());
+                }
+                assert!(messages.try_recv().is_err());
+                t += Duration::from_secs(6);
+                s.shown.store(true, Ordering::Release);
+                assert_eq!(s.tick(&d, t), Action::Wait);
+                assert!(d.audio_state.lock().unwrap().hands_free.is_some());
+                t += Duration::from_millis(460);
+                speak(&mut s, t);
+            }
+            // Autre statut : remise à zéro complète, comme avant.
+            d.hud.status(hud::State::Ready, "");
+            assert_eq!(s.tick(&d, t), Action::Reset);
+            let log = std::fs::read_to_string(d.lat.path()).unwrap_or_default();
+            assert!(!log.contains("hf_audio_gap") && !log.contains("hf_overflow") && !log.contains("hf_hud"));
         }).await;
     }
 

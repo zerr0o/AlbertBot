@@ -418,7 +418,13 @@ impl Orchestrator {
     /// Retire de l'enregistrement tout ce qui a été capté, rééchantillonné en 16 kHz.
     /// `None` s'il n'y a pas assez de parole.
     fn take_recording(&self) -> Option<Vec<f32>> {
-        let samples = std::mem::take(&mut self.deps.audio_state.lock().expect("audio").capture);
+        let samples = {
+            let mut audio = self.deps.audio_state.lock().expect("audio");
+            let samples = std::mem::take(&mut audio.capture);
+            // Un pré-roll seul ne constitue jamais une demande, même sur appui bref.
+            if audio.mic.as_ref().is_some_and(|mic| !mic.fresh_since(self.pressed)) { return None; }
+            samples
+        };
         let rate = self.deps.native_rate;
         let long_enough = samples.len() as f64 / rate as f64 >= MIN_SPEECH_S;
         (long_enough && speech::has_speech(&samples, rate)).then(|| audio::resample(&samples, rate, 16000))
@@ -547,6 +553,7 @@ impl Orchestrator {
     }
 
     fn stop_dictation(&mut self) {
+        if self.audio_lost() { return; }
         self.deps.audio_state.lock().expect("audio").recording = false;
         self.flush_dictation();
         if self.audio_stopped { return; }
@@ -917,17 +924,48 @@ impl Orchestrator {
         self.state = State::Ready;
     }
 
-    /// Une erreur CPAL est définitive pour cette session. Revenir au repos
-    /// interne pour les réglages, sans annoncer que le micro fonctionne.
+    /// Vérifier le flux avant le relâchement aussi, sans attendre le tick suivant.
     fn audio_lost(&mut self) -> bool {
-        if self.audio_stopped { return true; }
+        self.audio_lost_at(Instant::now())
+    }
+
+    fn audio_lost_at(&mut self, now: Instant) -> bool {
+        use audio::input::Change;
+        let change = {
+            let mut audio = self.deps.audio_state.lock().expect("audio");
+            let recording = audio.recording;
+            let change = audio.mic.as_mut().and_then(|mic| mic.poll(now, recording, &self.deps.voice.faults));
+            if let Some(Change::Restored(rate)) = change {
+                // Aucune prise ni pré-roll ne traverse un changement de fréquence.
+                self.deps.native_rate = rate;
+                audio.preroll_cap = (config::get().audio.preroll_s * rate as f64) as usize;
+                audio.preroll.clear();
+            }
+            change
+        };
+        if let Some(event) = change {
+            let code = match event {
+                Change::Lost => "mic_reconnecting",
+                Change::Failed => "mic_unavailable",
+                Change::Restored(_) => "mic_restored",
+            };
+            self.deps.lat.event("microphone", json!({"code":code}));
+            if matches!(event, Change::Restored(_)) {
+                self.audio_stopped = false;
+                if self.agent_ready {
+                    self.set_ready(tr("Micro reconnecté. Vous pouvez reparler.", "Microphone reconnected. Speak again."));
+                }
+            }
+        }
         let Some(message) = self.deps.voice.faults.message() else { return false };
-        self.audio_stopped = true;
-        self.dictation_stop.store(true, Ordering::Release);
-        crate::keyblock::clear();
-        if self.turn.is_none() { self.deps.voice.silence(); }
-        self.interrupt("audio_stop", None);
-        self.deps.hud.status(hud::State::Error, message);
+        if !self.audio_stopped {
+            self.audio_stopped = true;
+            self.dictation_stop.store(true, Ordering::Release);
+            crate::keyblock::clear();
+            if self.turn.is_none() { self.deps.voice.silence(); }
+            self.interrupt("audio_stop", None);
+            self.deps.hud.status(hud::State::Error, message);
+        }
         true
     }
 
@@ -1274,6 +1312,76 @@ mod tests {
                 assert!(!prompt.await);
                 assert!(!messages.try_iter().any(|m| matches!(m, hud::AppMsg::Live { .. })));
             }).await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn missing_input_cancels_the_take_and_rearms_after_real_packets_only() {
+        Deps::simulated(async |deps, _, messages| {
+            let start = Instant::now();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            let state = orch.deps.audio_state.clone();
+            state.lock().unwrap().mic = Some(audio::input::Mic::new(tx, start));
+            state.lock().unwrap().preroll.extend([0.3; 8000]);
+            orch.start_listening(start);
+            assert!(orch.take_recording().is_none(), "aucun paquet depuis l’appui");
+            {
+                // Même une prise partielle exploitable doit être jetée.
+                let mut audio = state.lock().unwrap();
+                audio.capture = vec![0.4; 8000];
+                audio.preroll.push_back(0.1);
+            }
+            messages.try_iter().for_each(drop);
+            let lost = start + Duration::from_millis(550);
+            assert!(orch.audio_lost_at(lost));
+            let id = rx.try_recv().unwrap();
+            assert!(orch.idle() && orch.ptt_live.is_none() && !orch.deps.confirm.available());
+            assert_eq!(orch.deps.hud.state(), hud::State::Error);
+            {
+                let audio = state.lock().unwrap();
+                assert!(!audio.recording && audio.capture.is_empty() && audio.preroll.is_empty());
+            }
+            let status = messages.try_iter().filter(|m| matches!(m, hud::AppMsg::Status {state: hud::State::Error, ..})).count();
+            assert_eq!(status, 1);
+            for i in 1..=15 {
+                assert!(orch.audio_lost_at(lost + Duration::from_millis(i * 50)));
+            }
+            assert!(messages.try_recv().is_err() && rx.try_recv().is_err());
+            let back = lost + Duration::from_secs(1);
+            state.lock().unwrap().mic.as_mut().unwrap().simulate_packet(id, back, 48_000);
+            assert!(orch.audio_lost_at(back));
+            let stable = back + Duration::from_millis(250);
+            state.lock().unwrap().mic.as_mut().unwrap().simulate_packet(id, stable, 48_000);
+            assert!(!orch.audio_lost_at(stable));
+            assert!(orch.idle() && !orch.audio_stopped && orch.deps.confirm.available());
+            assert_eq!(orch.deps.native_rate, 48_000);
+            assert_eq!(orch.deps.hud.state(), hud::State::Ready);
+            orch.start_listening(stable);
+            assert!(state.lock().unwrap().recording && orch.turn.is_none());
+            orch.escape(Some(stable));
+            let log = std::fs::read_to_string(orch.deps.lat.path()).unwrap();
+            assert_eq!(log.matches("mic_reconnecting").count(), 1);
+            assert_eq!(log.matches("mic_restored").count(), 1);
+            assert!(!log.contains("llm_request"));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn mic_stall_rejects_pending_approval_and_never_resurrects_it() {
+        Deps::simulated(async |deps, _, _| {
+            let confirm = deps.confirm.clone();
+            let mut asking = Box::pin(confirm.ask("Read?", "Read A?"));
+            assert!(futures::poll!(&mut asking).is_pending());
+            let id = confirm.simulated_press();
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let now = Instant::now();
+            orch.deps.audio_state.lock().unwrap().mic = Some(audio::input::Mic::new(tx, now));
+            assert!(orch.audio_lost_at(now + Duration::from_secs(2)));
+            assert!(rx.try_recv().is_ok() && !confirm.available() && !confirm.is_pending());
+            confirm.answer(id, Some(true));
+            assert!(!asking.await);
         }).await;
     }
 
