@@ -1,4 +1,4 @@
-//! Sourdine de dictée ou de demande après « Albert » : ne jamais agir sur une
+//! Sourdine pendant la capture (dictée, parole ou mains libres) : ne jamais agir sur une
 //! nouvelle sortie par défaut, ne rétablir que ce qu’on a coupé.
 use std::time::Duration;
 use windows::core::HSTRING;
@@ -79,16 +79,16 @@ impl Drop for Restore {
 }
 
 /// Une seule boucle décide de couper puis de rétablir le son. Aucune tâche
-/// différée ne survit à la dictée, même après un second appui très rapide.
+/// différée ne survit à la capture, même après un second appui très rapide.
 #[derive(Default)]
-pub(crate) enum DictationMute {
+pub(crate) enum CaptureMute {
     #[default]
     Idle,
     Waiting(HSTRING),
     Muted { _restore: Restore },
 }
 
-impl DictationMute {
+impl CaptureMute {
     pub(crate) fn prepare() -> Self {
         default_output().map_or(Self::Idle, Self::Waiting)
     }
@@ -133,14 +133,14 @@ mod tests {
     #[test]
     fn dictation_mute_never_follows_the_default_device_or_a_late_timer() {
         let after = Some(Duration::from_millis(150));
-        let mut output = DictationMute::prepare();
+        let mut output = CaptureMute::prepare();
         output.update(Some(Duration::from_millis(129)));
         output.update(None);
         output.update(after);
         assert!(simulated_calls().is_empty());
         for already_muted in [false, true] {
             SIMULATED.with_borrow_mut(|(muted, _)| *muted = already_muted);
-            let mut output = DictationMute::prepare();
+            let mut output = CaptureMute::prepare();
             for held in [after, after, None, None] { output.update(held); }
             // Déjà muet avant l’appui : rien à couper ni à rétablir.
             assert_eq!(simulated_calls(), if already_muted { vec![] } else { vec![true, false] });
@@ -151,12 +151,12 @@ mod tests {
 
     #[test]
     fn immediate_mute_is_restored_once_when_dropped() {
-        let output = DictationMute::now();
+        let output = CaptureMute::now();
         assert_eq!(simulated_calls(), vec![true]);
         drop(output);
         assert_eq!(simulated_calls(), vec![false]);
         // Remise à zéro puis abandon : un seul rétablissement.
-        let mut output = DictationMute::now();
+        let mut output = CaptureMute::now();
         output.update(None);
         drop(output);
         assert_eq!(simulated_calls(), vec![true, false]);

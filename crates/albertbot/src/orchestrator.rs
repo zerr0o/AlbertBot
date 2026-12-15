@@ -315,7 +315,7 @@ struct Orchestrator {
     interrupted: bool,
     agenda: Option<JoinHandle<()>>,
     last_check: i64,
-    mute: crate::sysaudio::DictationMute,
+    mute: crate::sysaudio::CaptureMute,
     audio_stopped: bool,
     listener: Option<hands_free::Session>,
     follow_up_until: Option<Instant>,
@@ -424,10 +424,17 @@ impl Orchestrator {
         (long_enough && speech::has_speech(&samples, rate)).then(|| audio::resample(&samples, rate, 16000))
     }
 
-    fn cue(&self, press: bool) {
-        if config::get().audio.cues {
-            self.deps.voice.cue(press);
+    fn press_feedback(&mut self) {
+        let cfg = config::get();
+        if cfg.audio.cues { self.deps.voice.cue(true); }
+        if cfg.dictation.mute_output {
+            self.mute = crate::sysaudio::CaptureMute::prepare();
         }
+    }
+
+    fn release_feedback(&mut self, tap: bool) {
+        self.mute.update(None);
+        if !tap && config::get().audio.cues { self.deps.voice.cue(false); }
     }
 
     fn start_listening(&mut self, pressed: Instant) {
@@ -450,7 +457,7 @@ impl Orchestrator {
         self.state = State::Listening;
         // Même retour immédiat qu'en dictée. Seul le relâchement distingue
         // la lecture des notifications d'une demande vocale.
-        self.cue(true);
+        self.press_feedback();
         self.deps.lat.event("ptt_down", json!({}));
         if self.answering.is_none() {
             self.look_target = crate::agent::LookTarget::pin(&self.deps.agent);
@@ -469,6 +476,7 @@ impl Orchestrator {
         let held = released.saturating_duration_since(self.pressed);
         let answering = self.answering.take();
         let tap = held < TAP && answering.is_none();
+        self.release_feedback(tap);
         if tap {
             // Le pré-roll contient parfois la fin de la phrase précédente. Ce
             // raccourci dépend uniquement de l'appui et ne lance jamais Whisper.
@@ -481,7 +489,6 @@ impl Orchestrator {
             }
             return;
         }
-        self.cue(false);
         let samples = self.take_recording();
         self.deps.lat.event("ptt_up", json!({ "ms": held.as_millis(), "speech": samples.is_some() }));
         if let Some(id) = answering {
@@ -524,10 +531,7 @@ impl Orchestrator {
             self.dictation_stop = Arc::new(AtomicBool::new(false));
         }
         self.dictating = Some(target);
-        self.cue(true);
-        if config::get().dictation.mute_output {
-            self.mute = crate::sysaudio::DictationMute::prepare();
-        }
+        self.press_feedback();
         self.deps.lat.event("dictation_down", json!({}));
         self.deps.hud.status(hud::State::Dictation, tr("parlez, le texte est tapé à chaque pause", "speak, text is typed when you pause"));
     }
@@ -548,8 +552,7 @@ impl Orchestrator {
         if self.audio_stopped { return; }
         self.dictating = None;
         crate::keyblock::clear();
-        self.mute.update(None);
-        self.cue(false);
+        self.release_feedback(false);
         match self.state {
             State::Ready => self.deps.hud.status(hud::State::Ready, &ready_hint(&config::get())),
             _ => self.deps.hud.status(hud::State::Thinking, ""),
@@ -717,8 +720,12 @@ impl Orchestrator {
                 self.deps.hud.live_text("", None);
             }
         }
+        // Une pression brève lit les notifications : ne pas couper le son pour elle.
+        let held = self.pressed.elapsed();
+        if self.dictating.is_some() || (self.state == State::Listening && held >= TAP) {
+            self.mute.update(Some(held));
+        }
         if self.dictating.is_some() {
-            self.mute.update(Some(self.pressed.elapsed()));
             let ended = {
                 let audio = self.deps.audio_state.lock().expect("audio");
                 speech::phrase_ended(&audio.capture, self.deps.native_rate, config::get().dictation.silence_ms)
@@ -1198,6 +1205,50 @@ mod tests {
             assert!(orch.ptt_live.as_ref().unwrap().hidden);
             assert!(matches!(messages.try_iter().last(), Some(hud::AppMsg::Live { text, .. }) if text.is_empty()));
             orch.escape(Some(start));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn talk_key_mutes_a_hold_not_a_tap_and_restores_on_release_or_cancel() {
+        use crate::sysaudio::simulated_calls as calls;
+        Deps::simulated(async |deps, _, _| {
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            let mut cfg = (*config::get()).clone();
+            cfg.dictation.mute_output = true;
+            cfg.audio.cues = false;
+            calls();
+            config::TEST_CONFIG.sync_scope(cfg.clone().into(), || {
+                // Appui bref : aucune coupure, même au tick suivant le relâchement.
+                let now = Instant::now();
+                orch.start_listening(now - Duration::from_millis(150));
+                orch.tick();
+                orch.stop_listening(now);
+                orch.tick();
+                assert!(calls().is_empty());
+                for cancel in [false, true] {
+                    orch.start_listening(Instant::now() - Duration::from_secs(1));
+                    orch.tick();
+                    orch.tick();
+                    assert_eq!(calls(), [true]);
+                    if cancel { orch.escape(Some(Instant::now())); }
+                    else { orch.stop_listening(Instant::now()); }
+                    assert_eq!(calls(), [false]);
+                    orch.tick();
+                    assert!(orch.idle() && calls().is_empty());
+                }
+                orch.start_dictation(Instant::now() - Duration::from_secs(1), 42);
+                orch.tick();
+                assert_eq!(calls(), [true]);
+                orch.stop_dictation();
+                assert_eq!(calls(), [false]);
+            });
+            cfg.dictation.mute_output = false;
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                orch.start_listening(Instant::now() - Duration::from_secs(1));
+                orch.tick();
+                orch.stop_listening(Instant::now());
+                assert!(calls().is_empty());
+            });
         }).await;
     }
 

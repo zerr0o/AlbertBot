@@ -195,10 +195,10 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             number(&s.keys.type_delay, "ms"),
         ))
         .child(ui::setting_row(
-            tr("Couper le son du PC pendant la dictée ou après “Albert”", "Mute PC sound during dictation or after “Albert”"),
+            tr("Couper le son du PC pendant que vous parlez", "Mute PC sound while you speak"),
             tr(
-                "Sourdine tant que la touche de dictée est tenue, et pendant une demande après « Albert » seul, à partir du bip d'ouverture. Jamais en veille ni pendant une réponse sans « Albert ». À la fin, le son revient à l'état qu'il avait avant.",
-                "Muted while the dictation key is held, and during a request after « Albert » alone, from the opening beep. Never in standby or during a reply without « Albert ». At the end, sound returns to its previous state.",
+                "La dictée, la touche de parole maintenue et chaque écoute mains libres après le bip coupent le son. Ni la veille ni l’appui bref ne le coupent. Le son reprend son état initial dès la fin ou l’annulation de la capture.",
+                "Mute during dictation, while you hold the talk key and after each hands-free cue. Standby and short presses leave sound alone. Finishing or cancelling capture restores the previous sound setting.",
             ),
             ui::toggle("mute-output", s.cfg.dictation.mute_output, false, cx.listener(
                 |this, checked: &bool, _, cx| {

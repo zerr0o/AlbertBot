@@ -29,9 +29,8 @@ pub(super) struct Session {
     live: LiveText,
     decoding: Option<oneshot::Receiver<Option<String>>>,
     samples: Vec<f32>,
-    /// Sourdine de la première demande : rendue en fin de capture ou quand la
-    /// session est lâchée (Échap, touche, délai, arrêt), jamais tenue en veille.
-    mute: crate::sysaudio::DictationMute,
+    /// Rétablie à la fin de chaque capture ou à l’abandon de la session.
+    mute: crate::sysaudio::CaptureMute,
 }
 
 fn words(text: &str) -> String {
@@ -187,9 +186,9 @@ impl Session {
             }
             // Commencer à neuf, sans le pré-roll de la touche ni le mot « Albert ».
             self.trace(d, now, if self.follow_up { "hf_follow_up" } else { "hf_request" });
-            // Après le bip d’ouverture (ou tout de suite sans bips), jamais en relance.
-            if self.phase == Phase::Request && !self.follow_up && config::get().dictation.mute_output {
-                self.mute = crate::sysaudio::DictationMute::now();
+            // Après le bip d’ouverture (ou tout de suite sans bips), relance comprise, jamais en veille.
+            if self.phase == Phase::Request && config::get().dictation.mute_output {
+                self.mute = crate::sysaudio::CaptureMute::now();
             }
             self.listening = Some(now);
             self.last_audio = now;
@@ -585,7 +584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_request_mutes_only_its_capture_and_every_exit_restores_it() {
+    async fn hands_free_mutes_requests_and_replies_and_restores_on_every_exit() {
         use crate::sysaudio::simulated_calls as calls;
         Deps::simulated(async |d, queue, _| {
             let start = Instant::now();
@@ -615,16 +614,34 @@ mod tests {
                 assert_eq!(s.tick(&d, start + Duration::from_secs(1)), Action::Send("Quelle heure est-il ?".into()));
                 drop(s);
                 assert!(calls().is_empty());
+                // Relance orale : coupée aussi, après le rendu de son bip d’ouverture.
+                queue.lock().unwrap().chunks.clear();
+                let mut s = Session::new(&d.hud, start, true);
+                s.shown.store(true, Ordering::Release);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert!(d.voice.wake_pending() && calls().is_empty());
+                queue.lock().unwrap().render(&mut [0.; 5000], 1);
+                assert_eq!(s.tick(&d, start + Duration::from_millis(100)), Action::Wait);
+                assert_eq!(calls(), [true]);
+                drop(s);
+                assert_eq!(calls(), [false]);
                 queue.lock().unwrap().chunks.clear();
             });
             cfg.audio.cues = false;
             config::TEST_CONFIG.sync_scope(cfg.clone().into(), || {
-                // Relance orale : jamais coupée.
+                // Relance sans bip : coupée tout de suite, gardée pendant la
+                // vérification d’une reprise très précoce, rendue à l’envoi.
                 let mut s = Session::new(&d.hud, start, true);
                 s.shown.store(true, Ordering::Release);
                 assert_eq!(s.tick(&d, start), Action::Wait);
+                assert!(s.listening.is_some() && calls() == [true]);
+                let tx = s.begin_decode(&d, start + Duration::from_millis(500));
                 assert!(s.listening.is_some() && calls().is_empty());
+                tx.send(Some("Oui.".into())).unwrap();
+                assert_eq!(s.tick(&d, start + Duration::from_millis(500)), Action::Send("Oui.".into()));
+                assert_eq!(calls(), [false]);
                 drop(s);
+                assert!(calls().is_empty());
                 // Trop long : retour en veille avec le son rendu.
                 let mut s = awake(&d, start);
                 assert_eq!(s.tick(&d, start), Action::Wait);
@@ -673,6 +690,10 @@ mod tests {
             cfg.dictation.mute_output = false;
             config::TEST_CONFIG.sync_scope(cfg.into(), || {
                 let mut s = awake(&d, start);
+                assert_eq!(s.tick(&d, start), Action::Wait);
+                assert!(s.listening.is_some() && calls().is_empty());
+                let mut s = Session::new(&d.hud, start, true);
+                s.shown.store(true, Ordering::Release);
                 assert_eq!(s.tick(&d, start), Action::Wait);
                 assert!(s.listening.is_some() && calls().is_empty());
             });
