@@ -129,7 +129,7 @@ pub(crate) fn load(engine: &str, voice: &str, speed: f32) -> Result<Box<dyn Synt
 }
 
 pub struct Local {
-    tx: Sender<(u64, String)>,
+    tx: Sender<(u64, String, bool)>,
     /// Augmente à chaque annulation : les clauses d'une génération passée sont jetées.
     generation: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
@@ -140,7 +140,7 @@ impl Local {
     /// Charge la voix à la vitesse `speed` et démarre son thread.
     pub fn start(engine: &str, voice: &str, speed: f32, queue: PlaybackQueue, device_rate: u32) -> Result<Self> {
         let mut synth = load(engine, voice, speed)?;
-        let (tx, rx) = mpsc::channel::<(u64, String)>();
+        let (tx, rx) = mpsc::channel::<(u64, String, bool)>();
         let generation = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(AtomicBool::new(false));
@@ -148,7 +148,7 @@ impl Local {
         std::thread::Builder::new().name("voix".into()).spawn(move || {
             // Premier appel lent (initialisations) : fait hors conversation.
             let _ = synth.speak(crate::i18n::tr("bonjour", "hello"));
-            for (generation, text) in rx {
+            for (generation, text, thinking) in rx {
                 if generation == current.load(Ordering::Relaxed) {
                     match synth.speak(&text) {
                         // Une annulation a pu arriver pendant la synthèse.
@@ -156,13 +156,17 @@ impl Local {
                             let out = resample(&samples, rate, device_rate);
                             let mut audio = queue.lock().expect("file de lecture");
                             if generation == current.load(Ordering::Acquire) {
-                                if out.is_empty() { error.store(true, Ordering::Release); }
-                                else { audio.push(generation, VecDeque::from(out)); }
+                                if out.is_empty() {
+                                    if !thinking { error.store(true, Ordering::Release); }
+                                } else {
+                                    let id = if thinking { crate::audio::THINKING } else { generation };
+                                    audio.push(id, VecDeque::from(out));
+                                }
                             }
                         }
                         Ok(_) => {}
                         Err(_) => {
-                            if generation == current.load(Ordering::Acquire) { error.store(true, Ordering::Release); }
+                            if !thinking && generation == current.load(Ordering::Acquire) { error.store(true, Ordering::Release); }
                             crate::note!(TtsFailed);
                         }
                     }
@@ -173,10 +177,12 @@ impl Local {
         Ok(Self { tx, generation, pending, failed })
     }
 
-    pub fn say(&self, text: &str) {
+    pub fn say(&self, text: &str) { self.enqueue(text, false); }
+
+    pub(crate) fn enqueue(&self, text: &str, thinking: bool) {
         self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send((self.generation.load(Ordering::Relaxed), text.to_string())).is_err() {
-            self.failed.store(true, Ordering::Release);
+        if self.tx.send((self.generation.load(Ordering::Relaxed), text.to_string(), thinking)).is_err() {
+            if !thinking { self.failed.store(true, Ordering::Release); }
             self.pending.fetch_sub(1, Ordering::Release);
         }
     }
@@ -215,9 +221,13 @@ fn a_long_reading_preserves_the_end_and_detects_a_missing_clause() {
     let local = Local { tx, generation: Arc::new(AtomicU64::new(0)), pending: Arc::new(AtomicUsize::new(0)), failed: Arc::new(AtomicBool::new(false)) };
     let text = format!("{}Je peux prendre le relais.", "Le logiciel a été vérifié. ".repeat(25));
     local.say_reading(&text, true);
-    let clauses: Vec<_> = rx.try_iter().map(|(_, phrase)| phrase).collect();
+    let clauses: Vec<_> = rx.try_iter().map(|(_, phrase, thinking)| { assert!(!thinking); phrase }).collect();
     assert!(clauses.len() > 1 && clauses.join(" ") == text);
+    local.enqueue("Un instant.", true);
+    assert!(rx.try_recv().unwrap().2);
     drop(rx);
+    local.enqueue("Un instant.", true);
+    assert!(local.delivery_ok());
     local.say_reading("Bilan indisponible.", true);
     assert!(!local.delivery_ok());
 }

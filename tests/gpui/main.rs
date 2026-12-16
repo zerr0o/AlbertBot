@@ -370,6 +370,6 @@ fn main() {
         let methods = skills::check(&mut test);
         let watches = watches::check(&mut test);
         let hands_free = hands_free::check(&mut test);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks OK");
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits OK");
     }
 }

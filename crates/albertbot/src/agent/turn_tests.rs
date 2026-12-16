@@ -175,6 +175,26 @@ impl Case {
 }
 
 #[tokio::test]
+async fn independent_files_share_one_call_and_one_result_in_order() {
+    bilingual(async |case| {
+        fs::write(case.root.0.join("ok/other.txt"), "second-marker").unwrap();
+        let exchange = async {
+            let read = action(0, "file_read", r#"{"path":"note.txt","additional_paths":["other.txt","note.txt"]}"#);
+            case.send(json!({"tool_calls":[read]})).await;
+            let after = case.send(json!({"content":"OK."})).await;
+            let result = after["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(result["role"], "tool");
+            let text = result["content"].as_str().unwrap();
+            assert_eq!(text.matches("note.txt").count(), 1);
+            assert!(text.contains("second-marker") && text.find("note.txt") < text.find("other.txt"));
+        };
+        tokio::join!(case.agent.turn(tr("Lis les deux.", "Read both.").into(), Arc::default()), exchange);
+        assert_eq!(case.events("llm_request"), 2);
+        assert_eq!(case.events("tool_exec"), 1);
+    }).await;
+}
+
+#[tokio::test]
 async fn a_final_spoken_reply_invites_a_follow_up_without_a_question_mark() {
     bilingual(async |case| {
         for (text, expected) in [("Une question ? C’est fini.", true), ("**Tu veux continuer ?**  ", true),

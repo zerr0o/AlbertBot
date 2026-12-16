@@ -1,12 +1,15 @@
 //! Vraie option « Mains libres » de la page Touches (mot « Albert » seul puis une demande), sur un brouillon factice.
-//! Ni configuration, ni micro, ni reconnaissance : seul l'interrupteur du brouillon change.
+//! Ni configuration, ni micro, ni reconnaissance : seuls l'interrupteur et la liste des expressions de fin du brouillon changent.
 use super::{begin_frame, frame, painted, theme::*, tr, ui, Language};
 use gpui::{prelude::*, *};
+use gpui_component::input::{InputEvent, InputState};
 use std::cell::Cell;
 
 thread_local! {
     /// Texte et contrôle de la ligne, relevés au préaffichage.
     static ROW: Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>> = Cell::new(None);
+    /// Aide et champ de la section « Expressions de fin ».
+    static PHRASES: Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>> = Cell::new(None);
 }
 
 pub struct Audio { pub hands_free: bool }
@@ -17,6 +20,58 @@ impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(hands_free(self, cx).on_children_prepainted(|b, _, _| ROW.set(Some((b[0], b[1])))))
     }
+}
+
+/// Vraie section « Expressions de fin » ; le brouillon suit le champ par le vrai InputEvent.
+struct Phrases { field: Entity<InputState>, list: Vec<String> }
+impl Render for Phrases {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(end_phrases(&self.field).on_children_prepainted(|b, _, _| PHRASES.set(Some((b[1], b[2])))))
+    }
+}
+
+/// Aide lisible, champ dans la fenêtre, séparateurs « ; » et lignes, virgule conservée.
+fn check_phrases(test: &mut TestAppContext) -> usize {
+    let (view, cx) = test.add_window_view(|window, cx| {
+        let field = cx.new(|cx| InputState::new(window, cx).auto_grow(2, 6));
+        cx.subscribe(&field, |this: &mut Phrases, field, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev { this.list = phrases(&field.read(cx).value()); }
+        }).detach();
+        Phrases { field, list: Vec::new() }
+    });
+    let mut edits = 0;
+    for width in [760., 520.] {
+        cx.simulate_resize(size(px(width), px(600.)));
+        let cases: [(&str, &[&str]); 4] = [
+            ("OK\nMerci\nStop\nOK, merci", &["OK", "Merci", "Stop", "OK, merci"]),
+            ("OK; Merci\nStop ;ok", &["OK", "Merci", "Stop"]),
+            ("OK, merci, Stop", &["OK, merci, Stop"]),
+            ("", &[]),
+        ];
+        for (text, expected) in cases {
+            view.update_in(cx, |v, window, cx| v.field.update(cx, |s, cx| s.set_value(text, window, cx)));
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| view.read(cx).list == expected), "wrong end phrases for {text:?}");
+            begin_frame();
+            Window::test_text(true);
+            view.update_in(cx, |_, _, cx| cx.notify());
+            cx.run_until_parked();
+            let scene = frame();
+            let texts = Window::test_text(false);
+            let (help, field) = PHRASES.get().unwrap();
+            assert!(field.left() >= px(0.) && field.right() <= px(width) && field.size.height >= px(CONTROL_H), "field outside window: {field:?}");
+            let about = tr("Une par ligne ou séparées par « ; »", "One per line or separated by “;”");
+            let hits: Vec<_> = texts.iter().filter(|(t, b)| t.contains(about) && help.contains(&b.center())).collect();
+            assert_eq!(hits.len(), 1, "expected one end phrase help");
+            readable(&scene, hits[0].1, &hits[0].0, px(width));
+            for word in [tr("Dite seule", "Said alone"), tr("« OK, merci »", "“OK, merci”"), tr("Liste vide", "Empty list"), tr("Appliquer", "Apply")] {
+                assert!(hits[0].0.contains(word), "help lacks {word:?}");
+            }
+            if !text.is_empty() { readable(&scene, field, text, px(width)); }
+            edits += 1;
+        }
+    }
+    edits
 }
 
 type Texts = Vec<(String, Bounds<Pixels>)>;
@@ -105,5 +160,5 @@ pub fn check(test: &mut TestAppContext) -> usize {
             clicks += 3 - (lang == Language::Fr) as usize;
         }
     }
-    clicks
+    clicks + check_phrases(test)
 }

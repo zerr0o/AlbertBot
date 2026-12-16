@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
-use crate::audio::{resample, PlaybackQueue, SpeechTiming, CUE, PREVIEW, WAKE_CUE};
+use crate::audio::{resample, PlaybackQueue, SpeechTiming, CUE, PREVIEW, THINKING, WAKE_CUE};
 use crate::config::VoiceCfg;
 use crate::tts::Local;
 
@@ -213,6 +213,20 @@ impl Voice {
         }
     }
 
+    /// Annonce brève facultative, dans la même file TTS que la réponse :
+    /// elle passe avant ce qui est demandé ensuite et n'est jamais coupée par
+    /// la réponse. Ni jalon de lecture, ni accusé, ni masque d'erreur.
+    pub(crate) fn say_thinking(&self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || self.faults.failed() { return; }
+        self.stop_preview();
+        match &*self.engine.read().expect("voix") {
+            Engine::Local(local) => local.enqueue(text, true),
+            Engine::Api(api) => api.send(text, THINKING),
+            Engine::None => {}
+        }
+    }
+
     /// Coupe la parole tout de suite : audio en file et synthèses en cours.
     pub fn silence(&self) {
         self.stop_preview();
@@ -221,7 +235,8 @@ impl Voice {
             Engine::Api(api) => api.cancel(),
             Engine::None => {}
         }
-        self.queue.lock().expect("file de lecture").chunks.clear();
+        let mut queue = self.queue.lock().expect("file de lecture");
+        queue.chunks.clear();
     }
 
     /// De la parole est en file de lecture (les sons d'appui ne comptent pas).
@@ -333,7 +348,7 @@ impl Voice {
 /// Synthèse par un service distant. Une tâche traite les clauses dans l'ordre
 /// et pousse le son dans la file au fil de son arrivée.
 struct Api {
-    tx: mpsc::UnboundedSender<(u64, String)>,
+    tx: mpsc::UnboundedSender<(u64, String, u64)>,
     /// Augmente à chaque annulation : les clauses d'une génération passée sont
     /// jetées et la requête en attente est abandonnée aussitôt.
     generation: watch::Sender<u64>,
@@ -352,7 +367,7 @@ impl Api {
         // Les tests restent en boucle locale, même avec un proxy système.
         let http = if cfg!(test) { http.no_proxy() } else { http };
         let http = http.build().map_err(|_| tr("voix distante : client HTTP indisponible", "remote voice: HTTP client unavailable"))?;
-        let (tx, mut rx) = mpsc::unbounded_channel::<(u64, String)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(u64, String, u64)>();
         let (generation, current) = watch::channel(0);
         let pending = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -363,7 +378,7 @@ impl Api {
         let speed = cfg.speed_for(&cfg.provider);
         runtime.spawn(async move {
             let url = format!("{}/audio/speech", cfg.api_base_url.trim().trim_end_matches('/'));
-            while let Some((generation, text)) = rx.recv().await {
+            while let Some((generation, text, id)) = rx.recv().await {
                 if !faults.failed() && generation == *current.borrow() {
                     let mut body = json!({ "model": cfg.api_model, "voice": cfg.api_voice, "input": text, "response_format": "pcm" });
                     if speed != 1.0 {
@@ -373,11 +388,12 @@ impl Api {
                     if let Some(key) = &key {
                         req = req.bearer_auth(key);
                     }
-                    let stream = stream_pcm(req, &queue, &current, generation, cfg.api_sample_rate, device_rate);
+                    let stream = stream_pcm(req, &queue, &current, generation, id, cfg.api_sample_rate, device_rate);
                     let mut cancel = current.clone();
                     tokio::select! {
                         result = stream => {
-                            if result.is_err() {
+                            // L'annonce n'est pas la réponse : son échec ne la condamne pas.
+                            if result.is_err() && id != THINKING {
                                 if generation == *current.borrow() {
                                     error.store(true, Ordering::Release);
                                     crate::note!(TtsService);
@@ -395,10 +411,14 @@ impl Api {
     }
 
     fn say(&self, text: &str) {
+        self.send(text, 0);
+    }
+
+    fn send(&self, text: &str, id: u64) {
         self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send((*self.generation.borrow(), text.to_string())).is_err() {
+        if self.tx.send((*self.generation.borrow(), text.to_string(), id)).is_err() {
             self.pending.fetch_sub(1, Ordering::Release);
-            self.failed.store(true, Ordering::Release);
+            if id != THINKING { self.failed.store(true, Ordering::Release); }
         }
     }
 
@@ -409,7 +429,7 @@ impl Api {
 
 /// Lit le PCM 16 bits mono au fil de l'eau. Une réponse vide, refusée ou
 /// coupée est un échec ; l'erreur ne contient ni adresse, ni clé, ni corps.
-async fn stream_pcm(req: reqwest::RequestBuilder, queue: &PlaybackQueue, current: &watch::Receiver<u64>, generation: u64, rate: u32, device_rate: u32) -> Result<(), String> {
+async fn stream_pcm(req: reqwest::RequestBuilder, queue: &PlaybackQueue, current: &watch::Receiver<u64>, generation: u64, id: u64, rate: u32, device_rate: u32) -> Result<(), String> {
     let resp = req.send().await.map_err(http_failure)?;
     if !resp.status().is_success() {
         return Err(format!("statut HTTP {}", resp.status().as_u16()));
@@ -429,7 +449,7 @@ async fn stream_pcm(req: reqwest::RequestBuilder, queue: &PlaybackQueue, current
         heard = true;
         let mut audio = queue.lock().expect("file de lecture");
         if generation != *current.borrow() { return Ok(()); }
-        audio.push(0, VecDeque::from(out));
+        audio.push(id, VecDeque::from(out));
     }
     if odd.is_some() { return Err("échantillon PCM incomplet".into()); }
     if heard { Ok(()) } else { Err("réponse vide".into()) }
@@ -649,6 +669,80 @@ mod tests {
         api.say("Bonjour.");
         settled(&api).await;
         assert!(!api.failed.load(super::Ordering::Acquire) && !queue.lock().unwrap().chunks.is_empty());
+    }
+
+    async fn idle(voice: &super::Voice) {
+        let wait = async { while voice.synthesizing() { tokio::time::sleep(std::time::Duration::from_millis(10)).await } };
+        tokio::time::timeout(std::time::Duration::from_secs(3), wait).await.expect("la voix reste bloquée");
+    }
+
+    async fn remote_voice(reply: &'static [u8]) -> (super::Voice, crate::audio::PlaybackQueue) {
+        let (api, queue, _) = fake_service(Some(reply)).await;
+        let voice = super::Voice::new(queue.clone(), 48000, tokio::runtime::Handle::current());
+        *voice.engine.write().unwrap() = super::Engine::Api(api);
+        voice.begin_turn();
+        (voice, queue)
+    }
+
+    const PCM: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\n\x00\x10\x00\x10";
+    const FAILURE: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    fn ids(queue: &crate::audio::PlaybackQueue) -> Vec<u64> {
+        queue.lock().unwrap().chunks.iter().map(|(id, _)| *id).collect()
+    }
+
+    #[tokio::test]
+    async fn an_early_answer_waits_for_the_announcement() {
+        let (voice, queue) = remote_voice(PCM).await;
+        voice.say_thinking("  Je regarde.  ");
+        voice.say("Voici la réponse.");
+        idle(&voice).await;
+        let ids = ids(&queue);
+        assert_eq!(ids.first(), Some(&super::THINKING));
+        assert_eq!(ids.last(), Some(&0));
+        assert!(ids.windows(2).all(|w| !(w[0] == 0 && w[1] == super::THINKING)), "{ids:?}");
+        assert!(voice.speech_timing().queued.is_some() && voice.delivery_ok());
+    }
+
+    #[tokio::test]
+    async fn an_announcement_alone_is_speech_but_not_a_delivered_answer() {
+        let (voice, queue) = remote_voice(PCM).await;
+        voice.say_thinking("Je regarde.");
+        assert!(voice.synthesizing());
+        idle(&voice).await;
+        let ids = ids(&queue);
+        assert!(!ids.is_empty() && ids.iter().all(|id| *id == super::THINKING));
+        assert!(voice.playing() && !voice.quiet_for_listening(false));
+        queue.lock().unwrap().render(&mut [0.0; 256], 1);
+        assert!(!voice.playing());
+        let timing = voice.speech_timing();
+        assert!(timing.queued.is_none() && timing.callback.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_announcement_neither_fails_nor_hides_the_answer() {
+        let (voice, _queue) = remote_voice(FAILURE).await;
+        voice.say_thinking("Je regarde.");
+        idle(&voice).await;
+        assert!(voice.delivery_ok() && voice.delivery_error().is_none());
+        voice.say("Voici la réponse.");
+        idle(&voice).await;
+        assert!(!voice.delivery_ok() && voice.delivery_error().is_some());
+    }
+
+    #[tokio::test]
+    async fn silence_drops_the_announcement_but_not_later_cues() {
+        let queue = crate::audio::PlaybackQueue::default();
+        let voice = super::Voice::new(queue.clone(), 48000, tokio::runtime::Handle::current());
+        voice.say_thinking("Je regarde.");
+        assert!(ids(&queue).is_empty() && !voice.synthesizing(), "aucune voix : rien à annoncer");
+        queue.lock().unwrap().push(7, vec![0.3].into());
+        voice.silence();
+        assert!(ids(&queue).is_empty());
+        queue.lock().unwrap().push(8, vec![0.3].into());
+        voice.cue(true);
+        assert_eq!(ids(&queue), [8, super::CUE]);
+        assert!(voice.speech_timing().queued.is_some());
     }
 
     #[test]

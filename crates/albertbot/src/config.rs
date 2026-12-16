@@ -123,6 +123,8 @@ pub struct VoiceCfg {
     pub speed_percent: BTreeMap<String, u16>,
     /// Attendre les fins de phrase plutôt que les premières virgules.
     pub natural_phrasing: bool,
+    /// Courte annonce au début de la réflexion, sans la retarder. Désactivée par défaut et si absente.
+    pub thinking_phrases: bool,
     pub api_base_url: String,
     pub api_model: String,
     pub api_voice: String,
@@ -156,6 +158,7 @@ impl Default for VoiceCfg {
             voice: "fr_FR-siwis-medium".into(),
             speed_percent: BTreeMap::new(),
             natural_phrasing: false,
+            thinking_phrases: false,
             api_base_url: "https://api.openai.com/v1".into(),
             api_model: "gpt-4o-mini-tts".into(),
             api_voice: "alloy".into(),
@@ -242,7 +245,13 @@ pub struct Audio {
     /// `auto` (Parakeet en priorité sur CPU, Whisper sur CUDA) ou le lot de transcription
     /// explicite de `models::transcriptions`. Absent = `auto`.
     pub transcription: String,
+    /// Expressions de fin : dites seules, elles terminent l'échange vocal sans requête.
+    /// Absente d'un ancien fichier : `END_PHRASES`. Liste vide explicite : aucune.
+    pub end_phrases: Vec<String>,
 }
+
+/// Expressions de fin par défaut. Les variantes (okay, O.K.) relèvent de la reconnaissance.
+pub const END_PHRASES: [&str; 4] = ["OK", "Merci", "Stop", "OK, merci"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -305,7 +314,8 @@ impl Default for Agent {
 }
 impl Default for Audio {
     fn default() -> Self {
-        Self { hands_free: false, preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into() }
+        Self { hands_free: false, preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into(),
+            end_phrases: END_PHRASES.map(String::from).to_vec() }
     }
 }
 impl Default for McpServer {
@@ -714,7 +724,8 @@ mod tests {
         let n = &c.notifications;
         assert!(c.audio.hands_free && c.audio.cues && c.dictation.mute_output);
         assert!(c.agent.computer_use && c.agent.keep_history && c.agent.keep_images);
-        assert!(!c.files.ask_outside && !c.files.ask_powershell && c.voice.natural_phrasing);
+        assert!(!c.files.ask_outside && !c.files.ask_powershell && c.voice.natural_phrasing && !c.voice.thinking_phrases);
+        assert_eq!(c.audio.end_phrases, END_PHRASES);
         assert!(n.enabled && n.missions && n.agenda && n.sound && n.night_sound);
         assert!(!n.rain && !n.unreal);
         assert!(c.files.allowed_dirs.is_empty() && c.mcp.is_empty());
@@ -779,6 +790,18 @@ mod tests {
         assert_eq!(v.speed_for("api"), 1.0);
         assert_eq!(v.speed_for("kokoro"), 1.0);
         assert_eq!(Config::parse(&toml::to_string_pretty(&cfg).unwrap()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn thinking_phrases_and_end_phrases_keep_old_profiles_and_round_trip() {
+        // Ancien fichier : annonce désactivée, expressions de fin par défaut.
+        let old = Config::parse("[voice]\nnatural_phrasing = true\n[audio]\ncues = false\n").unwrap();
+        assert!(!old.voice.thinking_phrases && old.voice.natural_phrasing && !old.audio.cues);
+        assert_eq!(old.audio.end_phrases, ["OK", "Merci", "Stop", "OK, merci"]);
+        let mut c = Config::parse("[voice]\nthinking_phrases = true\n[audio]\nend_phrases = []\n").unwrap();
+        assert!(c.voice.thinking_phrases && c.audio.end_phrases.is_empty(), "explicit choices are kept");
+        c.audio.end_phrases = vec!["Ça ira".into(), "OK, merci".into()];
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap(), c);
     }
 
     #[test]

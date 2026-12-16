@@ -18,9 +18,9 @@ pub fn schemas() -> Vec<Value> {
     vec![
         schema(
             "file_read",
-            crate::i18n::tr("Lit un fichier texte. offset = première ligne (1 par défaut), limit = nombre de lignes.", "Reads a text file. offset is the first line (default 1), limit is the number of lines."),
+            crate::i18n::tr("Lit 1 à 6 fichiers texte indépendants, mêmes limites par fichier. offset = première ligne (1 par défaut), limit = nombre de lignes.", "Reads 1 to 6 independent text files, same limits per file. offset is the first line (default 1), limit is the number of lines."),
             json!({ "type": "object", "properties": {
-                "path": path, "offset": { "type": "integer", "minimum": 1 }, "limit": { "type": "integer", "minimum": 1 }
+                "path": path, "additional_paths": {"type":"array","maxItems":5,"items":{"type":"string"}}, "offset": { "type": "integer", "minimum": 1 }, "limit": { "type": "integer", "minimum": 1 }
             }, "required": ["path"] }),
         ),
         schema(
@@ -200,14 +200,31 @@ impl Files {
         };
         match name {
             "file_read" => {
-                let path = self.one(str_arg(args, "path")?, false, ctx, "Lire", "Read").await?;
-                let text = std::fs::read_to_string(&path).with_context(|| crate::tr_fmt!("lecture de {}", "reading {}", show(&path)))?;
+                let mut paths = vec![str_arg(args, "path")?];
+                if let Some(extra) = args.get("additional_paths") {
+                    let extra = extra.as_array().filter(|v| v.len() <= 5).context("additional_paths: 0–5")?;
+                    for raw in extra {
+                        let raw = raw.as_str().filter(|s| !s.trim().is_empty()).context("additional_paths: string")?;
+                        if !paths.contains(&raw) { paths.push(raw); }
+                    }
+                }
                 let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize - 1;
                 let limit = args["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
-                let total = text.lines().count();
-                let body: Vec<&str> = text.lines().skip(offset).take(limit).collect();
-                let result = clip(crate::tr_fmt!("[{} · {total} lignes]\n{}", "[{} · {total} lines]\n{}", show(&path), body.join("\n")), MAX_READ_CHARS);
-                Ok((result, Evidence::content(&path, &text)))
+                let budget = MAX_READ_CHARS / paths.len();
+                let mut parts = Vec::new();
+                let mut targets = Vec::new();
+                for raw in paths {
+                    // Contrôle individuel, jamais d’autorisation pour le lot entier.
+                    if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
+                    let path = self.one(raw, false, ctx, "Lire", "Read").await?;
+                    if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
+                    let text = std::fs::read_to_string(&path).with_context(|| crate::tr_fmt!("lecture de {}", "reading {}", show(&path)))?;
+                    let total = text.lines().count();
+                    let body: Vec<&str> = text.lines().skip(offset).take(limit).collect();
+                    parts.push(clip(crate::tr_fmt!("[{} · {total} lignes]\n{}", "[{} · {total} lines]\n{}", show(&path), body.join("\n")), budget));
+                    targets.push((key(&path), Expected::Content(Sha256::digest(text.as_bytes()).into())));
+                }
+                Ok((parts.join("\n\n"), Evidence::Targets(targets)))
             }
             "file_list" => {
                 let path = self.one(str_arg(args, "path")?, false, ctx, "Lister", "List").await?;

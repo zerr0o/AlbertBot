@@ -163,6 +163,22 @@ fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
                 },
             )),
         ))
+        .child(thinking(v.thinking_phrases, cx))
+}
+
+/// Annonce de réflexion : interrupteur seul, pris en compte par Appliquer.
+fn thinking(on: bool, cx: &mut Context<Settings>) -> Div {
+    ui::setting_row(
+        tr("Annoncer la réflexion", "Announce thinking"),
+        tr(
+            "Désactivé par défaut. Albert dit une phrase courte, comme « Je regarde ça. », quand il commence à réfléchir. La réflexion ne l’attend pas.",
+            "Off by default. Albert says a short phrase, such as “Let me check.”, when he starts thinking. Thinking does not wait for it.",
+        ),
+        ui::toggle("thinking-phrases", on, false, cx.listener(|this, checked: &bool, _, cx| {
+            this.cfg.voice.thinking_phrases = *checked;
+            cx.notify();
+        })),
+    )
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {

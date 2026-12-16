@@ -304,10 +304,31 @@ fn reply_metrics(ms: u128, reply: &Reply) -> Value {
     json!({ "ms": ms, "tool_count": reply.calls.len(), "prompt_tokens": reply.prompt_tokens })
 }
 
+// Une seule annonce par demande au modèle, jamais par outil ou réessai.
+const THINKING: [(&str, &str); 10] = [
+    ("OK, je réfléchis.", "Let me think."),
+    ("Je regarde ça.", "I'll take a look."),
+    ("Je m’en occupe.", "I'm on it."),
+    ("Un instant.", "One moment."),
+    ("Je vérifie.", "Let me check."),
+    ("OK, je regarde.", "Okay, let's see."),
+    ("Je me penche dessus.", "I'll look into it."),
+    ("Voyons ça.", "Let's take a look."),
+    ("Je réfléchis.", "Thinking it over."),
+    ("Je reviens vers toi.", "I'll be right back."),
+];
+
+fn announce_thinking(voice: &Voice, cfg: &Config) {
+    if !cfg.voice.thinking_phrases { return; }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let (fr, en) = THINKING[NEXT.fetch_add(1, Ordering::Relaxed) % THINKING.len()];
+    voice.say_thinking(match cfg.language { Language::Fr => fr, Language::En => en });
+}
+
 /// Lot d’appels sûr : lectures indépendantes seulement, exécutées une à une.
 const READ_BATCH: [&str; 2] = [
-    "Dans une même réponse, réunis les lectures réellement indépendantes dont tous les paramètres sont déjà connus, par exemple deux lectures de fichiers. N’y ajoute jamais un effet, une confirmation ou une vérification qui dépend d’un résultat : attends ce résultat.",
-    "In one reply, group reads that are truly independent and whose parameters are all known, for example two file reads. Never add an effect, a confirmation or a check that depends on a result: wait for that result.",
+    "Dans une même réponse, réunis les lectures réellement indépendantes dont tous les paramètres sont déjà connus, pour plusieurs fichiers utilise file_read avec additional_paths. N’y ajoute jamais un effet, une confirmation ou une vérification qui dépend d’un résultat : attends ce résultat.",
+    "In one reply, group reads that are truly independent and whose parameters are all known, for multiple files use file_read with additional_paths. Never add an effect, a confirmation or a check that depends on a result: wait for that result.",
 ];
 
 fn system_prompt(cfg: &Config) -> String {
@@ -651,6 +672,8 @@ impl Agent {
             self.conversation.record(text, answer.into(), self.llm.clone());
             return (ok && !ctx.stopped()).then_some(TurnReply::Spoken);
         }
+        if ctx.stopped() { return None; }
+        announce_thinking(&self.voice, &policy);
         let mut messages;
         let context = if let Some(target) = method {
             // Pas de prompt mis en cache (anciens chemins et descriptions de skills),

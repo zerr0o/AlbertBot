@@ -37,16 +37,30 @@ fn words(text: &str) -> String {
     text.trim().trim_end_matches(|c: char| c.is_whitespace() || ",.;:!?…".contains(c)).to_lowercase()
 }
 
-/// « Merci », « OK » ou « stop » seul (casse, blancs et ponctuation ignorés) :
-/// fin volontaire de l’échange, sans tour ni action. Texte final uniquement.
-pub(super) fn ends_exchange(text: &str) -> bool {
-    let word = text.trim_matches(|c: char| c.is_whitespace() || ",.;:!?…«»“”\"".contains(c)).to_lowercase();
-    matches!(word.as_str(), "merci" | "ok" | "okay" | "o.k" | "o. k" | "o k" | "stop")
+/// Casse, blancs et ponctuation ignorés ; « okay », « O.K. » et « o k » valent « ok ».
+fn phrase(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut words: Vec<&str> = Vec::new();
+    for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        match (words.last().copied(), word) {
+            (Some("o"), "k") => *words.last_mut().expect("mot") = "ok",
+            (_, "okay") => words.push("ok"),
+            _ => words.push(word),
+        }
+    }
+    words.join(" ")
 }
 
-fn command(text: &str, follow_up: bool) -> Action {
+/// Fin volontaire de l’échange, sans tour ni action : le texte final entier
+/// égale une phrase de `cfg.audio.end_phrases`. Jamais une demande plus longue.
+pub(super) fn ends_exchange(text: &str, phrases: &[String]) -> bool {
+    let said = phrase(text);
+    !said.is_empty() && phrases.iter().any(|p| phrase(p) == said)
+}
+
+fn command(text: &str, follow_up: bool, end_phrases: &[String]) -> Action {
     let body = text.trim();
-    if ends_exchange(body) { return Action::End; }
+    if ends_exchange(body, end_phrases) { return Action::End; }
     match words(body).as_str() {
         "arrête l'écoute" | "arrête l’écoute" | "suspends l'écoute" | "suspends l’écoute" => Action::Suspend,
         "" | "albert" | "annule" | "annuler" => Action::Reset,
@@ -133,7 +147,7 @@ impl Session {
             // Le tampon est déjà désarmé. Réutiliser le témoin affiché, sans
             // clignotement Prêt → Écoute à chaque conversation de fond.
             Phase::Wake => Action::Wait,
-            Phase::Request => command(text, self.follow_up),
+            Phase::Request => command(text, self.follow_up, &config::get().audio.end_phrases),
             Phase::Cue => Action::Reset,
         }
     }
@@ -293,13 +307,17 @@ pub(super) fn enabled(cfg: &config::Config) -> bool {
 
 impl Orchestrator {
     pub(super) fn drop_listener(&mut self) {
-        self.follow_up_until = None;
+        let pending = self.follow_up_until.take().is_some();
         if let Some(session) = self.listener.take() {
             if session.awake() { self.deps.voice.stop_wake_cue(); }
             self.deps.audio_state.lock().expect("audio").hands_free = None;
             if matches!(self.deps.hud.state(), hud::State::Listening | hud::State::Thinking) {
                 self.deps.hud.status(hud::State::Ready, "");
             }
+        } else if pending && self.state == super::State::Ready && self.turn.is_none()
+            && matches!(self.deps.hud.state(), hud::State::Speaking | hud::State::Thinking) {
+            // Relance abandonnée avant son témoin : Prêt seulement maintenant.
+            self.deps.hud.status(hud::State::Ready, &super::ready_hint(&config::get()));
         }
     }
 
@@ -321,8 +339,15 @@ impl Orchestrator {
 
     fn listen_at(&mut self, now: Instant) {
         if self.listener.is_none() {
-            if self.deps.hud.state() != hud::State::Ready || !self.deps.voice.quiet_for_listening(true) {
-                self.follow_up_until = None;
+            // Relance permise : le témoin de fin de réponse reste jusqu’à « Parlez », sans Prêt.
+            let pending = self.follow_up_until.is_some_and(|deadline| now < deadline);
+            let shown = match self.deps.hud.state() {
+                hud::State::Ready => true,
+                hud::State::Speaking | hud::State::Thinking => pending,
+                _ => false,
+            };
+            if !shown || !self.deps.voice.quiet_for_listening(true) {
+                self.drop_listener();
                 return;
             }
             // Attendre la fin de la réverbération avant même d'afficher « Parlez ».
@@ -373,22 +398,36 @@ mod tests {
         assert!(!enabled(&cfg));
         cfg.language = Language::Fr;
         assert!(enabled(&cfg));
+        let ends = &cfg.audio.end_phrases;
+        assert_eq!(*ends, ["OK", "Merci", "Stop", "OK, merci"]);
         for text in ["", "Albert !", "Annule !", "annuler", "oui", "Non.", "password=fake-private-1234", "a\u{202e}bc"] {
-            assert_eq!(command(text, false), Action::Reset);
-            if !matches!(text, "oui" | "Non.") { assert_eq!(command(text, true), Action::Reset); }
+            assert_eq!(command(text, false, ends), Action::Reset);
+            if !matches!(text, "oui" | "Non.") { assert_eq!(command(text, true, ends), Action::Reset); }
         }
-        assert_eq!(command("arrête l’écoute", true), Action::Suspend);
-        for text in ["merci", " Merci ! ", "OK", "ok.", "Okay", "O.K.", "« O. K. »", "STOP", "Stop…", "stop !"] {
-            assert!(ends_exchange(text), "{text}");
-            assert_eq!(command(text, false), Action::End);
-            assert_eq!(command(text, true), Action::End);
+        assert_eq!(command("arrête l’écoute", true, ends), Action::Suspend);
+        for text in ["merci", " Merci ! ", "OK", "ok.", "Okay", "O.K.", "« O. K. »", "STOP", "Stop…", "stop !",
+            "OK, merci", "ok merci.", "Okay, merci !", "O.K. Merci"] {
+            assert!(ends_exchange(text, ends), "{text}");
+            assert_eq!(command(text, false, ends), Action::End);
+            assert_eq!(command(text, true, ends), Action::End);
         }
-        for text in ["ok continue", "OK, continue", "merci de lire mes mails", "Merci beaucoup Albert", "stop la musique", "Stop, la musique", "", "okk", "stops"] {
-            assert!(!ends_exchange(text), "{text}");
+        for text in ["ok continue", "OK, continue", "merci de lire mes mails", "Merci beaucoup Albert", "stop la musique",
+            "Stop, la musique", "", "…", "okk", "stops", "OK merci beaucoup", "merci OK", "o"] {
+            assert!(!ends_exchange(text, ends), "{text}");
         }
-        assert_eq!(command("stop la musique", false), Action::Send("stop la musique".into()));
-        assert_eq!(command("OK, continue", true), Action::Send("OK, continue".into()));
-        assert_eq!(command("Quelle heure est-il ?", false), Action::Send("Quelle heure est-il ?".into()));
+        assert_eq!(command("stop la musique", false, ends), Action::Send("stop la musique".into()));
+        assert_eq!(command("OK, continue", true, ends), Action::Send("OK, continue".into()));
+        assert_eq!(command("Quelle heure est-il ?", false, ends), Action::Send("Quelle heure est-il ?".into()));
+        // Liste de l’interface : remplace les valeurs par défaut, entrées vides ignorées.
+        let custom = ["C’est tout".to_string(), "  ".into(), "Okay thanks".into()];
+        for text in ["c'est tout !", "C’EST TOUT", "OK, thanks.", "o.k. thanks"] {
+            assert_eq!(command(text, true, &custom), Action::End, "{text}");
+        }
+        for text in ["Merci", "OK", "Stop", "", "c'est tout pour aujourd'hui"] {
+            assert!(!ends_exchange(text, &custom), "{text}");
+        }
+        assert_eq!(command("Merci", false, &custom), Action::Send("Merci".into()));
+        assert!(!ends_exchange("OK", &[]));
     }
 
     #[tokio::test]
@@ -407,7 +446,7 @@ mod tests {
                 tx.send(Some(text.into())).unwrap();
                 assert_eq!(s.tick(&d, end), Action::Send(text.into()));
                 assert!(s.decoding.is_none() && d.audio_state.lock().unwrap().hands_free.is_none());
-                assert_eq!(command(&format!("{text} password=fake-private-1234"), follow_up), Action::Reset);
+                assert_eq!(command(&format!("{text} password=fake-private-1234"), follow_up, &config::get().audio.end_phrases), Action::Reset);
             }
         }).await;
     }
@@ -947,6 +986,71 @@ mod tests {
                 assert!(orch.turn.is_some() && orch.listener.is_none());
                 assert_eq!(queue.lock().unwrap().chunks.len(), 1, "le bip de fin n'est pas tronqué");
                 orch.cancel_turn("test", None);
+            }).await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn follow_up_goes_from_reply_to_speak_without_a_ready_flash_and_falls_back_to_ready_once() {
+        Deps::simulated(async |d, queue, messages| {
+            let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = true;
+            let is_ready = |m: &hud::AppMsg| matches!(m, hud::AppMsg::Status { state: hud::State::Ready, .. });
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                // 0 : relance ouverte ; 1 : écho trop long ; 2 : Échap ; 3 : touche de parole.
+                for exit in 0..4 {
+                    orch.deps.voice.begin_turn();
+                    orch.deps.voice.simulated_delivery(true);
+                    finished_turn(&mut orch, Some(TurnReply::Spoken)).await;
+                    queue.lock().unwrap().push(0, vec![0.2].into());
+                    orch.follow_turn(false);
+                    queue.lock().unwrap().render(&mut [0.; 16], 1);
+                    messages.try_iter().for_each(drop);
+                    orch.follow_turn(true);
+                    let now = Instant::now();
+                    assert!(orch.idle() && orch.follow_up_until.is_some());
+                    assert_eq!(orch.deps.hud.state(), hud::State::Speaking);
+                    // Garde anti-écho : ni Prêt, ni fausse écoute, ni micro, ni bip.
+                    orch.listen_at(now);
+                    assert!(orch.listener.is_none() && orch.follow_up_until.is_some());
+                    assert_eq!(orch.deps.hud.state(), hud::State::Speaking);
+                    assert!(orch.deps.audio_state.lock().unwrap().hands_free.is_none() && queue.lock().unwrap().chunks.is_empty());
+                    match exit {
+                        0 => {
+                            queue.lock().unwrap().last_output = Some(now - Duration::from_secs(1));
+                            orch.listen_at(now);
+                            let s = orch.listener.as_mut().expect("relance");
+                            assert!(s.follow_up && s.phase == Phase::Cue);
+                            assert_eq!(orch.deps.hud.state(), hud::State::Listening);
+                            // Le bip et le micro attendent toujours le témoin acquitté.
+                            orch.listen_at(now);
+                            assert!(!orch.deps.voice.wake_pending() && orch.deps.audio_state.lock().unwrap().hands_free.is_none());
+                            orch.listener.as_ref().unwrap().shown.store(true, Ordering::Release);
+                            orch.listen_at(now);
+                            assert!(orch.deps.voice.wake_pending());
+                            assert!(!messages.try_iter().any(|m| is_ready(&m)), "Prêt affiché entre réponse et relance");
+                            orch.escape(Some(now));
+                            assert!(orch.listener.is_none() && !orch.deps.voice.wake_pending());
+                        }
+                        1 => orch.listen_at(now + Duration::from_secs(3)),
+                        2 => orch.escape(Some(now)),
+                        _ => { orch.start_recording(now); }
+                    }
+                    if exit != 0 {
+                        assert!(orch.listener.is_none() && orch.follow_up_until.is_none());
+                        assert!(orch.deps.voice.quiet_for_listening(true) && !orch.deps.voice.wake_pending());
+                        if exit == 3 {
+                            orch.deps.audio_state.lock().unwrap().recording = false;
+                            orch.deps.audio_state.lock().unwrap().capture.clear();
+                        }
+                    }
+                    assert!(messages.try_iter().filter(|m| is_ready(m)).count() <= 1);
+                    if exit != 0 { assert_eq!(orch.deps.hud.state(), hud::State::Ready); }
+                    queue.lock().unwrap().last_output = None;
+                }
             }).await;
         }).await;
     }

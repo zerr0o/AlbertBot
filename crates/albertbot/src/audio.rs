@@ -16,6 +16,8 @@ pub(crate) const CUE: u64 = u64::MAX;
 pub(crate) const PREVIEW: u64 = u64::MAX - 1;
 /// Même bip que l'appui PTT, mais ne retarde pas l'écoute de 650 ms après sa fin.
 pub(crate) const WAKE_CUE: u64 = u64::MAX - 2;
+/// Annonce d'attente : de la parole, mais jamais un jalon de la vraie réponse.
+pub(crate) const THINKING: u64 = u64::MAX - 3;
 
 pub(crate) enum Stream { Input = 1, Output = 2 }
 
@@ -71,7 +73,7 @@ pub type PlaybackQueue = Arc<Mutex<Playback>>;
 impl Playback {
     pub(crate) fn push(&mut self, id: u64, samples: VecDeque<f32>) {
         if self.faults.failed() || samples.is_empty() { return; }
-        if !matches!(id, CUE | PREVIEW | WAKE_CUE) {
+        if !matches!(id, CUE | PREVIEW | WAKE_CUE | THINKING) {
             self.timing.queued.get_or_insert_with(Instant::now);
         }
         self.chunks.push_back((id, samples));
@@ -86,7 +88,7 @@ impl Playback {
             let sample = loop {
                 let Some((id, samples)) = self.chunks.front_mut() else { break 0.0 };
                 if let Some(value) = samples.pop_front() {
-                    if self.timing.callback.is_none() && !matches!(*id, CUE | PREVIEW | WAKE_CUE)
+                    if self.timing.callback.is_none() && !matches!(*id, CUE | PREVIEW | WAKE_CUE | THINKING)
                         && value.is_finite() && value.abs() >= 0.001
                     {
                         self.timing.callback = Some(Instant::now());
@@ -256,6 +258,29 @@ mod tests {
         q.chunks.clear();
         q.render(&mut [0.; 4], 1);
         assert!(q.timing.callback.is_none());
+    }
+
+    #[test]
+    fn an_announcement_plays_first_without_marking_the_answer() {
+        let mut q = Playback::default();
+        q.push(THINKING, vec![0.5].into());
+        let mut out = [0.0; 2];
+        q.render(&mut out, 1);
+        assert_eq!(out, [0.5, 0.0]);
+        assert!(q.timing.queued.is_none() && q.timing.callback.is_none() && q.last_output.is_some());
+        q.push(CUE, vec![0.9].into());
+        q.push(THINKING, vec![0.6].into());
+        q.push(3, vec![0.7].into());
+        let ids: Vec<u64> = q.chunks.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [CUE, THINKING, 3]);
+        assert!(q.timing.queued.is_some());
+        q.render(&mut out, 1);
+        assert_eq!(out, [0.9, 0.6]);
+        assert!(q.timing.callback.is_none());
+        // Le bloc terminé est retiré à la demande d’échantillon suivante.
+        q.render(&mut out, 1);
+        assert_eq!(out, [0.7, 0.0]);
+        assert!(q.timing.callback.is_some() && q.chunks.is_empty());
     }
 
     #[test]

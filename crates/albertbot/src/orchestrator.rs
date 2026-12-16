@@ -660,7 +660,7 @@ impl Orchestrator {
                             lat.event("stt_end", json!({ "ms": t0.elapsed().as_millis(), "chars": text.chars().count() }));
                             // Uniquement après transcription finale de la touche agent.
                             // Ni les réponses de confirmation ni la dictée ne passent ici.
-                            if hands_free::ends_exchange(&text) { return; }
+                            if hands_free::ends_exchange(&text, &config::get().audio.end_phrases) { return; }
                             text
                         }
                         Ok(Err(_)) | Err(_) => {
@@ -846,10 +846,13 @@ impl Orchestrator {
             }
             self.deps.desktop.release();
             self.state = State::Ready;
-            // Une erreur reste affichée jusqu'à la demande suivante.
+            // Une erreur reste affichée jusqu'à la demande suivante. Relance
+            // permise : pas de Prêt intermédiaire, l’écoute affiche son témoin.
             if self.deps.hud.state() != hud::State::Error {
                 match self.deps.voice.delivery_error() {
                     Some(message) => self.deps.hud.status(hud::State::Error, message),
+                    None if self.follow_up_until.is_some()
+                        && matches!(self.deps.hud.state(), hud::State::Speaking | hud::State::Thinking) => (),
                     None => self.deps.hud.status(hud::State::Ready, &ready_hint(&config::get())),
                 }
             }
