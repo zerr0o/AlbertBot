@@ -84,7 +84,8 @@ impl Checks {
         };
         if !name.starts_with("file_") {
             // Empreinte seule, jamais le texte de la commande. Sans reçu de fin, l’effet reste incertain.
-            let key = (!matches!(name, "get_time" | "log_read" | "process_list")).then(|| crate::agent::signature(&llm::ToolCall {
+            let listing = name == "reminder" && args["action"] == "list";
+            let key = (!listing && !matches!(name, "get_time" | "log_read" | "process_list")).then(|| crate::agent::signature(&llm::ToolCall {
                 id: String::new(), name: name.into(), arguments: args.to_string(),
             }));
             if let Some(key) = key {
@@ -101,7 +102,7 @@ impl Checks {
                 self.pending.remove(&key);
             }
             let (Output::Text(text) | Output::Image(text, _)) = result?;
-            self.observed |= proves(name, &text);
+            self.observed |= !listing && proves(name, &text);
             return Ok(text);
         }
         let key = effect(name, args, tools);
@@ -161,7 +162,7 @@ fn proves(name: &str, text: &str) -> bool {
             let expected = if name == "process_start" { "running" } else { "stopped" };
             serde_json::from_str::<Value>(text).is_ok_and(|v| v["status"] == expected)
         }
-        "reminder_set" => true,
+        "reminder" => true,
         _ => name.contains("__"),
     }
 }

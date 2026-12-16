@@ -1109,7 +1109,12 @@ mod tests {
                 assert_eq!(child[..main.len()], main);
                 assert_eq!(child[main.len()..], own_schemas());
                 let has = |name: &str| child.iter().any(|s| s["function"]["name"] == name);
-                assert!(has("shell") && has("process_start") && has("process_list") && has("process_stop") && has("test__read") && has("file_edit") && has("settings_reload") && has("reminder_set"));
+                let reminders: Vec<_> = child.iter().filter(|s| s["function"]["name"].as_str().is_some_and(|n| n.starts_with("reminder"))).collect();
+                assert_eq!(reminders.len(), 1);
+                let params = &reminders[0]["function"]["parameters"];
+                assert_eq!(params["required"], serde_json::json!(["action"]));
+                assert_eq!(params["properties"]["action"]["enum"], serde_json::json!(["create", "list", "update", "delete"]));
+                assert!(has("shell") && has("process_start") && has("process_list") && has("process_stop") && has("test__read") && has("file_edit") && has("settings_reload") && has("reminder"));
                 assert!(has("agent_list") && has("agent_spawn") && !has("computer_act"));
                 assert_eq!(has("journal_read"), enabled);
                 assert_eq!(has("notifications_read"), enabled);

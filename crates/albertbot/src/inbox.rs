@@ -1,6 +1,8 @@
 //! Réception privée. Une seule réservation avant l'affichage Windows ; la
 //! consultation vocale est une action locale distincte, jamais un tour du modèle.
 pub(crate) mod watch;
+mod reminders;
+pub(crate) use reminders::reminder;
 use crate::config::{self, Notifications};
 use crate::i18n::{language, Language};
 use crate::mission_report::{Brief, Mode, Requires, safe_line};
