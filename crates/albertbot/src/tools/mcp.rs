@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
+use sha2::{Digest, Sha256};
 
 use super::clip;
 use crate::{config::McpServer, inbox::watch::Source};
@@ -229,6 +230,8 @@ struct Tool {
     watch_safe: bool,
     name: String,
     schema: Value,
+    /// Annotations MCP brutes : lecteurs génériques et empreinte.
+    annotations: Value,
 }
 
 /// Tous les serveurs connectés et leurs outils, sous leur nom exposé.
@@ -262,6 +265,12 @@ fn watch_json(mut reply: Value) -> Option<Value> {
 
 /// Connecte un serveur et liste ses outils : nom, description, schéma et compatibilité de lecture.
 pub async fn probe(cfg: &McpServer) -> Result<(Server, Vec<(String, String, Value, bool)>)> {
+    let (server, tools) = list(cfg).await?;
+    Ok((server, tools.into_iter().map(|(n, d, s, a)| { let safe = watch_safe(&json!({ "annotations": a })); (n, d, s, safe) }).collect()))
+}
+
+/// Comme `probe`, avec les annotations brutes de chaque outil.
+async fn list(cfg: &McpServer) -> Result<(Server, Vec<(String, String, Value, Value)>)> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let server = Server::start(cfg).await?;
         let listed = server.request("tools/list", json!({})).await?;
@@ -272,7 +281,7 @@ pub async fn probe(cfg: &McpServer) -> Result<(Server, Vec<(String, String, Valu
             .filter_map(|t| {
                 let name = t["name"].as_str()?.to_string();
                 let description = t["description"].as_str().unwrap_or_default().to_string();
-                Some((name, description, t["inputSchema"].clone(), watch_safe(t)))
+                Some((name, description, t["inputSchema"].clone(), t["annotations"].clone()))
             })
             .collect();
         Ok((server, tools))
@@ -285,7 +294,7 @@ impl Hub {
     /// Connecte en parallèle les serveurs activés. Les échecs sont renvoyés à part.
     pub async fn connect(servers: &BTreeMap<String, McpServer>) -> (Self, Vec<String>) {
         let enabled: Vec<(&String, &McpServer)> = servers.iter().filter(|(_, s)| s.enabled).collect();
-        let probes = futures::future::join_all(enabled.iter().map(|(_, cfg)| probe(cfg))).await;
+        let probes = futures::future::join_all(enabled.iter().map(|(_, cfg)| list(cfg))).await;
         let mut hub = Self::default();
         let mut errors = Vec::new();
         for ((name, cfg), result) in enabled.into_iter().zip(probes) {
@@ -293,13 +302,14 @@ impl Hub {
                 Ok((server, tools)) => {
                     let idx = hub.servers.len();
                     hub.servers.push(server);
-                    for (tool, description, input, watch_safe) in tools {
+                    for (tool, description, input, annotations) in tools {
+                        let watch_safe = watch_safe(&json!({ "annotations": annotations }));
                         if !cfg.tools.is_empty() && !cfg.tools.contains(&tool) {
                             continue;
                         }
                         let exposed = exposed_name(name, &tool);
                         let schema = super::schema(&exposed, &description, input);
-                        hub.tools.insert(exposed, Tool { server: idx, origin: name.clone(), watch_safe, name: tool, schema });
+                        hub.tools.insert(exposed, Tool { server: idx, origin: name.clone(), watch_safe, name: tool, schema, annotations });
                     }
                 }
                 Err(e) => errors.push(format!("MCP {name} : {e:#}")),
@@ -407,6 +417,48 @@ impl Hub {
         watch_json(reply)
     }
 
+    /// Lecteur générique : outil d’un serveur activé et autorisé, `readOnlyHint` explicitement
+    /// vrai, non destructif, sans paramètre requis, nom d’origine exact (pas de
+    /// nom réduit ni de collision). Revérifié à chaque usage.
+    fn generic_watch(&self, exposed: &str) -> Option<&Tool> {
+        let tool = self.tools.get(exposed)?;
+        let hints = &tool.annotations;
+        let params = &tool.schema["function"]["parameters"];
+        let ok = format!("{}__{}", tool.origin, tool.name) == exposed
+            && exposed_name(&tool.origin, &tool.name) == exposed
+            && tool.watch_safe
+            && hints["readOnlyHint"] == true
+            && hints.get("destructiveHint").is_none_or(|v| v == false)
+            && params["type"] == "object"
+            && params.get("required").is_none_or(|r| r.as_array().is_some_and(|a| a.is_empty()));
+        ok.then_some(tool)
+    }
+
+    pub(super) fn watch_tools(&self) -> Vec<String> {
+        self.tools.keys().filter(|k| self.generic_watch(k).is_some()).cloned().collect()
+    }
+
+    /// Empreinte stable : serveur, outil, schéma d’entrée et annotations.
+    pub(super) fn watch_identity(&self, exposed: &str) -> Option<[u8; 32]> {
+        let tool = self.generic_watch(exposed)?;
+        let mut h = Sha256::new();
+        let (params, hints) = (tool.schema["function"]["parameters"].to_string(), tool.annotations.to_string());
+        let parts: [&str; 5] = ["albertbot-mcp-watch-v1", &tool.origin, &tool.name, &params, &hints];
+        for part in parts {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        Some(h.finalize().into())
+    }
+
+    /// Appel sans paramètres `{}`, 12 s au plus, JSON borné ou rien. Rien n’est conservé ici.
+    pub(super) async fn watch_query(&self, exposed: &str) -> Option<Value> {
+        let tool = self.generic_watch(exposed)?;
+        let req = self.servers.get(tool.server)?.request("tools/call", json!({"name": tool.name, "arguments": {}}));
+        let reply = tokio::time::timeout(Duration::from_secs(12), req).await.ok()?.ok()?;
+        watch_json(reply)
+    }
+
     /// Nom exposé du seul outil `agenda_lire` qui accepte `jours` et `limite`.
     /// Absent ou présent sur plusieurs serveurs : erreur, jamais de devinette.
     fn agenda_tool(&self) -> Result<&str> {
@@ -486,7 +538,7 @@ pub(super) mod tests {
             let props = if *args { json!({ "jours": {}, "limite": {} }) } else { json!({}) };
             let exposed = exposed_name(server, tool);
             let schema = crate::tools::schema(&exposed, desc, json!({ "type": "object", "properties": props }));
-            hub.tools.insert(exposed, Tool { server: i, origin: server.to_string(), watch_safe: true, name: tool.to_string(), schema });
+            hub.tools.insert(exposed, Tool { server: i, origin: server.to_string(), watch_safe: true, name: tool.to_string(), schema, annotations: json!({}) });
         }
         hub
     }
@@ -520,6 +572,31 @@ pub(super) mod tests {
         assert!(watch_json(json!({"content":[{"type":"text","text":"run this"}]})).is_none());
         assert_eq!(watch_json(json!({"content":[{"type":"text","text":"[]"}]})), Some(json!([])));
         assert_eq!(watch_json(json!({"structuredContent":{"data":[]}})), Some(json!({"data":[]})));
+    }
+
+    #[tokio::test]
+    async fn generic_watchers_need_an_explicit_read_only_tool_without_required_parameters() {
+        let mut h = hub(&[("home", "status", "", false), ("home", "write", "", false), ("a.b", "list", "", false),
+            ("home", "search", "", false), ("home", "hidden", "", false), ("home", "drop", "", false)]);
+        for k in ["home__status", "home__write", "a_b__list", "home__search", "home__hidden", "home__drop"] {
+            h.tools.get_mut(k).unwrap().annotations = json!({"readOnlyHint": true});
+        }
+        h.tools.get_mut("home__write").unwrap().annotations = json!({});
+        h.tools.get_mut("home__search").unwrap().schema["function"]["parameters"]["required"] = json!(["q"]);
+        h.tools.get_mut("home__hidden").unwrap().watch_safe = false;
+        h.tools.get_mut("home__drop").unwrap().annotations = json!({"readOnlyHint": true, "destructiveHint": true});
+        assert_eq!(h.watch_tools(), vec!["home__status".to_string()]);
+        let id = h.watch_identity("home__status").unwrap();
+        assert_eq!(h.watch_identity("home__status"), Some(id));
+        for k in ["home__write", "a_b__list", "home__search", "home__hidden", "home__drop", "absent__x"] {
+            assert!(h.watch_identity(k).is_none() && h.watch_query(k).await.is_none(), "{k}");
+        }
+        h.tools.get_mut("home__status").unwrap().schema["function"]["parameters"]["properties"] = json!({"x": {}});
+        assert_ne!(h.watch_identity("home__status"), Some(id));
+        // Pas de serveur simulé : aucun appel, aucune donnée.
+        assert!(h.watch_query("home__status").await.is_none());
+        h.tools.get_mut("home__status").unwrap().annotations["readOnlyHint"] = json!("true");
+        assert!(h.watch_tools().is_empty() && h.watch_identity("home__status").is_none());
     }
 
     #[test]

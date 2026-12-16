@@ -203,6 +203,21 @@ impl Registry {
         self.mcp.watch_read(source, server).await
     }
 
+    /// Lecteurs MCP génériques (`serveur__outil`) : lecture seule explicite, sans paramètre requis.
+    pub(crate) fn watch_tools(&self) -> Vec<String> {
+        self.mcp.watch_tools()
+    }
+
+    /// Empreinte du serveur, de l’outil, du schéma et des annotations ; `None` si inéligible.
+    pub(crate) fn watch_identity(&self, name: &str) -> Option<[u8; 32]> {
+        self.mcp.watch_identity(name)
+    }
+
+    /// Appel `{}` borné (12 s, taille max), JSON uniquement, éligibilité revérifiée.
+    pub(crate) async fn watch_query(&self, name: &str) -> Option<Value> {
+        self.mcp.watch_query(name).await
+    }
+
     /// Réveil partagé avec `agenda_watch::run`.
     pub(crate) fn agenda_wake(&self) -> Arc<crate::agenda_watch::Wake> {
         self.agenda_wake.clone()

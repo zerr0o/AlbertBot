@@ -152,7 +152,8 @@ function Prepare-Form {
     $skills = Read-Source (Join-Path $src 'settings/skills.rs')
     Save-Probe 'method_view.rs' (Slice $skills 'fn method_name(' 'pub fn render(')
     Save-Probe 'skills.rs' (Read-Source (Join-Path $PSScriptRoot 'skills.rs'))
-    # Vraie section « Surveillances » et réglages des sources, état et commandes simulés par watches.rs.
+    # Vraies sections « Surveillances » et « Surveillances personnalisées », réglages des sources
+    # (météo, anciennes sources configurées) ; état, règles et commandes simulés par watches.rs.
     $notifications = Read-Source (Join-Path $src 'settings/notifications.rs')
     # Avec les réglages par source (interrupteurs et choix du serveur MCP du brouillon).
     $watches = (Slice $notifications 'fn switch_row(' '/// Actions immédiates') + (Slice $notifications '/// Libellé d''une surveillance' 'pub fn render(')

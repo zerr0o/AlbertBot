@@ -195,17 +195,14 @@ After an exchange, say **“Remember this method”**. The configured model rece
 
 **Settings → Skills → Refresh** shows the local Markdown sheets. Use a short name (20 characters) and steps (56 characters), without proper names, secrets, paths or permissions. Each use supplies a new `{project}` without the old conversation. Creating, editing and deleting require approval. Clearing history does not remove methods.
 
-## Préviens-moi quand… / Notify me when… · 0.9
+## Préviens-moi quand… / Notify me when…
 
 | Action | Français | English |
 |---|---|---|
 | Arrivée / Arrival | Préviens-moi quand le fichier rapport.pdf arrive. | Notify me when the file report.pdf arrives. |
 | Modification / Change | Préviens-moi quand le fichier rapport point pdf change. | Notify me when the file report dot pdf changes. |
 | Pluie / Rain | Préviens-moi quand il va pleuvoir à Lyon. | Notify me when it will rain in Lyon. |
-| Unreal | Préviens-moi quand la compilation Unreal est finie. | Notify me when the Unreal build is done. |
-| Impression 3D / 3D print | Préviens-moi quand l’impression est finie. | Notify me when the print is done. |
-| E-mail / Email | Préviens-moi quand je reçois un mail de Pierre. | Notify me when I get an email from Pierre. |
-| Stripe | Préviens-moi quand un paiement arrive sur Stripe. | Notify me when a Stripe payment arrives. |
+| Règle MCP / MCP rule | Préviens-moi quand la température dépasse 25 degrés. | Notify me when the temperature exceeds 25 degrees. |
 | Lister / List | Liste mes surveillances. | List my watches. |
 | Suspendre / Pause | Suspends la surveillance 1. | Pause watch 1. |
 | Reprendre / Resume | Reprends la surveillance 1. | Resume watch 1. |
@@ -233,9 +230,21 @@ Limits:
 - Pause and delete affect only the watch. The file is kept. An alert never starts an action.
 - Watches and their alerts are saved in `logs/notifications.json`, separate from history. The folder path is not stored, only a hash.
 
-### Autres sources / Other sources
+### Surveillances personnalisées / Custom watches
 
-**FR.** Chaque source est désactivée par défaut. Dans **Réglages → Notifications**, activez les notifications, puis **Pluie** ou **Compilations Unreal**, ou choisissez explicitement un serveur MCP activé pour **Imprimante 3D**, **E-mails** ou **Stripe**. Cliquez sur **Appliquer**, puis dictez la demande. Ces alertes sont des surveillances : elles ne sont ni des missions ni des bilans de mission, et ne lancent aucune action.
+**FR.** Activez les notifications et autorisez un lecteur MCP compatible (lecture seule déclarée, sans argument obligatoire). Exemple : « Préviens-moi quand la température du salon dépasse 25 degrés ». Le modèle reçoit la demande et les descriptions des lecteurs pour proposer une règle. Vérifiez le lecteur, le champ, la condition et la fréquence avant de confirmer par touche. Sans lecteur compatible, Albert ne peut pas créer la règle. Toutes les 30 secondes à 1 heure, Albert appelle le lecteur avec `{}` et compare localement un champ JSON : changement, égalité ou seuil. La première lecture sert de référence, sans alerte. Les lectures périodiques ne sont pas envoyées au modèle. Pause, reprise et suppression dans **Réglages → Notifications**.
+
+**EN.** Enable notifications and allow a compatible MCP reader (declared read-only, no required arguments). Try “Notify me when the living room temperature exceeds 25 degrees”. The model receives your request and reader descriptions to propose a rule. Check the reader, field, condition and interval before confirming by key. A compatible reader is required. Every 30 seconds to 1 hour, Albert calls it with `{}` and checks a JSON field locally for a change, match or threshold crossing. The first reading sets a baseline without an alert. Periodic readings are not sent to the model. Pause, resume or remove rules in **Settings → Notifications**.
+
+### Mises à jour / Updates
+
+**FR.** Dans **Réglages → Comportement**, cliquez sur **Vérifier les mises à jour**. Cette vérification volontaire consulte GitHub Releases. Une version stable ignore les préversions. Ouvrez la page officielle proposée, téléchargez l’archive Windows puis quittez AlbertBot depuis la zone de notification. Sauvegardez le profil et remplacez uniquement `albertbot.exe` et `espeak-ng-data`. Aucun téléchargement ni remplacement automatique.
+
+**EN.** In **Settings → Behavior**, choose **Check for updates** to query GitHub Releases. Stable builds ignore prereleases. Open the official release page, download the Windows archive and quit AlbertBot from the tray. Back up your profile and replace only `albertbot.exe` and `espeak-ng-data`. No automatic download or installation.
+
+### Pluie et anciennes sources / Rain and legacy sources
+
+**FR.** La pluie reste disponible dans Notifications. Unreal, imprimante 3D, e-mails et Stripe ne s’affichent que pour les anciennes sources déjà configurées. Après désactivation et application, ces réglages disparaissent.
 
 | Source | Lecture | Période | Alerte |
 |---|---|---|---|
@@ -262,7 +271,7 @@ Limites :
 - Couper une source, ou changer de serveur ou de configuration MCP, met la surveillance en pause. Réactivez la source d’origine pour reprendre, ou recréez la surveillance pour une autre source.
 - Ces sources ont été vérifiées sur des données fictives seulement, pas sur de vrais serveurs, comptes ou appareils.
 
-**EN.** Each source is off by default. In **Settings → Notifications**, turn notifications on, then **Rain** or **Unreal builds**, or explicitly choose an enabled MCP server for **3D printer**, **Email** or **Stripe**. Click **Apply**, then speak the request. These alerts come from watches: they are not missions or mission reports, and they never start an action.
+**EN.** Rain remains available in Notifications. Unreal, 3D printer, email and Stripe settings appear only for previously configured sources. Turning them off and applying hides those controls.
 
 Periods: rain 10 min, Unreal 5 s, printer 15 s, email and Stripe 1 min. Rain uses Open-Meteo with the spoken city. Unreal reads the end of the local UnrealBuildTool log. Email matches the exact sender name or address. Stripe reports each new succeeded `payment_intent`. MCP tools and JSON formats are listed in the French part above.
 

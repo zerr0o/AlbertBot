@@ -1,5 +1,8 @@
 //! Page « Notifications » : alertes des missions et de l'agenda, écoutées à
 //! la demande. AlbertBot ne prend jamais la parole de lui-même.
+//! Surveillances personnalisées : créées par une demande en langage naturel, confirmées
+//! explicitement, puis vérifiées localement. Les anciennes sources dédiées (Unreal,
+//! imprimante, e-mail, Stripe) ne restent visibles que si elles sont configurées, pour les couper.
 //! Les interrupteurs et les sources des surveillances passent par « Appliquer » ; « Suspendre une heure » et
 //! « Tout marquer comme lu » agissent tout de suite sur la boîte de réception.
 //! « Tester le bip » joue le son une fois, sans rien enregistrer.
@@ -192,8 +195,27 @@ fn mcp_row(
         .when(none, |d| d.child(ui::help(tr("Aucun serveur MCP activé (page Serveurs MCP).", "No MCP server enabled (MCP servers page)."))))
 }
 
-/// Sources des surveillances. Désactivées par défaut ; effet après « Appliquer ».
-fn sources(s: &Settings, cx: &mut Context<Settings>) -> Div {
+/// Anciennes sources dédiées encore configurées, dans les réglages appliqués ou le brouillon.
+/// Elles restent visibles tant qu'il faut pouvoir les couper ; aucune n'est proposée sinon.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Legacy { unreal: bool, printer: bool, mail: bool, stripe: bool }
+
+impl Legacy {
+    fn any(self) -> bool { self.unreal || self.printer || self.mail || self.stripe }
+}
+
+fn legacy(applied: &Notifications, draft: &Notifications) -> Legacy {
+    let on = |f: fn(&Notifications) -> bool| f(applied) || f(draft);
+    Legacy {
+        unreal: on(|n| n.unreal),
+        printer: on(|n| !n.printer_mcp.is_empty()),
+        mail: on(|n| !n.mail_mcp.is_empty()),
+        stripe: on(|n| !n.stripe_mcp.is_empty()),
+    }
+}
+
+/// Météo, puis les anciennes sources configurées. Effet après « Appliquer ».
+fn sources(s: &Settings, cx: &mut Context<Settings>, kept: Legacy) -> Div {
     let n = &s.cfg.notifications;
     let off = !n.enabled;
     div()
@@ -208,93 +230,126 @@ fn sources(s: &Settings, cx: &mut Context<Settings>) -> Div {
             off,
             |n, v| n.rain = v,
         ))
-        .child(switch_row(
+        .when(kept.any(), |d| {
+            d.child(div().pt(px(14.)).border_t_1().border_color(c(LINE)).child(ui::help(tr(
+                "Anciennes sources, affichées car encore configurées. Désactivez-les ici ; les nouvelles demandes deviennent des surveillances personnalisées.",
+                "Older sources, shown because they are still set up. Turn them off here; new requests become custom watches.",
+            ))))
+        })
+        .when(kept.unreal, |d| d.child(switch_row(
             cx,
             "n-unreal",
             (tr("Compilations Unreal", "Unreal builds"), tr(
-                "« Préviens-moi quand la compilation Unreal est finie. » Lit la fin du journal local UnrealBuildTool.",
-                "\"Notify me when the Unreal build is done.\" Reads the end of the local UnrealBuildTool log.",
+                "Lit la fin du journal local UnrealBuildTool.",
+                "Reads the end of the local UnrealBuildTool log.",
             )),
             n.unreal,
             off,
             |n, v| n.unreal = v,
-        ))
-        .child(mcp_row(s, cx, "n-printer", (tr("Imprimante 3D", "3D printer"), tr(
-            "« Préviens-moi quand l’impression est finie. » Par le serveur MCP choisi.",
-            "\"Notify me when the print is done.\" Through the chosen MCP server.",
-        )), &n.printer_mcp, |n| &mut n.printer_mcp))
-        .child(mcp_row(s, cx, "n-mail", (tr("E-mails", "Email"), tr(
-            "« Préviens-moi quand je reçois un mail de Pierre. » Par le serveur MCP choisi.",
-            "\"Notify me when I get an email from Pierre.\" Through the chosen MCP server.",
-        )), &n.mail_mcp, |n| &mut n.mail_mcp))
-        .child(mcp_row(s, cx, "n-stripe", ("Stripe", tr(
-            "« Préviens-moi quand un paiement arrive sur Stripe. » Par le serveur MCP choisi.",
-            "\"Notify me when a Stripe payment arrives.\" Through the chosen MCP server.",
-        )), &n.stripe_mcp, |n| &mut n.stripe_mcp))
+        )))
+        .when(kept.printer, |d| d.child(mcp_row(s, cx, "n-printer", (tr("Imprimante 3D", "3D printer"), tr(
+            "Fin d’impression, par le serveur MCP choisi.",
+            "Print completion, through the chosen MCP server.",
+        )), &n.printer_mcp, |n| &mut n.printer_mcp)))
+        .when(kept.mail, |d| d.child(mcp_row(s, cx, "n-mail", (tr("E-mails", "Email"), tr(
+            "E-mails d’un expéditeur, par le serveur MCP choisi.",
+            "Emails from a sender, through the chosen MCP server.",
+        )), &n.mail_mcp, |n| &mut n.mail_mcp)))
+        .when(kept.stripe, |d| d.child(mcp_row(s, cx, "n-stripe", ("Stripe", tr(
+            "Paiements réussis, par le serveur MCP choisi.",
+            "Successful payments, through the chosen MCP server.",
+        )), &n.stripe_mcp, |n| &mut n.stripe_mcp)))
 }
 
-/// Surveillances : lecture de l'état en mémoire, sans I/O.
-/// Pause, Reprendre et Supprimer agissent tout de suite, sans « Appliquer ».
-fn watches(cx: &mut Context<Settings>) -> Div {
+/// Explication locale d'une surveillance personnalisée ; rien n'est demandé au modèle.
+const CUSTOM: [&str; 2] = [
+    "« Préviens-moi quand une commande arrive sur ma boutique. » AlbertBot propose une règle : un outil en lecture seule d’un serveur MCP configuré, appelé sans arguments, toutes les 30 s à 1 h. Rien n’est créé sans confirmation.",
+    "Les vérifications restent locales : aucun résultat n’est envoyé au modèle. Chaque règle est expliquée sous sa ligne. Créer ou reprendre exige les notifications activées.",
+];
+
+const CUSTOM_EN: [&str; 2] = [
+    "\"Notify me when an order arrives in my shop.\" AlbertBot suggests a rule: a read-only tool from a configured MCP server, called with no arguments, every 30 s to 1 h. Nothing is created without confirmation.",
+    "Checks stay local: no result is sent to the model. Each rule is explained under its line. Creating or resuming requires notifications on.",
+];
+
+/// Rangées d'une liste de surveillances. Pause, Reprendre et Supprimer agissent tout de suite.
+/// `rule` ajoute l'explication locale des surveillances personnalisées.
+fn watch_rows(cx: &mut Context<Settings>, list: &[crate::inbox::watch::Info], rule: bool) -> Div {
     use crate::inbox::watch::{self, Command};
-    let list = watch::snapshot();
     let act = |cmd: Command| move |this: &mut Settings, e: &ClickEvent, _: &mut Window, cx: &mut Context<Settings>| {
         if e.click_count() != 1 { return; }
         this.note = watch::apply(cmd.clone());
         cx.notify();
     };
-    ui::section(
-        tr("Surveillances", "Watches"),
-        Some(tr(
-            "« Préviens-moi quand le fichier rapport.pdf arrive », ou « change ». Fichiers : dossier de travail, métadonnées seules. Autres sources : réglages ci-dessus. Créer ou reprendre exige les notifications activées.",
-            "\"Notify me when the file report.pdf arrives\", or \"changes\". Files: working folder, metadata only. Other sources: settings above. Creating or resuming requires notifications on.",
-        )),
-    )
-        .when(list.is_empty(), |d| d.child(ui::help(tr("Aucune surveillance.", "No watches."))))
-        .when(!list.is_empty(), |d| {
-            d.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(c(LINE))
-                    .children(list.iter().enumerate().map(|(i, w)| {
-                        let id = w.id;
-                        let (label, cmd) = if w.paused {
-                            (tr("Reprendre", "Resume"), Command::Resume(id))
-                        } else {
-                            (tr("Pause", "Pause"), Command::Pause(id))
-                        };
-                        div()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .when(i > 0, |d| d.border_t_1().border_color(c(LINE_SOFT)))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(TEXT_META))
-                                    .line_height(px(17.))
-                                    .text_color(c(if w.paused { MUTED } else { TEXT }))
-                                    .child(watch_line(w)),
-                            )
-                            .child(ui::button(("w-toggle", id), label, Kind::Secondary).on_click(cx.listener(act(cmd))))
-                            .child(ui::button(("w-remove", id), tr("Supprimer", "Remove"), Kind::Danger).on_click(cx.listener(act(Command::Remove(id)))))
-                    })),
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(c(LINE))
+        .children(list.iter().enumerate().map(|(i, w)| {
+            let id = w.id;
+            let (label, cmd) = if w.paused {
+                (tr("Reprendre", "Resume"), Command::Resume(id))
+            } else {
+                (tr("Pause", "Pause"), Command::Pause(id))
+            };
+            div()
+                .px(px(12.))
+                .py(px(6.))
+                .when(i > 0, |d| d.border_t_1().border_color(c(LINE_SOFT)))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .when(rule, |d| d.flex().flex_col().gap(px(4.)))
+                        .text_size(px(TEXT_META))
+                        .line_height(px(17.))
+                        .text_color(c(if w.paused { MUTED } else { TEXT }))
+                        .child(watch_line(w))
+                        .when(rule, |d| d.child(ui::help(w.custom_summary()))),
+                )
+                .child(ui::button(("w-toggle", id), label, Kind::Secondary).on_click(cx.listener(act(cmd))))
+                .child(ui::button(("w-remove", id), tr("Supprimer", "Remove"), Kind::Danger).on_click(cx.listener(act(Command::Remove(id)))))
+        }))
+}
+
+/// Surveillances : lecture de l'état en mémoire, sans I/O. Personnalisées à part,
+/// avec leur règle expliquée localement.
+fn watches(cx: &mut Context<Settings>) -> Div {
+    use crate::inbox::watch::{self, Source};
+    let (custom, other): (Vec<_>, Vec<_>) = watch::snapshot().into_iter().partition(|w| w.source == Source::Custom);
+    let how = if matches!(language(), Language::En) { CUSTOM_EN } else { CUSTOM };
+    div()
+        .child(
+            ui::section(
+                tr("Surveillances", "Watches"),
+                Some(tr(
+                    "« Préviens-moi quand le fichier rapport.pdf arrive », ou « change ». Fichiers : dossier de travail, métadonnées seules. Pluie : réglage ci-dessus. Créer ou reprendre exige les notifications activées.",
+                    "\"Notify me when the file report.pdf arrives\", or \"changes\". Files: working folder, metadata only. Rain: setting above. Creating or resuming requires notifications on.",
+                )),
             )
-        })
+                .when(other.is_empty(), |d| d.child(ui::help(tr("Aucune surveillance.", "No watches."))))
+                .when(!other.is_empty(), |d| d.child(watch_rows(cx, &other, false))),
+        )
+        .child(
+            ui::section(tr("Surveillances personnalisées", "Custom watches"), None)
+                .child(div().flex().flex_col().gap(px(6.)).children(how.iter().map(|&t| ui::help(t))))
+                .when(custom.is_empty(), |d| d.child(ui::help(tr("Aucune surveillance personnalisée.", "No custom watches."))))
+                .when(!custom.is_empty(), |d| d.child(div().pt(px(6.)).child(watch_rows(cx, &custom, true)))),
+        )
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let n = &s.cfg.notifications;
     let off = !n.enabled;
     // Les actions immédiates suivent les réglages appliqués, pas ceux en cours d'édition.
-    let live = crate::config::get().notifications.enabled;
+    let applied = crate::config::get();
+    let live = applied.notifications.enabled;
     div()
         .child(ui::page_title("Notifications", tr("Missions · agenda · surveillances · écoute à la demande", "Missions · calendar · watches · listen on demand")))
         .child(
@@ -330,7 +385,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             off,
             |n, v| n.agenda = v,
         ))
-        .child(sources(s, cx))
+        .child(sources(s, cx, legacy(&applied.notifications, n)))
         .child(switch_row(
             cx,
             "n-sound",
@@ -374,7 +429,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
 #[cfg(test)]
 mod tests {
     // Imports explicites : le glob `gpui::*` apporte un attribut `test` qui masque celui de std.
-    use super::{may_test_chime, mcp_choices, night_locked, pause_action, state, visible, HOW, SHOWN};
+    use super::{legacy, may_test_chime, mcp_choices, night_locked, pause_action, state, visible, Legacy, CUSTOM, CUSTOM_EN, HOW, SHOWN};
     use crate::config::Notifications;
 
     #[test]
@@ -442,5 +497,33 @@ mod tests {
         assert!(stale);
         assert_eq!(names, ["bambu", "gmail", "ghost"]);
         assert_eq!(mcp_choices("", vec![]), (vec![], false));
+    }
+
+    #[test]
+    fn older_sources_stay_reachable_only_while_set_up() {
+        let off = Notifications::default();
+        assert!(!legacy(&off, &off).any(), "no dedicated source offered by default");
+        let set = Notifications { unreal: true, printer_mcp: "bambu".into(), mail_mcp: "gmail".into(), stripe_mcp: "stripe".into(), ..off.clone() };
+        let all = Legacy { unreal: true, printer: true, mail: true, stripe: true };
+        // Appliquée ou encore dans le brouillon : la rangée reste pour pouvoir la couper.
+        assert_eq!(legacy(&set, &off), all);
+        assert_eq!(legacy(&off, &set), all);
+        let mail = Notifications { mail_mcp: "gmail".into(), ..off.clone() };
+        assert_eq!(legacy(&off, &mail), Legacy { mail: true, ..Legacy::default() });
+        // La météo n'est pas une ancienne source : son interrupteur reste toujours.
+        assert!(!legacy(&Notifications { rain: true, ..off.clone() }, &off).any());
+    }
+
+    #[test]
+    fn custom_watch_explanation_states_the_limits() {
+        let fr = CUSTOM.join(" ");
+        for needle in ["Préviens-moi", "lecture seule", "serveur MCP configuré", "sans arguments", "30 s à 1 h", "confirmation", "aucun résultat n’est envoyé au modèle", "notifications activées"] {
+            assert!(fr.contains(needle), "{needle}");
+        }
+        let en = CUSTOM_EN.join(" ");
+        for needle in ["Notify me", "read-only", "configured MCP server", "no arguments", "30 s to 1 h", "confirmation", "no result is sent to the model", "notifications on"] {
+            assert!(en.contains(needle), "{needle}");
+        }
+        assert!(CUSTOM.iter().chain(&CUSTOM_EN).all(|t| t.chars().count() <= 230));
     }
 }

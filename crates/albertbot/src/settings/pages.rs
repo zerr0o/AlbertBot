@@ -219,7 +219,7 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
            "The code identifies the display even if Windows renumbers it. Without a code, only the number is saved.")
     };
     div()
-        .child(ui::page_title(tr("Comportement", "Behavior"), tr("HUD · actions sur le bureau · audio · diagnostic", "HUD · desktop actions · audio · diagnostics")))
+        .child(ui::page_title(tr("Comportement", "Behavior"), tr("HUD · actions sur le bureau · audio · diagnostic · mises à jour", "HUD · desktop actions · audio · diagnostics · updates")))
         .child(ui::setting_row(tr("Écran du HUD", "HUD display"), help, monitor))
         .child(ui::setting_row(tr("Coin du HUD", "HUD corner"), tr("Position de la petite fenêtre d'état.", "Position of the small status window."), corner))
         .child(ui::setting_row(
@@ -276,4 +276,5 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )
                 .child(input(&b.dump_frames, true)),
         )
+        .child(super::updates::render(s, cx))
 }

@@ -622,9 +622,10 @@ impl Agent {
         }
         let ctx = Ctx::new(cancel, self.confirm.clone());
         // Avant le journal et le modèle, y compris si la commande est incomplète.
-        let direct = if let Some(cmd) = watches::command(&text) {
+        let cmd = watches::command(&text);
+        let direct = if cmd.is_some() || watches::custom_request(&text, None, &crate::config::get()) {
             if ctx.stopped() || !self.confirm.available() { return None; }
-            Some(crate::inbox::watch::apply(cmd))
+            watches::answer(self, &text, cmd, &ctx).await
         } else {
             projects::answer(&text, &ctx, &self.lat)
         };

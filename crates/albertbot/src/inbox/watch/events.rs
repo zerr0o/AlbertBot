@@ -1,6 +1,6 @@
 //! Sources facultatives. Les seuls textes affichés proviennent de la commande,
 //! jamais d’un message, d’une imprimante, du journal Unreal ou d’un paiement.
-use super::{DAY, Kind, Queue, Source, Status, Watch, commit, config, lock, native, now, path, tr};
+use super::{DAY, Kind, Queue, Source, Status, Watch, commit, config, custom::{Reader, Rule}, lock, native, now, path, tr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,6 +15,9 @@ pub(super) struct Cursor {
     coords: Option<[i32; 2]>,
     recent: Vec<Fingerprint>,
     tool: String,
+    // Règle `changed` : référence en mémoire seulement, jamais d’empreinte de réponse sur disque.
+    #[serde(skip)]
+    seen: Option<Fingerprint>,
 }
 
 fn server(source: Source, cfg: &config::Config) -> Option<&str> {
@@ -46,6 +49,7 @@ fn valid_target(w: &Watch) -> bool {
     if !crate::confirm::safe_text(text) { return false; }
     match w.info.source {
         Source::File => false,
+        Source::Custom => Rule::from_target(text).is_some(),
         Source::Rain => native::valid_city(text),
         Source::Mail => text.chars().count() <= 60 && text.chars().any(char::is_alphabetic)
             && text.chars().all(|c| c.is_alphanumeric() || " .@-+_’'".contains(c))
@@ -54,12 +58,33 @@ fn valid_target(w: &Watch) -> bool {
     }
 }
 
-pub(super) fn permitted(w: &Watch, cfg: &config::Config) -> bool {
+/// Sans registre (reconfiguration en cours), une règle générique est revérifiée avant chaque lecture.
+pub(super) fn permitted(w: &Watch, cfg: &config::Config, reader: Option<&dyn Reader>) -> bool {
+    if w.info.source == Source::Custom {
+        return valid_target(w) && cfg.notifications.enabled
+            && reader.is_none_or(|r| r.identity(&w.cursor.tool) == Some(w.folder));
+    }
     valid_target(w) && binding(w.info.source, cfg) == Some(w.folder)
 }
 
-pub(super) fn prepare(w: &mut Watch, q: &Queue, resume: bool) -> Result<(), &'static str> {
+pub(super) fn prepare(w: &mut Watch, q: &Queue, resume: bool, reader: Option<&dyn Reader>) -> Result<(), &'static str> {
     let source = w.info.source;
+    if source == Source::Custom {
+        let rule = Rule::from_target(&w.info.file).ok_or(tr("Règle non reconnue.", "Unknown rule."))?;
+        let held = q.readers.upgrade();
+        let reader = reader.or(held.as_deref().map(|r| r as &dyn Reader));
+        let scope = reader.filter(|r| config::get().notifications.enabled && r.tools().contains(&rule.tool))
+            .and_then(|r| r.identity(&rule.tool))
+            .ok_or(tr("Outil indisponible ou non autorisé pour la surveillance. Vérifie Serveurs MCP.",
+                      "Tool unavailable or not allowed for watching. Check MCP servers."))?;
+        if resume && (w.folder != scope || w.cursor.tool != rule.tool) {
+            return Err(tr("La source a changé. Recrée la surveillance.", "Source changed. Create a new watch."));
+        }
+        w.folder = scope;
+        w.info.status = Status::Pending;
+        w.cursor = Cursor { tool: rule.tool, ..Default::default() };
+        return Ok(());
+    }
     if !valid_target(w) {
         return Err(match source {
             Source::Rain => tr("Précise une ville. Par exemple : préviens-moi quand il va pleuvoir à Lyon.",
@@ -88,11 +113,13 @@ pub(super) fn prepare(w: &mut Watch, q: &Queue, resume: bool) -> Result<(), &'st
 }
 
 #[derive(Debug, PartialEq)]
-enum Sample {
+pub(super) enum Sample {
     Rain([i32; 2], bool),
     Build(Option<(Fingerprint, bool)>),
     Printing, Finished, Idle,
     Items(Vec<Fingerprint>),
+    /// Empreinte pour `changed`, sinon état de la condition.
+    Custom(Option<Fingerprint>, bool),
 }
 
 fn sender_matches(sender: &Value, target: &str) -> Option<bool> {
@@ -175,6 +202,16 @@ fn observe(w: &mut Watch, sample: Option<Sample>) -> (&'static str, usize) {
             c.raised = sample == Sample::Printing;
             ("print", fire as usize)
         }
+        Sample::Custom(Some(fp), _) => {
+            let fire = c.seen.is_some_and(|old| old != fp);
+            c.seen = Some(fp);
+            ("custom", fire as usize)
+        }
+        Sample::Custom(None, hit) => {
+            let fire = !first && hit && !c.raised;
+            c.raised = hit;
+            ("custom", fire as usize)
+        }
         Sample::Items(mut ids) => {
             let new = ids.iter().filter(|id| !c.recent.contains(id)).count();
             c.recent.retain(|id| !ids.contains(id));
@@ -187,7 +224,7 @@ fn observe(w: &mut Watch, sample: Option<Sample>) -> (&'static str, usize) {
     }
 }
 
-fn publish(q: &mut Queue, before: &Watch, sample: Option<Sample>, t: i64, store: &Path) {
+pub(super) fn publish(q: &mut Queue, before: &Watch, sample: Option<Sample>, t: i64, store: &Path) {
     if q.write_blocked || q.paused_until > t || before.info.paused { return; }
     let Some(index) = q.watches.iter().position(|w| w == before) else { return };
     let mut w = before.clone();
@@ -200,7 +237,8 @@ fn publish(q: &mut Queue, before: &Watch, sample: Option<Sample>, t: i64, store:
         let key = format!("watch:{}:{kind}:{seq}", w.info.id);
         let expires = t + if kind == "rain" { 3600 } else { DAY };
         if next.add(key, Kind::Reminder, t, expires) {
-            next.alerts.last_mut().expect("alerte ajoutée").message = w.info.file.clone();
+            next.alerts.last_mut().expect("alerte ajoutée").message =
+                if w.info.source == Source::Custom { w.info.description() } else { w.info.file.clone() };
         }
     }
     next.watches[index] = w;
@@ -208,14 +246,15 @@ fn publish(q: &mut Queue, before: &Watch, sample: Option<Sample>, t: i64, store:
 }
 
 // L’instantané est pris et vérifié sous verrou. Aucune attente réseau sous verrou.
-fn current(w: &Watch) -> bool {
+pub(super) fn current(w: &Watch) -> bool {
     if !crate::hud::session_unlocked() { return false; }
     let q = lock();
-    !q.write_blocked && q.paused_until <= now() && !w.info.paused
-        && q.watches.contains(w) && permitted(w, &config::get())
+    let held = q.readers.upgrade();
+    !q.write_blocked && q.paused_until <= now() && !w.info.paused && q.watches.contains(w)
+        && permitted(w, &config::get(), held.as_deref().map(|r| r as &dyn Reader))
 }
 
-fn deliver(w: &Watch, sample: Option<Sample>) {
+pub(super) fn deliver(w: &Watch, sample: Option<Sample>) {
     if !current(w) { return; }
     publish(&mut lock(), w, sample, now(), &path());
 }
@@ -277,7 +316,7 @@ async fn run_source(source: Source, period: u64) {
 
 pub(super) async fn run() {
     tokio::join!(run_source(Source::Unreal, 5), run_source(Source::Printer, 15),
-        run_source(Source::Mail, 60), run_source(Source::Stripe, 60), run_source(Source::Rain, 600));
+        run_source(Source::Mail, 60), run_source(Source::Stripe, 60), run_source(Source::Rain, 600), super::custom::run());
 }
 
 #[cfg(test)]
@@ -404,7 +443,7 @@ mod tests {
         cfg.mcp.insert("demo".into(), config::McpServer::default());
         let mut q = fixture(Source::Mail, "Pierre");
         q.watches[0].folder = binding(Source::Mail, &cfg).unwrap();
-        assert!(permitted(&q.watches[0], &cfg));
+        assert!(permitted(&q.watches[0], &cfg, None));
         cfg.mcp.get_mut("demo").unwrap().url = "https://example.invalid".into();
         assert!(super::super::configure(&mut q, &cfg));
         assert!(q.watches[0].info.paused);

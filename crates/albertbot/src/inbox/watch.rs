@@ -1,7 +1,9 @@
 //! Surveillances indépendantes des missions. Les sources sont lues sans modèle.
 //! Une alerte et son état de référence partagent la sauvegarde atomique de la boîte.
+mod custom;
 mod events;
 mod native;
+pub(crate) use custom::custom_rule;
 use super::{Alert, DAY, Kind, Queue, config, lock, now, path, save_to, tl};
 use crate::{i18n::{Language, tr}, storage, tr_fmt};
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,9 @@ use sha2::{Digest, Sha256};
 use std::{fs, io, os::windows::fs::MetadataExt, path::{Path, PathBuf}, time::Duration};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Source { #[default] File, Rain, Unreal, Printer, Mail, Stripe }
+pub(crate) enum Source { #[default] File, Rain, Unreal, Printer, Mail, Stripe,
+    /// Règle MCP générique ; `Info::file` contient sa règle JSON canonique validée.
+    Custom }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Status { Pending, #[default] Active, Unavailable }
@@ -44,6 +48,17 @@ impl Info {
             Source::Printer => tr("Fin d’impression 3D", "3D print completion").into(),
             Source::Mail => tr_fmt!("E-mail de {name}", "Email from {name}"),
             Source::Stripe => tr("Paiement Stripe réussi", "Successful Stripe payment").into(),
+            Source::Custom => custom::Rule::from_target(name).map_or_else(
+                || tr("Règle MCP invalide", "Invalid MCP rule").into(),
+                |r| tr_fmt!("Règle MCP · {}", "MCP rule · {}", r.short())),
+        }
+    }
+
+    /// Détail lisible pour les réglages : outil, condition et fréquence, jamais le JSON brut.
+    pub(crate) fn custom_summary(&self) -> String {
+        match (self.source, custom::Rule::from_target(&self.file)) {
+            (Source::Custom, Some(rule)) => rule.details(),
+            _ => self.description(),
         }
     }
 
@@ -126,6 +141,7 @@ pub(super) fn reference(alert: &Alert, lang: Language) -> String {
         Some("print") => tl(lang, "impression 3D terminée", "3D print finished"),
         Some("mail") => tl(lang, "nouvel e-mail", "new email"),
         Some("paid") => tl(lang, "paiement Stripe réussi", "Stripe payment succeeded"),
+        Some("custom") => tl(lang, "règle MCP déclenchée", "MCP rule triggered"),
         _ => tl(lang, "fichier arrivé", "file arrived"),
     };
     format!("{} {id} : {event}", tl(lang, "Surveillance", "Watch"))
@@ -151,8 +167,10 @@ fn forget(alerts: &mut Vec<Alert>, heard: &mut Vec<String>, id: u64) {
 /// Une source coupée ou remplacée ne redémarre jamais une ancienne surveillance.
 pub(super) fn configure(q: &mut Queue, cfg: &config::Config) -> bool {
     let mut changed = false;
+    let held = q.readers.upgrade();
+    let reader = held.as_deref().map(|r| r as &dyn custom::Reader);
     for w in &mut q.watches {
-        let revoked = w.info.source != Source::File && !events::permitted(w, cfg);
+        let revoked = w.info.source != Source::File && !events::permitted(w, cfg, reader);
         if !w.info.paused && (!cfg.notifications.enabled || revoked) {
             w.info.paused = true;
             w.revision = w.revision.wrapping_add(1);
@@ -172,6 +190,11 @@ pub(crate) fn apply(cmd: Command) -> String {
 }
 
 fn update(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &Path) -> String {
+    update_with(q, cmd, dir, enabled, store, None)
+}
+
+/// `reader` absent : le registre courant de la file.
+fn update_with(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &Path, reader: Option<&dyn custom::Reader>) -> String {
     if !enabled && matches!(cmd, Add { .. } | Track { .. } | Resume(_)) {
         return tr("Active les notifications avant de créer ou reprendre une surveillance.",
                   "Enable notifications before creating or resuming a watch.").into();
@@ -180,8 +203,8 @@ fn update(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &Path) 
                      "Give a file name in the working folder, not a path.");
     let mut next = q.clone();
     let answer = match cmd {
-        Help => return tr("Je peux surveiller un fichier, la pluie dans une ville, Unreal, une impression 3D, un e-mail ou Stripe. Choisis les sources dans Réglages, Notifications.",
-                          "I can watch a file, rain in a city, Unreal, a 3D print, email or Stripe. Choose sources in Settings, Notifications.").into(),
+        Help => return tr("Je peux surveiller un fichier, la pluie dans une ville, Unreal, une impression 3D, un e-mail, Stripe ou un lecteur MCP autorisé. Choisis les sources dans Réglages, Notifications.",
+                          "I can watch a file, rain in a city, Unreal, a 3D print, email, Stripe or an allowed MCP reader. Choose sources in Settings, Notifications.").into(),
         List => {
             if q.watches.is_empty() { return tr("Aucune surveillance.", "No watches.").into(); }
             return q.watches.iter().map(|w| w.info.summary()).collect::<Vec<_>>().join(" ");
@@ -196,7 +219,7 @@ fn update(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &Path) 
                 }
                 Track { source, target } => {
                     w.info = Info { id, source, file: target, status: Status::Pending, ..Default::default() };
-                    if let Err(message) = events::prepare(&mut w, q, false) { return message.into(); }
+                    if let Err(message) = events::prepare(&mut w, q, false, reader) { return message.into(); }
                 }
                 _ => unreachable!(),
             }
@@ -228,7 +251,7 @@ fn update(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &Path) 
                     if w.folder != identity(dir) { return tr("Le dossier de travail a changé. Recrée la surveillance.", "Working folder changed. Create a new watch.").into(); }
                     let Ok(seen) = sample(dir, &w.info.file) else { return invalid.into() };
                     w.seen = seen;
-                } else if let Err(message) = events::prepare(w, q, true) { return message.into(); }
+                } else if let Err(message) = events::prepare(w, q, true, reader) { return message.into(); }
                 w.info.paused = false;
                 tr_fmt!("Surveillance {id} reprise.", "Watch {id} resumed.")
             } else {

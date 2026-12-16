@@ -14,6 +14,7 @@ mod skills;
 mod subagents;
 mod transcription;
 mod ui;
+mod updates;
 mod voice;
 
 use crate::config::{self, Config};
@@ -87,6 +88,7 @@ pub struct Settings {
     behavior: pages::Behavior,
     keys: keys::Keys,
     journal: journal::Journal,
+    updates: updates::Check,
 }
 
 /// Runtime du processus, pour les appels réseau et MCP ; le résultat revient
@@ -254,6 +256,7 @@ impl Settings {
             behavior: pages::Behavior::new(window, cx),
             keys: keys::Keys::new(window, cx),
             journal: journal::Journal::new(window, cx),
+            updates: updates::Check::Idle,
         };
         this.fill(window, cx);
         // Root gère déjà Tab et Maj+Tab. Lui laisser un point de départ,
