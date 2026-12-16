@@ -48,6 +48,7 @@ fn event_name(s: &str) -> &str {
 pub enum Note {
     AgendaRetry, AgendaRefreshed, InboxSave, ReminderScheduled, ReminderExists, MissionPending,
     NoticeShown, NoticeRefused, ChimeDeferred, WatchSave, HudHandle, HudPassive,
+    HudStyle, HudSize, HudPlace, HudShow, HudShown, HudCovered,
     HudHwnd, TrayAdd, TrayBalloon, TrayRecreated, TrayMenu, TrayMenuItem,
     TrayModule, TrayClass, TrayWindow, OverlayBorder, Keyblock, ModelInstalled,
     ModelFailed, MissionLog, ProcessLog, TtsService, TtsFailed, SttNonSpeech,
@@ -61,6 +62,8 @@ impl Note {
             Note::ReminderScheduled => "reminder_scheduled", Note::ReminderExists => "reminder_exists", Note::MissionPending => "mission_pending",
             Note::NoticeShown => "notice_shown", Note::NoticeRefused => "notice_refused", Note::ChimeDeferred => "chime_deferred",
             Note::WatchSave => "watch_save", Note::HudHandle => "hud_handle", Note::HudPassive => "hud_passive",
+            Note::HudStyle => "hud_style", Note::HudSize => "hud_size", Note::HudPlace => "hud_place",
+            Note::HudShow => "hud_show_failed", Note::HudShown => "hud_shown", Note::HudCovered => "hud_not_visible",
             Note::HudHwnd => "hud_hwnd", Note::TrayAdd => "tray_add", Note::TrayBalloon => "tray_balloon",
             Note::TrayRecreated => "tray_recreated", Note::TrayMenu => "tray_menu", Note::TrayMenuItem => "tray_menu_item",
             Note::TrayModule => "tray_module", Note::TrayClass => "tray_class", Note::TrayWindow => "tray_window",
