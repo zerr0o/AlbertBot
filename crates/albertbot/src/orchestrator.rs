@@ -36,19 +36,62 @@ use crate::i18n::tr;
 const VK_ESCAPE: u16 = 0x1B;
 const TAP: Duration = Duration::from_millis(250);
 
-fn asks_for_notifications(text: &str) -> bool {
+/// Demande directe sans ponctuation, sans « Albert » ni formule de politesse.
+fn plain_request(text: &str) -> String {
     let words = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let request = words.strip_prefix("albert ").unwrap_or(&words);
     let request = request.strip_prefix("please ").unwrap_or(request);
     let request = request.strip_suffix(" please").unwrap_or(request);
-    let request = request.strip_suffix(" s il te plaît").or_else(||request.strip_suffix(" s il te plait")).unwrap_or(request);
-    matches!(request, "notifications" | "mes notifications" | "lis mes notifications" | "lis les notifications" |
+    request.strip_suffix(" s il te plaît").or_else(||request.strip_suffix(" s il te plait")).unwrap_or(request).to_string()
+}
+
+fn asks_for_notifications(text: &str) -> bool {
+    matches!(plain_request(text).as_str(), "notifications" | "mes notifications" | "lis mes notifications" | "lis les notifications" |
         "lis moi les notifications" | "lis moi mes notifications" | "quelles sont mes notifications" |
         "quelles sont les notifications" | "donne moi mes notifications" | "j ai des notifications" |
         "est ce que j ai des notifications" | "ai je des notifications" | "peux tu lire mes notifications" |
         "my notifications" | "read my notifications" | "read the notifications" | "read notifications" |
         "read me my notifications" | "what are my notifications" | "do i have any notifications" |
         "can you read my notifications")
+}
+
+/// Heure (`true`) ou date (`false`) locale, seulement pour une question isolée.
+fn asks_for_clock(text: &str) -> Option<bool> {
+    match plain_request(text).as_str() {
+        "quelle heure est il" | "quelle heure il est" | "il est quelle heure" | "tu as l heure" | "t as l heure"
+        | "dis moi l heure" | "donne moi l heure" | "what time is it" | "what time is it now" | "what s the time"
+        | "what is the time" | "tell me the time" => Some(true),
+        "on est quel jour" | "on est quel jour aujourd hui" | "quel jour on est" | "quel jour sommes nous"
+        | "quel jour est on" | "quel jour est il" | "nous sommes quel jour" | "quelle est la date"
+        | "quelle est la date d aujourd hui" | "quelle date sommes nous" | "on est le combien"
+        | "what day is it" | "what day is it today" | "what is today s date" | "what s today s date"
+        | "what is the date" | "what s the date" | "what is the date today" | "what s the date today"
+        | "what date is it" => Some(false),
+        _ => None,
+    }
+}
+
+fn clock_reply(time: bool, now: chrono::NaiveDateTime, lang: crate::i18n::Language) -> String {
+    use chrono::{Datelike, Timelike};
+    use crate::i18n::Language::{En, Fr};
+    let (h, m) = (now.hour(), now.minute());
+    let (d, wd, mo) = (now.day(), now.weekday().num_days_from_monday() as usize, now.month0() as usize);
+    match (time, lang) {
+        (true, Fr) if m == 0 => format!("Il est {h} h."),
+        (true, Fr) => format!("Il est {h} h {m:02}."),
+        (true, En) => {
+            let (h12, ampm) = ((h + 11) % 12 + 1, if h < 12 { "AM" } else { "PM" });
+            if m == 0 { format!("It's {h12} {ampm}.") } else { format!("It's {h12}:{m:02} {ampm}.") }
+        }
+        (false, Fr) => format!("Nous sommes le {} {}{} {} {}.",
+            ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"][wd], d, if d == 1 { "er" } else { "" },
+            ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"][mo],
+            now.year()),
+        (false, En) => format!("Today is {}, {} {d}, {}.",
+            ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][wd],
+            ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][mo],
+            now.year()),
+    }
 }
 
 /// Durée minimale du segment à transcrire (pré-roll compris).
@@ -646,6 +689,14 @@ impl Orchestrator {
             // de mots. Laisser follow_turn revenir au repos et réarmer « Albert ».
             if text.trim().is_empty() { return; }
             hud.status(hud::State::Thinking, &format!("« {text} »"));
+            if let Some(time) = asks_for_clock(&text) {
+                // Même verrou que les notifications : l'annulation suit toujours la mise en file.
+                let _order = receipt.lock().expect("notification");
+                if turn_cancel.load(Ordering::Acquire) { return; }
+                voice.say(&clock_reply(time, chrono::Local::now().naive_local(), crate::i18n::language()));
+                let _ = replied.send(TurnReply::Spoken);
+                return;
+            }
             if agent.look(&text, look, desktop, turn_cancel.clone()).await { return; }
             if let Some(outcome) = agent.turn(text, turn_cancel).await {
                 let _ = replied.send(outcome);
@@ -1519,5 +1570,34 @@ mod tests {
         for s in ["Do not read my notifications", "Explain my notifications settings", "Explique comment activer mes notifications", "Donne le détail de la deuxième", "Ne lis pas mes notifications", ""] {
             assert!(!asks_for_notifications(s));
         }
+    }
+
+    #[test]
+    fn only_isolated_time_and_date_questions_are_answered_locally() {
+        for s in ["Quelle heure est-il ?", "Albert, quelle heure est-il, s’il te plaît ?", "What time is it?", "What's the time?"] {
+            assert_eq!(asks_for_clock(s), Some(true), "{s}");
+        }
+        for s in ["On est quel jour ?", "Quelle est la date d’aujourd’hui ?", "What is today’s date?", "What day is it today?"] {
+            assert_eq!(asks_for_clock(s), Some(false), "{s}");
+        }
+        for s in ["Quelle heure est-il à Tokyo ?", "What time is it in New York?", "Rappelle-moi l'heure du rendez-vous",
+            "Quel jour tombe Noël ?", "What day is the meeting?", "Remind me what time it is in an hour", "Quelle heure", ""] {
+            assert_eq!(asks_for_clock(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn local_time_and_date_replies_are_deterministic() {
+        use crate::i18n::Language::{En, Fr};
+        let at = |h, m| chrono::NaiveDate::from_ymd_opt(2024, 6, 1).unwrap().and_hms_opt(h, m, 0).unwrap();
+        assert_eq!(clock_reply(true, at(14, 5), Fr), "Il est 14 h 05.");
+        assert_eq!(clock_reply(true, at(0, 0), Fr), "Il est 0 h.");
+        assert_eq!(clock_reply(true, at(14, 5), En), "It's 2:05 PM.");
+        assert_eq!(clock_reply(true, at(0, 0), En), "It's 12 AM.");
+        assert_eq!(clock_reply(true, at(12, 30), En), "It's 12:30 PM.");
+        assert_eq!(clock_reply(false, at(9, 0), Fr), "Nous sommes le samedi 1er juin 2024.");
+        assert_eq!(clock_reply(false, at(9, 0), En), "Today is Saturday, June 1, 2024.");
+        let later = chrono::NaiveDate::from_ymd_opt(2025, 8, 18).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(clock_reply(false, later, Fr), "Nous sommes le lundi 18 août 2025.");
     }
 }

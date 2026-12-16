@@ -34,7 +34,7 @@ fn event_name(s: &str) -> &str {
         "app_start" | "app_ready" | "app_exit" | "agent_ready" | "agent_error" | "voice_error" | "mcp_error"
         | "stt_load" | "stt_error" | "reload_error" | "stt_end" | "inject" | "ptt_down" | "ptt_up" | "dictation_down"
         | "dictation" | "confirm_answer" | "barge_in" | "escape_stop" | "audio_stop" | "notification_interrompue" | "orch_stop"
-        | "llm_request" | "llm_first_token" | "llm_first_clause" | "llm_end" | "llm_retry" | "llm_error"
+        | "llm_request" | "llm_first_token" | "llm_first_clause" | "llm_reply" | "llm_end" | "llm_retry" | "llm_error"
         | "tool_start" | "tool_exec" | "repeat_guard" | "loop_stopped" | "forced_response" | "narration_killed"
         | "hands_free" | "microphone" | "turn_done" | "subagent_start" | "subagent_end" | "subagent_tool"
         | "subagent_compact" | "subagent_recovery" => s,
@@ -368,6 +368,24 @@ mod tests {
         assert_eq!(rows[4]["code"], "hf_audio_gap");
         assert_eq!(rows[4]["ms"], 480);
         assert_eq!(rows[5]["code"], "unknown");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_pass_metrics_are_closed() {
+        let dir = std::env::temp_dir().join(format!("albert-lat-reply-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        let path = dir.join("latency.jsonl");
+        let log = LatencyLog::new(&path).unwrap();
+        log.event("llm_reply", json!({"ms":12, "tool_count":2, "prompt_tokens":300, "text":"private-marker",
+            "name":"private-marker", "args":{"path":"private-marker"}}));
+        log.event("llm_reply", json!({"ms":5, "tool_count":0, "prompt_tokens":null}));
+        drop(log);
+        let r = rows(&path);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("private-marker"));
+        assert_eq!((r[0]["event"].as_str(), r[0]["ms"].as_u64(), r[0]["tool_count"].as_u64(), r[0]["prompt_tokens"].as_u64()),
+            (Some("llm_reply"), Some(12), Some(2), Some(300)));
+        assert_eq!(r[0].as_object().unwrap().len(), 6);
+        assert!(r[1].get("prompt_tokens").is_none() && r[1]["tool_count"] == 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
