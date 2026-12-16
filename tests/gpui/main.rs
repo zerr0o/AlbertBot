@@ -360,16 +360,20 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
 
 fn main() {
     for lang in [Language::Fr, Language::En] {
-        let mut test = TestAppContext::single();
-        test.update(|cx| { gpui_component::init(cx); apply_theme(cx); });
-        let clicks = exercise(&mut test, lang);
+        // Les traces de rendu sont communes au thread. Isoler les fenêtres et leurs minuteries.
+        let probe = || {
+            let mut test = TestAppContext::single();
+            test.update(|cx| { gpui_component::init(cx); apply_theme(cx); });
+            test
+        };
+        let clicks = exercise(&mut probe(), lang);
         assert_eq!(clicks, 256);
-        messages(&mut test);
-        hud::check(&mut test);
-        let activity = activity::check(&mut test);
-        let methods = skills::check(&mut test);
-        let watches = watches::check(&mut test);
-        let hands_free = hands_free::check(&mut test);
+        messages(&mut probe());
+        hud::check(&mut probe());
+        let activity = activity::check(&mut probe());
+        let methods = skills::check(&mut probe());
+        let watches = watches::check(&mut probe());
+        let hands_free = hands_free::check(&mut probe());
         println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits OK");
     }
 }

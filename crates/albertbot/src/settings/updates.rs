@@ -186,8 +186,8 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         Check::Failed((fr, en)) => (RED, tr(fr, en).to_string()),
     };
     let found = match &s.updates { Check::Found(u) => Some(u.url()), _ => None };
-    ui::section(
-        tr("Mises à jour", "Updates"),
+    let panel = ui::section(
+        tr("Vérification", "Check for updates"),
         Some(tr(
             "Vérification à la demande sur GitHub Releases (zerr0o/AlbertBot). Rien n'est téléchargé ni installé automatiquement.",
             "On-demand check of GitHub Releases (zerr0o/AlbertBot). Nothing is downloaded or installed automatically.",
@@ -216,7 +216,10 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 "Installation manuelle : quittez AlbertBot, téléchargez l'archive depuis cette page officielle, puis remplacez albertbot.exe et espeak-ng-data dans le dossier actuel. Gardez albertbot.toml et les dossiers models, skills, logs et travail : ils forment votre profil. Les clés API restent dans le gestionnaire d'identifiants Windows.",
                 "Manual install: quit AlbertBot, download the archive from this official page, then replace albertbot.exe and espeak-ng-data in the current folder. Keep albertbot.toml and the models, skills, logs and travail folders: they are your profile. API keys stay in Windows Credential Manager.",
             )))
-    })
+    });
+    div()
+        .child(ui::page_title(tr("Mises à jour", "Updates"), "GitHub Releases · zerr0o/AlbertBot"))
+        .child(panel)
 }
 
 #[cfg(test)]

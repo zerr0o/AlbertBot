@@ -84,6 +84,8 @@ impl Render for Settings {
 
 type Texts = Vec<(String, Bounds<Pixels>)>;
 fn observe(cx: &mut VisualTestContext, view: &Entity<Settings>) -> (Vec<(f32, f32, char)>, Texts) {
+    // Terminer les rendus du clic ou du redimensionnement précédent avant la mesure.
+    cx.run_until_parked();
     begin_frame();
     Window::test_text(true);
     view.update_in(cx, |_, _, cx| cx.notify());

@@ -255,7 +255,14 @@ impl Session {
         let wake = self.phase == Phase::Wake;
         let kind = if wake { Kind::Wake } else if self.follow_up { Kind::Reply } else { Kind::Request };
         match self.utterance.feed(&self.samples, d.native_rate, kind) {
-            Segment::Waiting if !wake && !self.utterance.active() && now.duration_since(started) >= START_LIMIT => self.reset(d, now, "hf_timeout"),
+            Segment::Waiting if !wake && !self.utterance.active() && now.duration_since(started) >= START_LIMIT => {
+                // Désarmer et rétablir la sortie avant le bip, sans simuler une transcription.
+                d.audio_state.lock().expect("audio").hands_free = None;
+                self.mute = Default::default();
+                self.listening = None;
+                if config::get().audio.cues { d.voice.cue(false); }
+                self.reset(d, now, "hf_timeout")
+            }
             Segment::Waiting => {
                 if !wake && self.decoding.is_none() {
                     if self.utterance.active() {
@@ -675,6 +682,37 @@ mod tests {
             assert_eq!(s.tick(&d, later), Action::Reset);
             let log = std::fs::read_to_string(d.lat.path()).unwrap();
             assert!(log.contains("hf_audio_gap") && log.contains("hf_overflow"));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn silent_request_and_follow_up_end_with_one_optional_cue() {
+        Deps::simulated(async |d, queue, _| {
+            for cues in [true, false] {
+                let mut cfg = (*config::get()).clone();
+                cfg.audio.cues = cues;
+                cfg.dictation.mute_output = false;
+                config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                    for follow in [false, true] {
+                        let start = Instant::now();
+                        let mut s = if follow { Session::new(&d.hud, start, true) } else { awake(&d, start) };
+                        s.shown.store(true, Ordering::Release);
+                        assert_eq!(s.tick(&d, start), Action::Wait);
+                        queue.lock().unwrap().render(&mut [0.; 5000], 1);
+                        if cues { assert_eq!(s.tick(&d, start), Action::Wait); }
+                        for i in 1..100 {
+                            mic(&d, 0.);
+                            assert_eq!(s.tick(&d, start + Duration::from_millis(50*i)), Action::Wait);
+                        }
+                        mic(&d, 0.);
+                        assert_eq!(s.tick(&d, start + START_LIMIT), Action::Reset);
+                        assert!(d.audio_state.lock().unwrap().hands_free.is_none());
+                        let mut q = queue.lock().unwrap();
+                        assert_eq!(q.chunks.len(), usize::from(cues));
+                        q.render(&mut [0.; 5000], 1);
+                    }
+                });
+            }
         }).await;
     }
 

@@ -1,4 +1,4 @@
-//! Page « Activité » : réglages des missions (modèle et limites), puis missions
+//! Page « Sous-agent » : réglages des missions (modèle et limites), puis missions
 //! de fond paginées (suivi, arrêt, reprise, décisions, bilan) et processus de
 //! fond en lecture seule.
 use super::model::{effort_text, EFFORTS};
@@ -135,7 +135,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     }));
     let a = &s.subagents;
     div()
-        .child(ui::page_title(tr("Activité", "Activity"), tr("Réglages · missions · décisions", "Settings · missions · decisions")))
+        .child(ui::page_title(tr("Sous-agent", "Subagent"), tr("Réglages · missions · décisions", "Settings · missions · decisions")))
         .child(ui::help(tr(
             "Les tâches longues tournent en missions de fond. Suivez, arrêtez ou reprenez-les ici : le bilan est le même qu'à la voix. Mêmes outils et autorisations que l'agent principal (PowerShell, MCP, dossiers), sauf Computer Use. Journal accessible si l’historique est activé.",
             "Long tasks run as background missions. Follow, stop or resume them here: the report is the same as by voice. Same tools and permissions as the main agent (PowerShell, MCP, folders), except Computer Use. The journal is available if history is on.",

@@ -42,13 +42,14 @@ enum Page {
     Skills,
     Behavior,
     Journal,
+    Updates,
 }
 
-const PAGES: [(Page, &str, &str); 12] = [
+const PAGES: [(Page, &str, &str); 13] = [
     (Page::Install, "Installation", "Installation"),
     (Page::Transcription, "Transcription", "Transcription"),
     (Page::Model, "Modèle", "Model"),
-    (Page::Subagents, "Activité", "Activity"),
+    (Page::Subagents, "Sous-agent", "Subagent"),
     (Page::Voice, "Voix", "Voice"),
     (Page::Notifications, "Notifications", "Notifications"),
     (Page::Keys, "Touches", "Shortcuts"),
@@ -57,6 +58,7 @@ const PAGES: [(Page, &str, &str); 12] = [
     (Page::Skills, "Skills", "Skills"),
     (Page::Behavior, "Comportement", "Behavior"),
     (Page::Journal, "Journal", "History"),
+    (Page::Updates, "Mises à jour", "Updates"),
 ];
 
 pub struct Settings {
@@ -514,6 +516,7 @@ impl Render for Settings {
             Page::Skills => skills::render(self, cx),
             Page::Behavior => pages::render_behavior(self, cx),
             Page::Journal => journal::render(self, cx),
+            Page::Updates => updates::render(self, cx),
         };
         div()
             .size_full()
@@ -731,7 +734,7 @@ mod tests {
         let (_, minimum) = window_geometry(display, None);
         let list = minimum.height - px(67. + 140.);
         assert!(list >= px(3. * ROW_H + 4.));
-        assert_eq!(PAGES.len(), 12);
+        assert_eq!(PAGES.len(), 13);
         assert!(list < px(PAGES.len() as f32 * ROW_H)); // défilement nécessaire
     }
     #[test]

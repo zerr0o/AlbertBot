@@ -714,14 +714,14 @@ fn resume(sub: Arc<Sub>, message: &str, registry: Arc<Registry>) -> Result<Strin
     Ok(crate::tr_fmt!("Mission {} reprise. Vérification en cours.", "Mission {} resumed. Verification in progress.", sub.id))
 }
 
-/// Une même demande depuis le bandeau, la page Activité et le champ de texte.
+/// Une même demande depuis le bandeau, la page Sous-agent et le champ de texte.
 pub(crate) fn requested_mission(text: &str) -> Option<String> {
     recovery::request(text, language())
 }
 
 fn choose(list: &[Info], id: &str) -> Result<String> {
     let mut candidates = list.iter().filter(|s| s.resumable && (id.is_empty() || s.id == id));
-    let first = candidates.next().context(tr("Aucune mission à reprendre. Consulte Activité.", "No mission to resume. Check Activity."))?;
+    let first = candidates.next().context(tr("Aucune mission à reprendre. Consulte Sous-agent.", "No mission to resume. Check Subagent."))?;
     if candidates.next().is_some() {
         let example = &first.id;
         bail!(crate::tr_fmt!("Précise la mission, par exemple : termine et vérifie {example}.",
