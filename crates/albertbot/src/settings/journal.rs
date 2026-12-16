@@ -223,8 +223,8 @@ fn privacy(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 cx.notify();
             }))))
         .when(keep, |section| section.child(ui::setting_row(tr("Conserver les captures", "Keep screenshots"), tr(
-            "Désactivé par défaut. Les images peuvent contenir des données privées. Les exports configurés dans Comportement ne sont ni limités ni effacés ici.",
-            "Off by default. Images may contain private data. Exports configured under Behavior are not limited or cleared here."),
+            "Activé par défaut. Les images peuvent contenir des données privées. Désactivez puis appliquez pour ne plus en conserver. Les exports configurés dans Comportement ne sont ni limités ni effacés ici.",
+            "On by default. Images may contain private data. Turn off and apply to stop keeping them. Exports configured under Behavior are not limited or cleared here."),
             ui::toggle("keep-images", s.cfg.agent.keep_images, false, cx.listener(|s, on: &bool, _, cx| {
                 s.cfg.agent.keep_images = *on;
                 s.journal.confirm = None;

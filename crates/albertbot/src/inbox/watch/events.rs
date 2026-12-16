@@ -204,7 +204,7 @@ fn publish(q: &mut Queue, before: &Watch, sample: Option<Sample>, t: i64, store:
         }
     }
     next.watches[index] = w;
-    if !commit(q, next, store) { crate::note!("[notifications] surveillance : sauvegarde différée"); }
+    if !commit(q, next, store) { crate::note!(WatchSave); }
 }
 
 // L’instantané est pris et vérifié sous verrou. Aucune attente réseau sous verrou.

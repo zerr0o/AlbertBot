@@ -280,7 +280,7 @@ fn publish(q: &mut Queue, previous: &[Watch], observed: Vec<Watch>, t: i64, stor
         }
     }
     next.watches = observed;
-    if !commit(q, next, store) { crate::note!("[notifications] surveillance : sauvegarde différée"); }
+    if !commit(q, next, store) { crate::note!(WatchSave); }
 }
 
 fn poll() {

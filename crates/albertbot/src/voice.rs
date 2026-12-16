@@ -377,10 +377,10 @@ impl Api {
                     let mut cancel = current.clone();
                     tokio::select! {
                         result = stream => {
-                            if let Err(why) = result {
+                            if result.is_err() {
                                 if generation == *current.borrow() {
                                     error.store(true, Ordering::Release);
-                                    crate::note!("[voix] service de synthèse : {why}");
+                                    crate::note!(TtsService);
                                 }
                             }
                         }

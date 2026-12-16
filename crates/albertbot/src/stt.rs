@@ -95,13 +95,13 @@ impl Engine {
                     let avg_logprob = (!logprobs.is_empty()).then(|| logprobs.iter().sum::<f32>() / logprobs.len() as f32);
                     if !is_speech_segment(no_speech, avg_logprob) {
                         if live.is_none() {
-                            crate::note!("[transcription] segment écarté (non-parole {no_speech:.2}, confiance {avg_logprob:?})");
+                            crate::note!(SttNonSpeech);
                         }
                         continue;
                     }
                     let kept = drop_credit_sentences(&piece);
                     if live.is_none() && kept.trim() != piece.trim() {
-                        crate::note!("[transcription] générique parasite écarté");
+                        crate::note!(SttCredits);
                     }
                     text.push_str(&kept);
                     text.push(' ');

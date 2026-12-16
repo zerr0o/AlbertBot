@@ -152,7 +152,7 @@ pub async fn monitor() {
         timer.tick().await;
         // Aucun appel au modèle, au réseau, à la voix ou aux outils du bureau.
         if !matches!(tokio::task::spawn_blocking(|| shared().refresh()).await, Ok(Ok(()))) {
-            crate::note!("[process] journal indisponible");
+            crate::note!(ProcessLog);
         }
     }
 }

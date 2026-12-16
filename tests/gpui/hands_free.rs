@@ -71,7 +71,7 @@ pub fn check(test: &mut TestAppContext) -> usize {
                 for word in ["« Albert »", tr("bip d'appui", "press beep"), tr("Sons d'appui", "Press sounds"), tr("une seule demande", "one request"),
                     tr("0,5 s de silence", "0.5 s of silence"), tr("sous 5 s", "within 5 s"), tr("veille", "standby"), tr("Touche de parole", "Talk key"),
                     "« Annule »", tr("droits de l'agent", "agent's rights"), tr("Toute voix audible", "Any audible voice"),
-                    tr("Reconnaissance locale", "Local recognition"), tr("Désactivé par défaut", "Off by default"),
+                    tr("Reconnaissance locale", "Local recognition"), tr("Activé par défaut", "On by default"),
                     tr("Échap annule sans couper la veille", "Esc cancels without turning off standby"),
                     "« Suspends l’écoute »", tr("Appliquer", "Apply"), tr("touche", "key")] {
                     assert!(about.contains(word), "help lacks {word:?}");

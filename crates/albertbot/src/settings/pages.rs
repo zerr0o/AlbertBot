@@ -154,8 +154,8 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::setting_row(
             tr("Confirmation hors des dossiers autorisés", "Confirm outside allowed folders"),
             tr(
-                "Activé : chaque opération de fichier hors de ces dossiers exige un oui. Un refus arrête la demande. Désactivé : ces outils accèdent à tous vos dossiers sans demander.",
-                "On: each file operation outside these folders requires a yes. A refusal stops the request. Off: file tools can access all your folders without asking.",
+                "Désactivé par défaut : les outils de fichiers accèdent à tous vos dossiers sans demander. Activez puis appliquez pour qu’une opération hors de ces dossiers exige un oui. Un refus arrête la demande.",
+                "Off by default: file tools can access all your folders without asking. Turn on and apply so each operation outside these folders requires a yes. A refusal stops the request.",
             ),
             ui::toggle("ask-outside", s.cfg.files.ask_outside, false, cx.listener(
                 |this, checked: &bool, _, cx| {
@@ -225,8 +225,8 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::setting_row(
             tr("Contrôle du PC", "Computer use"),
             tr(
-                "Après Appliquer, seul l’agent principal peut lister et activer les fenêtres, voir l’écran, cliquer et taper sans confirmation. « Regarde ça » envoie la sélection au modèle ; « Regarde cette fenêtre » envoie une image de la zone active. Le bandeau indique la destination. Échap arrête la demande. Désactivez puis appliquez pour retirer l’accès.",
-                "After Apply, only the main agent can list and focus windows, see the screen, click and type without confirmation. “Look at this” sends the selection to the model. “Look at this window” sends an image of the active window. The overlay shows the destination. Esc stops the request. Turn off and apply to revoke access.",
+                "Activé par défaut, à la demande seulement : seul l’agent principal peut lister et activer les fenêtres, voir l’écran, cliquer et taper sans confirmation. « Regarde ça » envoie la sélection au modèle ; « Regarde cette fenêtre » envoie une image de la zone active. Le bandeau indique la destination. Échap arrête la demande. Désactivez puis appliquez pour retirer l’accès.",
+                "On by default, on request only: only the main agent can list and focus windows, see the screen, click and type without confirmation. “Look at this” sends the selection to the model. “Look at this window” sends an image of the active window. The overlay shows the destination. Esc stops the request. Turn off and apply to revoke access.",
             ),
             ui::toggle("computer-use", s.cfg.agent.computer_use, false, cx.listener(
                 |this, checked: &bool, _, cx| {

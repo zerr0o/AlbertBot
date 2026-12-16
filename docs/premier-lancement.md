@@ -58,9 +58,9 @@ Noter date, version Windows, empreinte du paquet, environnement (sans/avec NVIDI
 
 ## Contrôle du PC et notifications / Computer use and notifications
 
-**FR.** Dans **Comportement**, le contrôle du PC est désactivé sur une copie neuve et après migration de l’ancien réglage avec confirmations. Une fois activé et appliqué, il autorise les opérations du bureau sans accord par action, uniquement pour l’agent principal. Le modèle peut voir l’écran. Désactivez puis appliquez pour le révoquer. Les notifications locales sont actives par défaut, pas l’agenda. Voir les [contrôles A4](essai-nvidia.md) en environnement jetable.
+**FR.** Sur un profil neuf, le contrôle du PC est actif pour l’agent principal, sans accord par action. L’ancienne clé avec confirmations ne l’active pas lors d’une mise à niveau. Le modèle peut voir l’écran. Désactivez puis appliquez pour le révoquer. Le profil neuf active les notifications et l’agenda (serveur MCP autorisé requis), les sons nocturnes, les captures du journal et le mains libres en français. Il ne demande pas d’accord hors des dossiers autorisés. Vérifiez ces choix avant utilisation. Voir les [contrôles A4](essai-nvidia.md) en environnement jetable.
 
-**EN.** In **Behavior**, computer use is off on new installs and after migration from the old setting with prompts. Once turned on and applied, only the main agent can use desktop tools without per-action approval. The model can see the screen. Turn it off and apply to revoke access. Local notifications are on by default, calendar checks are off. See the [A4 checks](essai-nvidia.md) in a disposable environment.
+**EN.** New profiles enable computer use for the main agent without per-action approval. The old setting with prompts does not enable it on upgrade. The model can see the screen. Turn it off and apply to revoke access. New profiles enable notifications, calendar checks (an authorized MCP server is required), night sounds, screenshot history and French hands-free mode. Access outside listed folders does not require confirmation. Review these settings before use. See the [A4 checks](essai-nvidia.md) in a disposable environment.
 
 ## Confirmation sur poste d’essai / Confirmation on a test PC
 

@@ -182,7 +182,7 @@ fn saved(sub: &Sub) -> bool {
 
 fn record(sub: &Sub, line: Value) {
     if record_at(sub, line, &dir(), keep()).is_err() {
-        crate::note!("[mission] journal indisponible");
+        crate::note!(MissionLog);
     }
 }
 

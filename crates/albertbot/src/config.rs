@@ -95,7 +95,7 @@ pub struct Notifications {
     /// Bip discret à l'arrivée d'une notification, joué localement.
     pub sound: bool,
     /// Bip aussi de 22 h à 8 h (jamais de voix, jamais en mode Ne pas
-    /// déranger). Désactivé par défaut ; absent des anciens fichiers.
+    /// déranger). Désactivé si absent d’un ancien fichier.
     pub night_sound: bool,
 }
 
@@ -224,7 +224,7 @@ pub struct Agent {
     /// Conservation locale (conversation, tours, missions), active par défaut et
     /// si la clé manque ; `false` explicite respecté. Jamais de texte brut dans les mesures.
     pub keep_history: bool,
-    /// Désactivé par défaut. Nécessite aussi keep_history. Inclut les exports de diagnostic explicitement configurés.
+    /// Désactivé si absent d’un ancien fichier. Nécessite aussi keep_history. Inclut les exports de diagnostic explicitement configurés.
     pub keep_images: bool,
     /// Dossier où sauver chaque capture (diagnostic) ; vide = désactivé.
     pub dump_frames: String,
@@ -233,7 +233,7 @@ pub struct Agent {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Audio {
-    /// Activation volontaire, en français seulement. Ne vaut jamais réponse à une confirmation.
+    /// En français seulement. Ne vaut jamais réponse à une confirmation.
     #[serde(rename = "hands_free_opt_in")]
     pub hands_free: bool,
     pub preroll_s: f64,
@@ -420,10 +420,10 @@ pub(crate) fn save_language(path: &Path, lang: Language, new_profile: bool) -> a
     }
     let mut text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        // Une disparition ne doit pas transformer un profil existant en un
-        // TOML réduit à la langue, y compris si on vient de rouvrir les réglages.
+        // Au premier choix de langue, garder les interrupteurs du profil neuf.
+        // Ne pas recréer un ancien profil disparu à partir de la fenêtre.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && new_profile && !path.is_symlink()
-            && *get() == fallback() => String::new(),
+            && *get() == new_installation() => NEW_PROFILE.to_owned(),
         Err(e) => return Err(e.into()),
     };
     // Ne jamais réécrire un fichier invalide ni reproduire son contenu dans l'erreur.
@@ -451,6 +451,26 @@ pub fn language() -> Language {
     CFG.read().expect("config").as_ref().map_or(Language::default(), |cfg| cfg.language)
 }
 
+/// Profil neuf uniquement. Serde garde les valeurs de compatibilité pour
+/// les anciens fichiers, même vides : aucune permission ajoutée à la migration.
+const NEW_PROFILE: &str = r#"[audio]
+hands_free_opt_in = true
+[agent]
+computer_use_enabled = true
+keep_images = true
+[files]
+ask_outside = false
+[voice]
+natural_phrasing = true
+[notifications]
+agenda_opt_in = true
+night_sound = true
+"#;
+
+fn new_installation() -> Config {
+    Config::parse(NEW_PROFILE).expect("configuration initiale")
+}
+
 /// Premier lancement si le fichier n'existe pas. Une erreur laisse l'ancienne configuration intacte.
 pub fn init() -> anyhow::Result<bool> {
     let (cfg, first_run) = startup_settings(&path())?;
@@ -463,7 +483,7 @@ fn startup_settings(path: &Path) -> anyhow::Result<(Config, bool)> {
         "{e}\n\n{}\nCorrigez ou restaurez ce fichier puis réessayez.\nRepair or restore this file, then retry.", path.display()
     ))?;
     let first_run = cfg.is_none();
-    let cfg = cfg.unwrap_or_else(|| Config::parse("").expect("config par défaut"));
+    let cfg = cfg.unwrap_or_else(new_installation);
     crate::storage::check_writable(path).map_err(|_| anyhow::anyhow!(
         "{}\n\nÉcriture impossible. Fermez les éditeurs qui utilisent ce fichier. Vérifiez les droits, l’espace libre et le mode lecture seule. Déplacez au besoin le dossier AlbertBot dans Documents.\nCannot save settings. Close any editors using this file. Check permissions, free space and read-only flags. If needed, move the AlbertBot folder to Documents.", path.display()
     ))?;
@@ -546,12 +566,17 @@ mod tests {
     fn switching_language_preserves_other_settings_and_refuses_invalid_files() {
         let path = std::env::temp_dir().join(format!("albert-lang-{}-{}.toml", std::process::id(), chrono::Utc::now().timestamp_micros()));
         assert_eq!(Config::parse("").unwrap().language, Language::Fr);
-        save_language(&path, Language::En, true).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(save_language(&path, Language::Fr, false).is_err());
-        assert!(!path.exists());
-        save_language(&path, Language::En, true).unwrap();
-        assert_eq!(Config::load(&path).unwrap().unwrap().language, Language::En);
+        let (initial, first) = startup_settings(&path).unwrap();
+        assert!(first);
+        TEST_CONFIG.sync_scope(initial.clone().into(), || {
+            save_language(&path, Language::En, true).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(save_language(&path, Language::Fr, false).is_err());
+            assert!(!path.exists());
+            save_language(&path, Language::En, true).unwrap();
+        });
+        let (saved, first) = startup_settings(&path).unwrap();
+        assert!(!first && saved.language == Language::En && saved.same_protected_settings(&initial));
         let other = "# notes\r\n[custom]\r\nlanguage = 'es'\r\n";
         let original = format!("language = 'fr' # préférence\r\n{other}");
         std::fs::write(&path, &original).unwrap();
@@ -681,6 +706,26 @@ mod tests {
         fs::write(&path, "language = 'en'").unwrap();
         assert_eq!(Config::load(&path).unwrap().unwrap().language, Language::En);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_installation_uses_all_sixteen_switches_without_migrating_older_profiles() {
+        let c = new_installation();
+        let n = &c.notifications;
+        assert!(c.audio.hands_free && c.audio.cues && c.dictation.mute_output);
+        assert!(c.agent.computer_use && c.agent.keep_history && c.agent.keep_images);
+        assert!(!c.files.ask_outside && !c.files.ask_powershell && c.voice.natural_phrasing);
+        assert!(n.enabled && n.missions && n.agenda && n.sound && n.night_sound);
+        assert!(!n.rain && !n.unreal);
+        assert!(c.files.allowed_dirs.is_empty() && c.mcp.is_empty());
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()).unwrap(), c);
+
+        for text in ["", "language = 'en'", "[agent]\ncomputer_use = true\n[notifications]\nagenda = true"] {
+            let old = Config::parse(text).unwrap();
+            assert!(!old.audio.hands_free && !old.agent.computer_use && !old.agent.keep_images);
+            assert!(old.files.ask_outside && !old.voice.natural_phrasing);
+            assert!(!old.notifications.night_sound && !old.notifications.agenda);
+        }
     }
 
     #[test]

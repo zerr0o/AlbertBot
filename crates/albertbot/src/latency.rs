@@ -1,6 +1,6 @@
 //! Journal de latence JSONL (une ligne par événement, horodatage monotone + epoch).
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,13 +38,106 @@ fn event_name(s: &str) -> &str {
         | "tool_start" | "tool_exec" | "repeat_guard" | "loop_stopped" | "forced_response" | "narration_killed"
         | "hands_free" | "microphone" | "turn_done" | "subagent_start" | "subagent_end" | "subagent_tool"
         | "subagent_compact" | "subagent_recovery" => s,
-        _ => "note",
+        _ => "unknown",
+    }
+}
+
+/// Raisons fixes des entrées `note`, liste fermée : aucun texte, chemin,
+/// erreur ou identifiant variable ne peut y entrer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Note {
+    AgendaRetry, AgendaRefreshed, InboxSave, ReminderScheduled, ReminderExists, MissionPending,
+    NoticeShown, NoticeRefused, ChimeDeferred, WatchSave, HudHandle, HudPassive,
+    HudHwnd, TrayAdd, TrayBalloon, TrayRecreated, TrayMenu, TrayMenuItem,
+    TrayModule, TrayClass, TrayWindow, OverlayBorder, Keyblock, ModelInstalled,
+    ModelFailed, MissionLog, ProcessLog, TtsService, TtsFailed, SttNonSpeech,
+    SttCredits,
+}
+
+impl Note {
+    fn code(self) -> &'static str {
+        match self {
+            Note::AgendaRetry => "agenda_retry", Note::AgendaRefreshed => "agenda_refreshed", Note::InboxSave => "inbox_save",
+            Note::ReminderScheduled => "reminder_scheduled", Note::ReminderExists => "reminder_exists", Note::MissionPending => "mission_pending",
+            Note::NoticeShown => "notice_shown", Note::NoticeRefused => "notice_refused", Note::ChimeDeferred => "chime_deferred",
+            Note::WatchSave => "watch_save", Note::HudHandle => "hud_handle", Note::HudPassive => "hud_passive",
+            Note::HudHwnd => "hud_hwnd", Note::TrayAdd => "tray_add", Note::TrayBalloon => "tray_balloon",
+            Note::TrayRecreated => "tray_recreated", Note::TrayMenu => "tray_menu", Note::TrayMenuItem => "tray_menu_item",
+            Note::TrayModule => "tray_module", Note::TrayClass => "tray_class", Note::TrayWindow => "tray_window",
+            Note::OverlayBorder => "overlay_border", Note::Keyblock => "keyblock_refused", Note::ModelInstalled => "model_installed",
+            Note::ModelFailed => "model_failed", Note::MissionLog => "mission_log", Note::ProcessLog => "process_log",
+            Note::TtsService => "tts_service", Note::TtsFailed => "tts_failed", Note::SttNonSpeech => "stt_non_speech",
+            Note::SttCredits => "stt_credits",
+        }
+    }
+
+    /// Rejets locaux de fond : jamais écrits un par un, pour ne pas dater la parole.
+    fn quiet(self) -> bool {
+        matches!(self, Note::SttNonSpeech | Note::SttCredits)
+    }
+}
+
+/// Fenêtre fixe de regroupement des notes répétées, comptée depuis le démarrage.
+const WINDOW_MS: i64 = 10 * 60 * 1000;
+
+/// (t_rel_ms, epoch_ms) pris sous le verrou du fichier : l'ordre des lignes suit l'heure.
+type Stamp = (i64, i64);
+
+struct Writer {
+    file: std::fs::File,
+    window: i64,
+    /// Une case par raison déjà vue dans la fenêtre : borné par la taille de `Note`.
+    /// Le compte porte sur les occurrences non écrites une par une.
+    notes: Vec<(Note, u32)>,
+}
+
+impl Writer {
+    fn line(&mut self, (t_rel, epoch): Stamp, event: &str, fields: Map<String, Value>) {
+        use std::io::Write;
+        let mut line = Map::from_iter([
+            ("event".to_owned(), json!(event)), ("t_rel_ms".to_owned(), json!(t_rel)), ("epoch_ms".to_owned(), json!(epoch)),
+        ]);
+        line.extend(fields);
+        let _ = writeln!(self.file, "{}", Value::Object(line));
+    }
+
+    /// Écrit les comptes de la fenêtre écoulée, datés de sa fin (jamais de l'instant
+    /// d'un rejet). `app_exit` vide les comptes résiduels.
+    fn flush(&mut self, (t_rel, epoch): Stamp, exit: bool) {
+        let window = t_rel / WINDOW_MS;
+        if window == self.window && !exit { return; }
+        let end = if exit { t_rel } else { (self.window + 1) * WINDOW_MS };
+        for (note, count) in std::mem::take(&mut self.notes) {
+            if count > 0 {
+                let fields = Map::from_iter([("code".to_owned(), json!(note.code())), ("count".to_owned(), json!(count))]);
+                self.line((end, epoch - (t_rel - end)), "note", fields);
+            }
+        }
+        self.window = window;
+    }
+
+    fn event(&mut self, now: Stamp, name: &str, fields: Map<String, Value>) {
+        self.flush(now, name == "app_exit");
+        self.line(now, name, fields);
+    }
+
+    /// Première occurrence d'une alerte écrite tout de suite, répétitions comptées.
+    fn note(&mut self, now: Stamp, note: Note) {
+        self.flush(now, false);
+        match self.notes.iter_mut().find(|(n, _)| *n == note) {
+            Some((_, count)) => *count = count.saturating_add(1),
+            None if note.quiet() => self.notes.push((note, 1)),
+            None => {
+                self.notes.push((note, 0));
+                self.line(now, "note", Map::from_iter([("code".to_owned(), json!(note.code()))]));
+            }
+        }
     }
 }
 
 pub struct LatencyLog {
     diagnostics: Mutex<Vec<ModelError>>,
-    file: Mutex<std::fs::File>,
+    file: Mutex<Writer>,
     path: std::path::PathBuf,
     t0: Instant,
 }
@@ -73,7 +166,7 @@ impl LatencyLog {
             let _ = writeln!(file, "{}", json!({"event":"llm_error_previous", "epoch_ms":entry.epoch_ms, "diagnostic":entry}));
         }
         Ok(Self {
-            file: Mutex::new(file),
+            file: Mutex::new(Writer { file, window: 0, notes: Vec::new() }),
             diagnostics: Mutex::new(diagnostics),
             path,
             t0: Instant::now(),
@@ -99,14 +192,15 @@ impl LatencyLog {
     pub(crate) fn clear(&self) -> Result<()> {
         use std::io::Seek;
         let mut entries = self.diagnostics.lock().expect("diagnostics");
-        let mut file = self.file.lock().expect("latency");
+        let mut writer = self.file.lock().expect("latency");
         crate::storage::check_erase_path(&self.path)?;
         let removed = crate::storage::remove_matching(self.path.parent().expect("dossier logs"), |name| {
             name == "model-errors.json" || crate::storage::is_temp_file(name, "model-errors")
         });
         entries.clear();
-        file.set_len(0)?;
-        file.rewind()?;
+        writer.notes.clear();
+        writer.file.set_len(0)?;
+        writer.file.rewind()?;
         removed?;
         Ok(())
     }
@@ -118,16 +212,8 @@ impl LatencyLog {
     /// Écrit un événement JSONL. Échec d'écriture = silencieux (le log ne doit jamais
     /// casser la boucle vocale).
     pub fn event(&self, name: &str, fields: Value) {
-        let epoch_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let mut line = json!({
-            "event": event_name(name),
-            "t_rel_ms": (self.t0.elapsed().as_secs_f64() * 1000.0).round() as i64,
-            "epoch_ms": epoch_ms,
-        });
-        if let (Value::Object(map), Value::Object(extra)) = (&mut line, fields) {
+        let mut map = Map::new();
+        if let Value::Object(extra) = fields {
             for (key, value) in extra {
                 match key.as_str() {
                     "ms" | "queued_ms" | "callback_ms" | "clear_ms" | "iter" | "status" | "estimated_tokens" | "prompt_tokens" | "tokens"
@@ -138,10 +224,25 @@ impl LatencyLog {
                 }
             }
         }
-        if let Ok(mut f) = self.file.lock() {
-            use std::io::Write;
-            let _ = writeln!(f, "{line}");
+        if let Ok(mut writer) = self.file.lock() {
+            let now = self.now();
+            writer.event(now, event_name(name), map);
         }
+    }
+
+    pub fn note(&self, note: Note) {
+        if let Ok(mut writer) = self.file.lock() {
+            let now = self.now();
+            writer.note(now, note);
+        }
+    }
+
+    fn now(&self) -> Stamp {
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        ((self.t0.elapsed().as_secs_f64() * 1000.0).round() as i64, epoch_ms)
     }
 }
 
@@ -152,19 +253,92 @@ pub fn set_global(log: std::sync::Arc<LatencyLog>) {
     let _ = GLOBAL.set(log);
 }
 
-/// Ne jamais sérialiser le message libre, même en mode historique.
-pub fn note_str(_text: std::fmt::Arguments<'_>) {
-    if let Some(log) = GLOBAL.get() { log.event("note", json!({})); }
+pub fn note(note: Note) {
+    if let Some(log) = GLOBAL.get() { log.note(note); }
 }
 
+/// `note!(HudHwnd)` : une raison fixe de `Note`, jamais de message libre.
 #[macro_export]
 macro_rules! note {
-    ($($arg:tt)*) => { $crate::latency::note_str(format_args!($($arg)*)) };
+    ($reason:ident) => { $crate::latency::note($crate::latency::Note::$reason) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn repeated_notes_are_counted_per_window_without_reject_times() {
+        let dir = std::env::temp_dir().join(format!("albert-lat-notes-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        let path = dir.join("latency.jsonl");
+        let log = LatencyLog::new(&path).unwrap();
+        let at = |t: i64| (t, 1_000_000 + t);
+        {
+            let mut w = log.file.lock().unwrap();
+            for t in [1_111, 2_222, 3_333] { w.note(at(t), Note::SttNonSpeech); }
+            w.note(at(4_000), Note::TrayAdd);
+            w.note(at(5_000), Note::TrayAdd);
+            w.note(at(5_500), Note::TrayAdd);
+            w.event(at(6_000), "turn_done", Map::new());
+            w.note(at(WINDOW_MS + 7), Note::SttCredits);
+            w.event(at(3 * WINDOW_MS + 9), "mic_reconnecting", Map::new());
+            w.event(at(3 * WINDOW_MS + 9), "mic_reconnecting", Map::new());
+            w.note(at(3 * WINDOW_MS + 10), Note::TrayAdd);
+            w.note(at(3 * WINDOW_MS + 11), Note::SttNonSpeech);
+            w.note(at(3 * WINDOW_MS + 12), Note::SttNonSpeech);
+            w.event(at(3 * WINDOW_MS + 20), "app_exit", Map::new());
+            w.event(at(3 * WINDOW_MS + 30), "app_exit", Map::new());
+        }
+        let got: Vec<_> = rows(&path).iter().map(|r| (
+            r["event"].as_str().unwrap().to_owned(), r["code"].as_str().map(str::to_owned),
+            r["count"].as_u64(), r["t_rel_ms"].as_i64().unwrap(), r["epoch_ms"].as_i64().unwrap() - 1_000_000,
+        )).collect();
+        let row = |e: &str, c: Option<&str>, n: Option<u64>, t: i64| (e.to_owned(), c.map(str::to_owned), n, t, t);
+        assert_eq!(got, vec![
+            row("note", Some("tray_add"), None, 4_000),
+            row("turn_done", None, None, 6_000),
+            row("note", Some("stt_non_speech"), Some(3), WINDOW_MS),
+            row("note", Some("tray_add"), Some(2), WINDOW_MS),
+            row("note", Some("stt_credits"), Some(1), 2 * WINDOW_MS),
+            row("mic_reconnecting", None, None, 3 * WINDOW_MS + 9),
+            row("mic_reconnecting", None, None, 3 * WINDOW_MS + 9),
+            row("note", Some("tray_add"), None, 3 * WINDOW_MS + 10),
+            row("note", Some("stt_non_speech"), Some(2), 3 * WINDOW_MS + 20),
+            row("app_exit", None, None, 3 * WINDOW_MS + 20),
+            row("app_exit", None, None, 3 * WINDOW_MS + 30),
+        ]);
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn notes_carry_only_fixed_codes_and_erasure_purges_counts() {
+        let dir = std::env::temp_dir().join(format!("albert-lat-note-priv-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        let path = dir.join("latency.jsonl");
+        let log = LatencyLog::new(&path).unwrap();
+        log.event("note", json!({"code":"stt_non_speech", "count":9, "text":"private-marker"}));
+        log.note(Note::ModelFailed);
+        log.note(Note::ModelFailed);
+        log.note(Note::SttNonSpeech);
+        let data = std::fs::read_to_string(&path).unwrap();
+        assert!(!data.contains("private-marker"));
+        let r = rows(&path);
+        assert_eq!(r.len(), 2, "a reject is never written on its own");
+        assert_eq!((r[0]["event"].as_str(), r[0]["code"].as_str(), r[0].get("count")), (Some("unknown"), Some("unknown"), None));
+        assert_eq!((r[1]["event"].as_str(), r[1]["code"].as_str()), (Some("note"), Some("model_failed")));
+        assert_eq!(r[1].as_object().unwrap().len(), 4);
+        log.clear().unwrap();
+        log.event("app_exit", json!({}));
+        let r = rows(&path);
+        assert_eq!(r.len(), 1, "erased counts must not reappear");
+        assert_eq!(r[0]["event"], "app_exit");
+        drop(log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn software_audio_metrics_never_claim_external_measurements() {

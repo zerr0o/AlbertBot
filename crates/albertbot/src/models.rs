@@ -215,10 +215,10 @@ pub fn download(id: &str) {
         match fetch(pack).await {
             Ok(()) => {
                 set(pack.id, State::Installed);
-                crate::note!("[modèles] {} installé", pack.id);
+                crate::note!(ModelInstalled);
             }
             Err(e) => {
-                crate::note!("[modèles] {} : {e:#}", pack.id);
+                crate::note!(ModelFailed);
                 set(pack.id, State::Failed(format!("{e:#}")));
             }
         }

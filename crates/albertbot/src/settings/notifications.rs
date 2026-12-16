@@ -16,7 +16,7 @@ const SHOWN: usize = 8;
 const HOW: [&str; 5] = [
     "AlbertBot ne parle jamais de lui-même. Un appui bref sur la touche agent, ou « lis mes notifications », lit les notifications non lues. Échap interrompt la lecture : ce qui n'a pas été lu reste non lu.",
     "Les notifications locales sont activées par défaut. Les alertes des missions sont groupées. Le bandeau suit les missions en cours même sans notifications.",
-    "L’agenda est désactivé par défaut. Activez-le pour autoriser sa lecture par MCP et recevoir une alerte dix minutes avant chaque rendez-vous.",
+    "L’agenda est activé par défaut : avec un serveur MCP d’agenda autorisé et configuré, alerte dix minutes avant chaque rendez-vous, en lecture seule. Désactivez-le pour couper sa lecture.",
     "« Rappelle-moi dans deux minutes » crée un rappel AlbertBot, sans événement d'agenda. Il exige les notifications activées. Un rendez-vous demandé explicitement passe par l'agenda (MCP).",
     "De 22 h à 8 h, aucun bip, sauf avec « Bip aussi la nuit ». En mode Ne pas déranger, jamais de bip. Jamais de voix automatique : les notifications attendent dans la liste.",
 ];
@@ -24,7 +24,7 @@ const HOW: [&str; 5] = [
 const HOW_EN: [&str; 5] = [
     "AlbertBot never speaks on its own. A short press on the agent key, or \"read my notifications\", reads unread notifications. Esc stops reading: anything not read stays unread.",
     "Local notifications are on by default. Mission alerts are grouped. The overlay tracks active missions even with notifications off.",
-    "Calendar checks are off by default. Turn them on to allow read-only access via MCP and get an alert ten minutes before each appointment.",
+    "Calendar checks are on by default: with an allowed and configured MCP calendar server, you get an alert ten minutes before each appointment, read-only. Turn them off to stop access.",
     "\"Remind me in two minutes\" creates an AlbertBot reminder, with no calendar event. It requires notifications to be on. An explicitly requested appointment goes through the calendar (MCP).",
     "From 10 PM to 8 AM, no beep, unless \"Beep at night too\" is on. In Do Not Disturb mode, never a beep. Never an automatic voice: notifications wait in the list.",
 ];

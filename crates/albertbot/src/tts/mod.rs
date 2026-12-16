@@ -161,9 +161,9 @@ impl Local {
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => {
+                        Err(_) => {
                             if generation == current.load(Ordering::Acquire) { error.store(true, Ordering::Release); }
-                            crate::note!("[voix] synthèse impossible : {e:#}");
+                            crate::note!(TtsFailed);
                         }
                     }
                 }

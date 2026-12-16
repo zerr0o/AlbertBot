@@ -229,8 +229,8 @@ fn hwnd_from_window(window: &Window) -> Option<HWND> {
     let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
     match handle.as_raw() {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut std::ffi::c_void)),
-        other => {
-            crate::note!("[hud] window_handle inattendu : {other:?}");
+        _ => {
+            crate::note!(HudHandle);
             None
         }
     }
@@ -412,7 +412,7 @@ fn disable_hud(hwnd: HWND) {
     // comme après un échec de mise en place d’une question.
     HUD_HWND.store(0, Ordering::Release);
     unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
-    crate::note!("[hud] affichage passif, dimensions ou exclusion des captures indisponibles");
+    crate::note!(HudPassive);
     tray_notice(tr(
         "Bandeau indisponible. Les demandes de confirmation seront refusées. Relancez AlbertBot.",
         "Status overlay unavailable. Approval requests will be denied. Restart AlbertBot.",
@@ -477,7 +477,7 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
             if let Some(hwnd) = hwnd {
                 apply_styles(hwnd);
             } else {
-                crate::note!("[hud] HWND introuvable — styles non appliqués");
+                crate::note!(HudHwnd);
             }
             let mut guard = crate::desktop::overlay::TopmostGuard::new();
             loop {
@@ -618,8 +618,7 @@ fn add_icon(hwnd: HWND) -> bool {
     let nid = add_data(hwnd, icon);
     let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
     if !ok {
-        let err = unsafe { windows::Win32::Foundation::GetLastError() };
-        crate::note!("[hud] Shell_NotifyIconW(NIM_ADD) refusé, code {}", err.0);
+        crate::note!(TrayAdd);
     }
     TRAY_ADDED.store(ok, Ordering::Relaxed);
     ok
@@ -670,7 +669,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 // Explorer a redémarré : l'ancienne icône n'existe plus.
-                crate::note!("[hud] barre des tâches recréée : icône réinscrite");
+                crate::note!(TrayRecreated);
                 add_icon(hwnd);
                 LRESULT(0)
             }
@@ -692,14 +691,14 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 unsafe fn show_tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
-            crate::note!("[hud] CreatePopupMenu a échoué");
+            crate::note!(TrayMenu);
             return;
         };
         let item = |fr, en| HSTRING::from(tr(fr, en));
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &item("Réglages", "Settings"));
         let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH, &item("Reconnecter les serveurs MCP", "Reconnect MCP servers"));
-        if let Err(e) = AppendMenuW(menu, MF_STRING, ID_QUIT, &item("Quitter", "Quit")) {
-            crate::note!("[hud] AppendMenuW a échoué : {e}");
+        if AppendMenuW(menu, MF_STRING, ID_QUIT, &item("Quitter", "Quit")).is_err() {
+            crate::note!(TrayMenuItem);
         }
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
@@ -728,8 +727,8 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 None::<&PCWSTR>,
                 &mut hmodule,
             );
-            if let Err(e) = hm_ok {
-                crate::note!("[hud] GetModuleHandleExW a échoué : {e}");
+            if hm_ok.is_err() {
+                crate::note!(TrayModule);
             }
             let hinstance = windows::Win32::Foundation::HINSTANCE(hmodule.0);
 
@@ -741,7 +740,7 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 ..Default::default()
             };
             if RegisterClassW(&wc) == 0 {
-                crate::note!("[hud] RegisterClassW a échoué");
+                crate::note!(TrayClass);
             }
 
             TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
@@ -760,8 +759,8 @@ pub fn spawn_tray(app_tx: Sender<AppMsg>) {
                 None,
             ) {
                 Ok(h) => h,
-                Err(e) => {
-                    crate::note!("[hud] CreateWindowExW (tray) a échoué : {e}");
+                Err(_) => {
+                    crate::note!(TrayWindow);
                     return;
                 }
             };
@@ -855,12 +854,7 @@ fn tray_notice(label: &str) -> bool {
     if send() {
         return true;
     }
-    let err = unsafe { windows::Win32::Foundation::GetLastError() };
-    crate::note!(
-        "[hud] Shell_NotifyIconW(NIM_MODIFY) refusé, code {}, icône inscrite={}",
-        err.0,
-        TRAY_ADDED.load(Ordering::Relaxed)
-    );
+    crate::note!(TrayBalloon);
     // Cause identifiée seulement : icône absente côté shell (NIM_ADD raté ou
     // Explorer relancé sans diffusion reçue). Une réinscription, un essai.
     add_icon(hwnd) && send()

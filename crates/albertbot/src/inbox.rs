@@ -299,7 +299,7 @@ fn save_to(q: &Queue, path: &std::path::Path) -> bool {
 
 fn save(q: &Queue) -> bool {
     if save_to(q, &path()) { true } else {
-        crate::note!("[notifications] écriture impossible, envoi différé");
+        crate::note!(InboxSave);
         false
     }
 }
@@ -356,7 +356,7 @@ pub(crate) fn set_reminder(args: &serde_json::Value, requested: i64) -> anyhow::
         anyhow::bail!("{}", crate::i18n::tr("écriture impossible, rappel non programmé", "write failed, reminder not scheduled"));
     }
     let local = chrono::DateTime::from_timestamp(due, 0).expect("échéance bornée").with_timezone(&Local);
-    crate::note!("[notifications] rappel local : {} (échéance UTC {due})", if added { "programmé" } else { "déjà programmé" });
+    if added { crate::note!(ReminderScheduled) } else { crate::note!(ReminderExists) }
     Ok(reminder_status(language(), added, q.paused_until > due, &local))
 }
 
@@ -410,7 +410,7 @@ pub(crate) fn mission(id: &str, run: i64, kind: Kind, brief: Brief) {
     let mut q = lock();
     let Some(brief) = q.add_mission(key.clone(), kind, now(), brief) else { return };
     save(&q);
-    crate::note!("[notifications] mission : en attente ({kind:?}, {:?})", brief.notification);
+    crate::note!(MissionPending);
     if brief.notification != Mode::Summarize || brief.summary.is_empty() { return; }
     let Some(client) = q.model.upgrade() else { return };
     drop(q);
@@ -452,7 +452,7 @@ pub fn agenda_sync(known: &[String], complete: bool, due: Vec<(String, i64)>) {
     q.sync(now(), known, complete, due);
     if changed || initial != q.alerts.len() {
         save(&q);
-        crate::note!("[notifications] agenda : échéances actualisées (liste complète : {complete})");
+        crate::note!(AgendaRefreshed);
     }
 }
 
@@ -491,18 +491,6 @@ pub fn configure(full: &config::Config) {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sound { Play, Busy, Quiet, Night, Off }
-
-impl Sound {
-    fn reason(self) -> &'static str {
-        match self {
-            Sound::Play => "groupé",
-            Sound::Busy => "conversation en cours",
-            Sound::Quiet => "Windows silencieux ou état incertain",
-            Sound::Night => "silence nocturne",
-            Sound::Off => "désactivé",
-        }
-    }
-}
 
 fn sound_policy(hour: u32, cfg: &Notifications, busy: bool, windows: bool) -> Sound {
     if !cfg.sound { Sound::Off }
@@ -544,12 +532,10 @@ pub fn tick(busy: bool, discontinuity: bool, voice: &crate::voice::Voice) -> boo
     if deferred || notice.is_some_and(|(_, beep)| beep) {
         voice.notification_chime();
     }
-    if let Some((count, beep)) = notice {
-        let accepted = crate::hud::notify_count(count);
-        let reason = if beep { "en file audio" } else { policy.reason() };
-        crate::note!("[notifications] Windows : accepté={accepted}, bip local : {reason}");
+    if let Some((count, _)) = notice {
+        if crate::hud::notify_count(count) { crate::note!(NoticeShown) } else { crate::note!(NoticeRefused) }
     } else if deferred {
-        crate::note!("[notifications] bip local différé : en file audio");
+        crate::note!(ChimeDeferred);
     }
     revalidate
 }

@@ -352,7 +352,7 @@ where
         }
         if sched.should_read(now) {
             let result = read().await;
-            if result.is_err() { crate::note!("[notifications] agenda indisponible : nouvel essai dans 60 s"); }
+            if result.is_err() { crate::note!(AgendaRetry); }
             if let Some(sync) = sched.on_read(clock(), result) {
                 sink(sync);
             }

@@ -397,8 +397,7 @@ impl Agent {
     ) -> anyhow::Result<Self> {
         let llm = llm::Client::new(cfg)?;
         let (tools, mcp_errors) = Registry::new(cfg, desktop, lat.path()).await;
-        for e in &mcp_errors {
-            crate::note!("[outils] {e}");
+        for _ in &mcp_errors {
             lat.event("mcp_error", json!({}));
         }
         let tools = Arc::new(tools);

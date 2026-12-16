@@ -442,7 +442,7 @@ unsafe fn run(slot: Arc<AtomicU32>) {
                             .collect();
                         match built {
                             Some(all) => windows = all,
-                            None => crate::note!("[overlay] bordure non affichée : exclusion des captures impossible"),
+                            None => crate::note!(OverlayBorder),
                         }
                         built_for = now;
                     }
