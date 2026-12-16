@@ -1,7 +1,7 @@
 //! Vérification volontaire des versions publiées sur GitHub Releases.
-//! Rien ne part sans clic et rien du profil n'est envoyé. AlbertBot ne
-//! télécharge ni ne lance aucun fichier : il ouvre seulement la page officielle
-//! de la version, construite ici à partir d'une étiquette validée.
+//! Le ZIP officiel est préparé uniquement sur clic, avant fermeture.
+mod download;
+mod install;
 use super::ui::{self, c, Kind};
 use super::{tokio, Settings};
 use crate::i18n::tr;
@@ -29,6 +29,7 @@ pub enum Check {
     Running,
     Latest,
     Found(Update),
+    Installing,
     Failed(Failure),
 }
 
@@ -36,6 +37,7 @@ pub enum Check {
 pub struct Update {
     tag: String,
     beta: bool,
+    asset: Option<download::Asset>,
 }
 
 impl Update {
@@ -51,6 +53,8 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: serde_json::Value,
 }
 
 /// SemVer 2.0 sans métadonnées de build : `[v]X.Y.Z[-pré.version]`.
@@ -120,7 +124,7 @@ fn pick(current: &str, releases: &[Release]) -> Result<Option<Update>, Failure> 
         })
         .filter(|(v, ..)| compare(v, &now).is_gt())
         .max_by(|a, b| compare(&a.0, &b.0))
-        .map(|(_, beta, r)| Update { tag: r.tag_name.clone(), beta }))
+        .map(|(_, beta, r)| Update { tag: r.tag_name.clone(), beta, asset: download::asset(&serde_json::json!({"tag_name":r.tag_name,"assets":r.assets}), &r.tag_name) }))
 }
 
 fn decode(body: &[u8]) -> Result<Vec<Release>, Failure> {
@@ -158,7 +162,7 @@ async fn fetch() -> Result<Vec<Release>, Failure> {
 }
 
 fn check(s: &mut Settings, cx: &mut Context<Settings>) {
-    if matches!(s.updates, Check::Running) { return; }
+    if matches!(s.updates, Check::Running | Check::Installing) { return; }
     s.updates = Check::Running;
     let job = tokio().spawn(fetch());
     cx.spawn(async move |this, cx| {
@@ -175,22 +179,56 @@ fn check(s: &mut Settings, cx: &mut Context<Settings>) {
     .detach();
 }
 
+fn can_restart(s: &Settings) -> Result<(), Failure> {
+    if s.dirty() {
+        return Err(("Appliquez vos réglages avant l’installation.", "Apply your settings before installing."));
+    }
+    if crate::subagents::running() != 0 {
+        return Err(("Attendez la fin des missions avant l’installation.", "Wait for missions to finish before installing."));
+    }
+    Ok(())
+}
+
+fn install(s: &mut Settings, cx: &mut Context<Settings>) {
+    let Check::Found(update) = &s.updates else { return };
+    let Some(asset) = update.asset.clone() else { return };
+    if let Err(e) = can_restart(s) {
+        s.updates = Check::Failed(e);
+        cx.notify();
+        return;
+    }
+    s.updates = Check::Installing;
+    cx.notify();
+    let job = tokio().spawn(install::prepare(asset));
+    cx.spawn(async move |this, cx| {
+        let result = job.await.unwrap_or(Err(install::FAILED));
+        let _ = this.update(cx, |s, cx| {
+            match result.and_then(|ready| { can_restart(s)?; ready.commit() }) {
+                Ok(()) => cx.quit(),
+                Err(e) => { s.updates = Check::Failed(e); cx.notify(); }
+            }
+        });
+    }).detach();
+}
+
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let running = matches!(s.updates, Check::Running);
     let (color, word) = match &s.updates {
         Check::Idle => (FAINT, tr("Non vérifié", "Not checked").to_string()),
         Check::Running => (BLUE, tr("Vérification…", "Checking…").to_string()),
+        Check::Installing => (BLUE, tr("Téléchargement et vérification avant redémarrage…", "Downloading and verifying before restart…").to_string()),
         Check::Latest => (GREEN, tr("Aucune version plus récente", "No newer version").to_string()),
         Check::Found(u) if u.beta => (AMBER, crate::tr_fmt!("Préversion disponible : {}", "Pre-release available: {}", u.tag)),
         Check::Found(u) => (AMBER, crate::tr_fmt!("Version disponible : {}", "Version available: {}", u.tag)),
         Check::Failed((fr, en)) => (RED, tr(fr, en).to_string()),
     };
     let found = match &s.updates { Check::Found(u) => Some(u.url()), _ => None };
+    let available = matches!(&s.updates, Check::Found(u) if u.asset.is_some());
     let panel = ui::section(
         tr("Vérification", "Check for updates"),
         Some(tr(
-            "Vérification à la demande sur GitHub Releases (zerr0o/AlbertBot). Rien n'est téléchargé ni installé automatiquement.",
-            "On-demand check of GitHub Releases (zerr0o/AlbertBot). Nothing is downloaded or installed automatically.",
+            "La vérification ne télécharge pas l’archive. Fermez vos tâches avant de choisir Installer et redémarrer.",
+            "Checking does not download the archive. Finish your work before choosing Install and restart.",
         )),
     )
     .child(
@@ -203,13 +241,17 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     cx.notify();
                 })))
             .when_some(found.clone(), |d, url| {
-                d.child(ui::button("update-open", tr("Ouvrir la page de la version", "Open the release page"), Kind::Primary)
+                d.child(ui::button("update-open", tr("Ouvrir la page de la version", "Open the release page"), Kind::Secondary)
                     .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
                         if e.click_count() == 1 { cx.open_url(&url); }
                     })))
             }),
     )
     .child(ui::status(color, word))
+    .when(available, |d| d.child(ui::button("update-install", tr("Installer et redémarrer", "Install and restart"), Kind::Primary)
+        .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+            if e.click_count() == 1 { install(s, cx); }
+        }))))
     .when_some(found, |d, url| {
         d.child(ui::mono(url).text_color(c(MUTED)))
             .child(ui::help(tr(
@@ -227,7 +269,7 @@ mod tests {
     use super::{compare, decode, parse, pick, Ordering, Release, CURRENT, INVALID, MAX_BODY, UNKNOWN};
 
     fn rel(tag: &str, draft: bool, prerelease: bool) -> Release {
-        Release { tag_name: tag.into(), draft, prerelease }
+        Release { tag_name: tag.into(), draft, prerelease, assets: serde_json::Value::Null }
     }
 
     fn tag(current: &str, list: &[Release]) -> Option<String> {
@@ -274,6 +316,15 @@ mod tests {
         assert_eq!(u.url(), "https://github.com/zerr0o/AlbertBot/releases/tag/v1.0.0");
         assert!(!u.beta);
         assert_eq!(pick("dev", &[]), Err(UNKNOWN));
+    }
+
+    #[test]
+    fn matching_zip_enables_install_after_decoding() {
+        let payload = serde_json::json!([{"tag_name":"v1.0.0-beta.6", "draft":false, "prerelease":true,
+            "assets":[{"name":"AlbertBot-v1.0.0-beta.6-Windows-x64.zip", "size":123,
+                "state":"uploaded", "digest":format!("sha256:{}", "ab".repeat(32))}]}]);
+        let list = decode(payload.to_string().as_bytes()).unwrap();
+        assert!(pick("1.0.0-beta.5", &list).unwrap().unwrap().asset.is_some());
     }
 
     #[test]

@@ -238,9 +238,9 @@ Limits:
 
 ### Mises à jour / Updates
 
-**FR.** Dans **Réglages → Mises à jour**, cliquez sur **Vérifier les mises à jour**. Cette vérification volontaire consulte GitHub Releases. Une version stable ignore les préversions. Ouvrez la page officielle proposée, téléchargez l’archive Windows puis quittez AlbertBot depuis la zone de notification. Sauvegardez le profil et remplacez uniquement `albertbot.exe` et `espeak-ng-data`. Aucun téléchargement ni remplacement automatique.
+**FR.** Dans **Réglages → Mises à jour**, cliquez sur **Vérifier les mises à jour**. Une version stable ignore les préversions. Dès la bêta 5, **Installer et redémarrer** télécharge le ZIP Windows officiel, vérifie son SHA-256 fourni par GitHub et prépare les fichiers avant de quitter AlbertBot. Appliquez vos réglages et terminez les missions avant de lancer l’installation. Windows PowerShell et un dossier accessible en écriture sont nécessaires. Pour une installation manuelle, quittez depuis la zone de notification, sauvegardez le profil et remplacez uniquement `albertbot.exe` et `espeak-ng-data`.
 
-**EN.** In **Settings → Updates**, choose **Check for updates** to query GitHub Releases. Stable builds ignore prereleases. Open the official release page, download the Windows archive and quit AlbertBot from the tray. Back up your profile and replace only `albertbot.exe` and `espeak-ng-data`. No automatic download or installation.
+**EN.** In **Settings → Updates**, choose **Check for updates**. Stable builds ignore prereleases. Starting with beta 5, **Install and restart** downloads the official Windows ZIP, checks its SHA-256 against GitHub and prepares files before quitting AlbertBot. Apply settings and finish missions first. Requires Windows PowerShell and a writable folder. To update manually, quit from the tray, back up your profile and replace only `albertbot.exe` and `espeak-ng-data`.
 
 ### Pluie et anciennes sources / Rain and legacy sources
 
