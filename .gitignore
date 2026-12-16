@@ -1,10 +1,25 @@
+# Rust, tests et distributions locales
 target/
-/models/
-
-spikes/audio/fr30_raw/
-models/
-*.wav.tmp
-REPORT.md.bak
-logs/
 /release/
-/albertbot.toml
+models/
+
+# Profils, outils personnels et données de session
+/.prime/
+/skills/
+albertbot.toml
+albertbot.toml.*
+.env
+.env.*
+!.env.example
+logs/
+*.log
+*.wav
+*.wav.tmp
+spikes/audio/fr30_raw/
+
+# Fichiers temporaires Windows et rapports
+/%TEMP%rf.txt
+/NUL
+Thumbs.db
+Desktop.ini
+REPORT.md.bak
