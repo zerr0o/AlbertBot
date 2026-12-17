@@ -122,6 +122,43 @@ fn preprocess(text: &str, lang: Language) -> String {
     format!("<{tag}>{text}</{tag}>")
 }
 
+/// Ralentissement maximal du débit adaptatif (8 %) : modéré, jamais d'accélération.
+const MAX_SLOWDOWN: f32 = 0.08;
+
+/// Débit effectif : vitesse utilisateur (défaut si invalide) un peu ralentie
+/// quand la phrase est dense en heures, prix, nombres ou énumérations. Seule la
+/// durée prédite change : texte, ponctuation et phonèmes restent intacts, et
+/// l'audio ne peut que s'allonger, donc rien n'est tronqué en plus.
+fn effective_speed(speed: f32, text: &str) -> f32 {
+    let speed = if speed.is_finite() && speed > 0.0 { speed } else { DEFAULT_SPEED };
+    speed * (1.0 - MAX_SLOWDOWN * density(text))
+}
+
+/// Densité d'information de 0 à 1 : part des mots portant un chiffre, une unité
+/// d'heure ou de prix, plus les séparateurs d'une énumération (dès deux).
+fn density(text: &str) -> f32 {
+    // Pas de « am »/« pm » : « I am » ralentirait ; « 3 pm » est déjà compté par le chiffre.
+    const UNITS: [&str; 20] = [
+        "h", "heure", "heures", "min", "minute", "minutes", "€", "euro", "euros", "centime", "centimes", "$", "£", "dollar", "dollars", "cent", "cents",
+        "%", "pourcent", "percent",
+    ];
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return 0.0;
+    }
+    let dense = words
+        .iter()
+        .filter(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric() && !"€$£%".contains(c)).to_lowercase();
+            w.chars().any(|c| c.is_ascii_digit() || "€$£%".contains(c)) || UNITS.contains(&w.as_str()) || w == "o'clock"
+        })
+        .count();
+    let separators = words.iter().filter(|w| w.ends_with([',', ';'])).count();
+    let list = if separators >= 2 { separators } else { 0 };
+    // Une phrase à moitié dense atteint déjà le ralentissement maximal.
+    ((dense + list) as f32 * 2.0 / words.len() as f32).min(1.0)
+}
+
 /// Identifiants des caractères ; les inconnus de l'index sont omis.
 fn text_ids(indexer: &[i64], text: &str) -> Vec<i64> {
     text.chars().filter_map(|c| indexer.get(c as usize).copied()).filter(|&i| i >= 0).collect()
@@ -190,7 +227,7 @@ impl Synth for Supertonic {
             "style_dp" => tensor(&self.style_dp)?,
             "text_mask" => text_mask()?,
         ])?;
-        let seconds = outputs[0].try_extract_tensor::<f32>()?.1[0] / self.speed;
+        let seconds = outputs[0].try_extract_tensor::<f32>()?.1[0] / effective_speed(self.speed, text);
         drop(outputs);
 
         let outputs = self.encoder.run(ort::inputs![
@@ -257,6 +294,53 @@ mod tests {
         indexer['a' as usize] = 5;
         indexer['b' as usize] = 6;
         assert_eq!(text_ids(&indexer, "a?b\u{1F600}"), [5, 6]);
+    }
+
+    #[test]
+    fn plain_sentences_keep_user_speed() {
+        assert_eq!(effective_speed(1.3, "Bonjour, comment vas-tu aujourd'hui ?"), 1.3);
+        assert_eq!(effective_speed(0.8, "What a lovely day!"), 0.8);
+        assert_eq!(effective_speed(1.0, ""), 1.0);
+    }
+
+    #[test]
+    fn dense_sentences_slow_down_moderately() {
+        for (speed, text) in [
+            (1.05, "Le train part à 14h30 et coûte 12,50 €."),
+            (1.05, "Rendez-vous à dix-huit heures trente, pour vingt euros ?"),
+            (1.2, "Il faut du pain, du lait, des œufs et du beurre !"),
+            (0.9, "It costs $12.50 at 3 pm."),
+            (1.0, "14h30"),
+        ] {
+            let s = effective_speed(speed, text);
+            assert!(s < speed && s >= speed * (1.0 - MAX_SLOWDOWN), "{text} : {s}");
+        }
+        // Plus c'est dense, plus c'est posé ; la vitesse utilisateur reste proportionnelle.
+        assert!(effective_speed(1.0, "À 9h, 12h, 15h et 18h.") < effective_speed(1.0, "Je passe vers 9h demain matin avec toi."));
+        assert_eq!(effective_speed(2.0, "À 9h.") / effective_speed(1.0, "À 9h."), 2.0);
+    }
+
+    #[test]
+    fn decimal_comma_and_single_comma_are_not_lists() {
+        assert_eq!(density("Oui, je viens."), 0.0);
+        assert_eq!(density("I am sure it is fine."), 0.0);
+        // « 12,50 » est un seul nombre, pas une énumération.
+        assert_eq!(density("Il reste 12,50 en caisse ce soir."), 2.0 / 7.0);
+    }
+
+    #[test]
+    fn invalid_user_speed_falls_back_to_default() {
+        for speed in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(effective_speed(speed, "Bonjour."), DEFAULT_SPEED);
+        }
+    }
+
+    #[test]
+    fn question_and_exclamation_marks_are_kept() {
+        assert_eq!(preprocess("Il est 14h30 ?", Language::Fr), "<fr>Il est 14h30?</fr>");
+        assert_eq!(preprocess("Ça coûte 12,50 € !", Language::Fr), "<fr>C\u{327}a cou\u{302}te 12,50 €!</fr>");
+        assert_eq!(preprocess("Vraiment ?!", Language::Fr), "<fr>Vraiment?!</fr>");
+        assert_eq!(preprocess("du pain, du lait, des œufs", Language::Fr), "<fr>du pain, du lait, des œufs.</fr>");
     }
 
     #[test]

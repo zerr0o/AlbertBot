@@ -125,6 +125,8 @@ pub struct VoiceCfg {
     pub speed_percent: BTreeMap<String, u16>,
     /// Attendre les fins de phrase plutôt que les premières virgules.
     pub natural_phrasing: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pronunciations: String,
     /// Courte annonce au début de la réflexion, sans la retarder. Désactivée par défaut et si absente.
     pub thinking_phrases: bool,
     pub api_base_url: String,
@@ -160,6 +162,7 @@ impl Default for VoiceCfg {
             voice: "fr_FR-siwis-medium".into(),
             speed_percent: BTreeMap::new(),
             natural_phrasing: false,
+            pronunciations: String::new(),
             thinking_phrases: false,
             api_base_url: "https://api.openai.com/v1".into(),
             api_model: "gpt-4o-mini-tts".into(),

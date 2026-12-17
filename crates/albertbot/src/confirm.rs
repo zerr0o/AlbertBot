@@ -73,7 +73,7 @@ impl Confirm {
         }
         let _waiting = Waiting(self, id);
         let origin = if mission { crate::i18n::tr("Mission en arrière-plan. ", "Background mission. ") } else { "" };
-        self.voice.say(&crate::tr_fmt!(
+        self.voice.say_confirmation(&crate::tr_fmt!(
             "{origin}{spoken} Pour cette demande seulement, dites oui ou non.",
             "{origin}{spoken} Say yes or no for this request only."
         ));

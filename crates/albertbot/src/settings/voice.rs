@@ -26,6 +26,9 @@ pub struct Voice {
     pub(super) key: Entity<InputState>,
     env: Entity<InputState>,
     rate: Entity<InputState>,
+    /// Phrase d'essai : reste dans ce champ, jamais dans la configuration.
+    sample: Entity<InputState>,
+    pronunciations: Entity<InputState>,
     /// Mis en cache : lire le gestionnaire d'identifiants à chaque rendu serait inutile.
     key_stored: bool,
     /// Voix installées du moteur local choisi, relues à l'ouverture de la page.
@@ -54,6 +57,8 @@ impl Voice {
             }),
             env: field(window, cx, "OPENAI_API_KEY", line, |s, v| s.cfg.voice.api_key_env = v.trim().to_string()),
             rate: field(window, cx, "24000", line, |s, v| num(v, &mut s.cfg.voice.api_sample_rate)),
+            sample: field_on(window, cx, tr("Phrase par défaut", "Default sentence"), line, |_, _, _, _, _| {}),
+            pronunciations: field(window, cx, "Albert = Albèr; GPU = gé pé u", lines, |s, v| s.cfg.voice.pronunciations = v.to_string()),
             key_stored: false,
             voices: Vec::new(),
             installed: Vec::new(),
@@ -70,6 +75,7 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
     set(&f.voice, v.api_voice, window, cx);
     set(&f.env, v.api_key_env, window, cx);
     set(&f.rate, v.api_sample_rate.to_string(), window, cx);
+    set(&f.pronunciations, v.pronunciations, window, cx);
     reload(s);
 }
 
@@ -78,6 +84,32 @@ pub fn reload(s: &mut Settings) {
     s.voice.installed = crate::tts::ENGINES.map(|e| (e.0, crate::tts::voices(e.0))).to_vec();
     s.voice.voices = s.voice.installed.iter().find(|e| e.0 == s.cfg.voice.provider).map(|e| e.1.clone()).unwrap_or_default();
     s.voice.key_stored = secrets::stored(SECRET).is_some();
+}
+
+fn lines(s: InputState) -> InputState {
+    s.auto_grow(2, 8)
+}
+
+/// Message d'erreur si le dictionnaire de prononciation est invalide.
+pub(super) fn dictionary_error(text: &str) -> Option<&'static str> {
+    (!crate::speech::pronunciation::validate(text)).then(|| tr(
+        "Dictionnaire de prononciation invalide : au plus 64 entrées « mot = prononciation », 64 caractères par côté.",
+        "Invalid pronunciation dictionary: at most 64 “word = pronunciation” entries, 64 characters per side.",
+    ))
+}
+
+/// Dictionnaire local, appliqué par « Appliquer » ; « Tester » l'utilise déjà.
+fn pronunciation(s: &Settings) -> Div {
+    let error = dictionary_error(&s.cfg.voice.pronunciations);
+    ui::section(
+        tr("Prononciation", "Pronunciation"),
+        Some(tr(
+            "Moteurs locaux uniquement. Jusqu'à 64 entrées « mot = prononciation », 64 caractères par côté, une par ligne ou séparées par « ; ». « Tester » l'utilise tout de suite ; Albert l'utilise après « Appliquer ».",
+            "Local engines only. Up to 64 “word = pronunciation” entries, 64 characters per side, one per line or separated by “;”. “Test” uses it at once; Albert uses it after “Apply”.",
+        )),
+    )
+    .when_some(error, |d, e| d.child(ui::status(RED, e)))
+    .child(ui::input_target(gpui_component::input::Input::new(&s.voice.pronunciations).font_family(FONT_MONO).text_size(px(TEXT_UI))))
 }
 
 /// Une phrase par moteur local.
@@ -199,6 +231,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::page_title(tr("Voix", "Voice"), tr("Moteur · débit · phrasé · voix", "Engine · rate · phrasing · voice")))
         .child(ui::section(tr("Moteur", "Engine"), None).child(engine.w_full().flex_wrap()))
         .child(delivery(&s.cfg.voice, cx))
+        .child(pronunciation(s))
         .child(if current == "api" { render_api(s, cx) } else { render_local(s, cx) })
 }
 
@@ -236,6 +269,16 @@ fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 "Tester une voix marquée « autre langue » permet de comparer les accents ; en conversation, Albert peut utiliser une autre voix.",
                 "Testing a voice marked “other language” lets you compare accents; in conversation, Albert may use another voice.",
             )))
+        })
+        .when(!voices.is_empty(), |d| {
+            d.child(
+                ui::block(tr("Phrase d'essai", "Test sentence"))
+                    .child(input(&s.voice.sample, false))
+                    .child(ui::help(tr(
+                        "Facultative. Jamais enregistrée ni envoyée ; vide : phrase par défaut.",
+                        "Optional. Never saved or sent; empty: default sentence.",
+                    ))),
+            )
         })
         .child(
         div()
@@ -275,7 +318,8 @@ fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     if active {
                         this.voice.speaker.stop_preview();
                     } else {
-                        this.voice.speaker.preview(&this.cfg.voice, &test);
+                        let sample = this.voice.sample.read(cx).value();
+                        this.voice.speaker.preview_text(&this.cfg.voice, &test, sample.trim());
                     }
                     cx.notify();
                 }));
@@ -333,7 +377,7 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{keep, language_note, preset, PRESETS};
+    use super::{dictionary_error, keep, language_note, preset, PRESETS};
     use crate::i18n::Language;
     use crate::config::VoiceCfg;
 
@@ -348,6 +392,15 @@ mod tests {
         assert_eq!(v.api_sample_rate, 22050);
         preset(&mut v, PRESETS[0]);
         assert_eq!(v.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn pronunciation_dictionary_is_checked_before_apply() {
+        assert_eq!(dictionary_error(""), None);
+        assert_eq!(dictionary_error("Albert = Albèr; GPU = gé pé u\nSQL = esse cu elle"), None);
+        assert!(dictionary_error("sans signe égal").is_some());
+        assert!(dictionary_error(&format!("{} = x", "a".repeat(65))).is_some());
+        assert!(dictionary_error(&(0..65).map(|i| format!("m{i} = p")).collect::<Vec<_>>().join(";")).is_some());
     }
 
     #[test]

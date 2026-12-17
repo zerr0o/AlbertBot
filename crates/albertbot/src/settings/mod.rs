@@ -343,6 +343,11 @@ impl Settings {
     fn apply(&mut self) {
         self.journal.confirm = None;
         if self.load_error.is_some() { return; }
+        if let Some(e) = voice::dictionary_error(&self.cfg.voice.pronunciations) {
+            self.note.clear();
+            self.save_error = Some(e);
+            return;
+        }
         self.cfg.hud.remember_display(&self.behavior.monitors);
         if self.cfg.save(&self.path).is_err() {
             self.note.clear();

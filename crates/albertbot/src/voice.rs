@@ -118,6 +118,15 @@ impl Voice {
 
     /// Jouer la ligne choisie sans reconfigurer la voix de l'assistant.
     pub(crate) fn preview(self: &Arc<Self>, cfg: &VoiceCfg, name: &str) {
+        self.preview_text(cfg, name, "");
+    }
+
+    pub(crate) fn preview_text(self: &Arc<Self>, cfg: &VoiceCfg, name: &str, text: &str) {
+        if cfg.provider == "api" { return; }
+        let lang = crate::i18n::language();
+        let sample = if text.trim().is_empty() { test_phrase(lang) } else { text.trim() };
+        let phrase = crate::speech::pronunciation::apply(crate::speech::for_voice(sample, lang),
+            &cfg.pronunciations, cfg.provider == "supertonic" && lang == Language::Fr).into_owned();
         self.stop_preview();
         let engine = cfg.provider.clone();
         let name = name.to_string();
@@ -133,7 +142,7 @@ impl Voice {
         let speaker = self.clone();
         self.runtime.spawn_blocking(move || {
             let _guard = speaker.preview_worker.lock().expect("synthèse de test");
-            let result = speaker.render_preview(id, &engine, &name, speed, natural);
+            let result = speaker.render_preview(id, &engine, &name, speed, natural, &phrase);
             let mut p = speaker.preview.lock().expect("essai");
             if p.generation == id {
                 p.synthesizing = false;
@@ -146,13 +155,11 @@ impl Voice {
         });
     }
 
-    fn render_preview(&self, id: u64, engine: &str, name: &str, speed: f32, natural: bool) -> anyhow::Result<()> {
+    fn render_preview(&self, id: u64, engine: &str, name: &str, speed: f32, natural: bool, phrase: &str) -> anyhow::Result<()> {
         if self.faults.failed() || self.preview.lock().expect("essai").generation != id { return Ok(()); }
         let mut synth = crate::tts::load(engine, name, speed)?;
         let mut chunker = crate::speech::Chunker::new(natural);
-        let lang = crate::i18n::language();
-        let phrase = crate::speech::for_voice(test_phrase(lang), lang);
-        for clause in chunker.push(&phrase).into_iter().chain(chunker.flush()) {
+        for clause in chunker.push(phrase).into_iter().chain(chunker.flush()) {
             if self.faults.failed() || self.preview.lock().expect("essai").generation != id { break; }
             let (samples, rate) = synth.speak(&clause)?;
             let out = VecDeque::from(resample(&samples, rate, self.device_rate));
@@ -205,11 +212,22 @@ impl Voice {
         error
     }
 
-    pub fn say(&self, text: &str) {
+    pub fn say(&self, text: &str) { self.say_inner(text, true); }
+
+    pub(crate) fn say_confirmation(&self, text: &str) { self.say_inner(text, false); }
+
+    fn say_inner(&self, text: &str, personalize: bool) {
         if self.faults.failed() { return; }
         self.stop_preview();
-        let spoken = crate::speech::for_voice(text, crate::i18n::language());
-        match &*self.engine.read().expect("voix") {
+        let lang = crate::i18n::language();
+        let spoken = crate::speech::for_voice(text, lang);
+        let engine = self.engine.read().expect("voix");
+        let spoken = if personalize && matches!(&*engine, Engine::Local(_)) {
+            let cfg = crate::config::get();
+            crate::speech::pronunciation::apply(spoken, &cfg.voice.pronunciations,
+                cfg.voice.provider == "supertonic" && lang == Language::Fr)
+        } else { spoken };
+        match &*engine {
             Engine::Local(piper) if spoken.len() > crate::speech::HARD_CUT => {
                 // Les nombres en lettres peuvent dépasser la limite de la voix locale.
                 let mut chunks = crate::speech::Chunker::new(true);
@@ -279,8 +297,15 @@ impl Voice {
     pub(crate) fn say_reading(&self, text: &str) {
         if self.faults.failed() { return; }
         self.stop_preview();
-        let spoken = crate::speech::for_voice(text, crate::i18n::language());
-        match &*self.engine.read().expect("voix") {
+        let lang = crate::i18n::language();
+        let spoken = crate::speech::for_voice(text, lang);
+        let engine = self.engine.read().expect("voix");
+        let spoken = if matches!(&*engine, Engine::Local(_)) {
+            let cfg = crate::config::get();
+            crate::speech::pronunciation::apply(spoken, &cfg.voice.pronunciations,
+                cfg.voice.provider == "supertonic" && lang == Language::Fr)
+        } else { spoken };
+        match &*engine {
             Engine::Local(local) => local.say_reading(&spoken, crate::config::get().voice.natural_phrasing),
             Engine::Api(api) => api.say(&spoken),
             Engine::None => {}
@@ -530,7 +555,7 @@ mod tests {
         assert!(voice.preview_status().unwrap().is_some());
         voice.stop_preview();
         // Une ancienne synthèse est annulée avant même de charger le moteur.
-        voice.render_preview(0, "moteur inconnu", "test", 1.0, false).unwrap();
+        voice.render_preview(0, "moteur inconnu", "test", 1.0, false, "Test").unwrap();
         assert!(voice.preview_status().unwrap().is_none());
         let remaining = queue.lock().unwrap();
         assert_eq!(remaining.chunks.len(), 1);
@@ -545,7 +570,7 @@ mod tests {
         let mut count = 0;
         for (engine, _) in crate::tts::ENGINES {
             for name in crate::tts::voices(engine) {
-                voice.render_preview(0, engine, &name, 1.0, true).unwrap();
+                voice.render_preview(0, engine, &name, 1.0, true, super::test_phrase(crate::i18n::language())).unwrap();
                 let chunks = std::mem::take(&mut queue.lock().unwrap().chunks);
                 assert!(chunks.iter().all(|(id, pcm)| *id == super::PREVIEW && !pcm.is_empty()));
                 let len = chunks.iter().map(|(_, pcm)| pcm.len()).sum::<usize>();

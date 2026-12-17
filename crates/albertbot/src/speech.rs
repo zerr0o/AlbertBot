@@ -1,6 +1,7 @@
 //! Texte destiné à la voix : découpe en clauses, nettoyage, lecture d'un oui/non.
 
 mod french;
+pub(crate) mod pronunciation;
 
 /// Dernière étape avant la voix uniquement. Ne change ni le fil ni les commandes.
 pub(crate) fn for_voice(text: &str, language: crate::i18n::Language) -> std::borrow::Cow<'_, str> {
