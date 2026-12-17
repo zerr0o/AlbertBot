@@ -35,6 +35,8 @@ use crate::i18n::tr;
 
 const VK_ESCAPE: u16 = 0x1B;
 const TAP: Duration = Duration::from_millis(250);
+/// Erreur de fin de tour lisible avant le retour de la veille « Albert ».
+const ERROR_HOLD: Duration = Duration::from_secs(4);
 
 /// Demande directe sans ponctuation, sans « Albert » ni formule de politesse.
 fn plain_request(text: &str) -> String {
@@ -366,6 +368,8 @@ struct Orchestrator {
     audio_stopped: bool,
     listener: Option<hands_free::Session>,
     follow_up_until: Option<Instant>,
+    /// Erreur affichée à la fin d’un tour : la veille la remplace à cette échéance.
+    error_until: Option<Instant>,
     free_paused: bool,
     cancel_press: bool,
 }
@@ -413,6 +417,7 @@ impl Orchestrator {
             audio_stopped: false,
             listener: None,
             follow_up_until: None,
+            error_until: None,
             free_paused: false,
             cancel_press: false,
         }
@@ -615,6 +620,7 @@ impl Orchestrator {
 
     fn start_turn(&mut self, input: Input) {
         self.drop_listener();
+        self.error_until = None;
         if self.audio_lost() { return; }
         self.deps.voice.stop_preview();
         self.cancel_turn("barge_in", None);
@@ -763,6 +769,7 @@ impl Orchestrator {
         let cfg = config::get();
         stt::prepare(crate::models::transcription_pack(&cfg.audio.transcription).ok());
         let warning = self.deps.voice.configure(&cfg.voice);
+        self.error_until = None;
         if !self.agent_ready { return; }
         match warning {
             Some(e) => self.deps.hud.status(hud::State::Error, &e),
@@ -850,9 +857,12 @@ impl Orchestrator {
             }
             self.deps.desktop.release();
             self.state = State::Ready;
-            // Une erreur reste affichée jusqu'à la demande suivante. Relance
-            // permise : pas de Prêt intermédiaire, l’écoute affiche son témoin.
-            if self.deps.hud.state() != hud::State::Error {
+            // Une erreur reste affichée jusqu'à la demande suivante, ou
+            // `ERROR_HOLD` avant la veille. Relance permise : pas de Prêt
+            // intermédiaire, l’écoute affiche son témoin.
+            if self.deps.hud.state() == hud::State::Error {
+                self.error_until = Some(Instant::now() + ERROR_HOLD);
+            } else {
                 match self.deps.voice.delivery_error() {
                     Some(message) => self.deps.hud.status(hud::State::Error, message),
                     None if self.follow_up_until.is_some()
@@ -1033,6 +1043,7 @@ impl Orchestrator {
         if let Some(pending) = &mut self.pending_reload { pending.language = lang; }
         let cfg = config::set_language(lang);
         Arc::make_mut(&mut self.deps.agent).relanguage(&cfg);
+        self.error_until = None;
         match self.deps.voice.configure(&cfg.voice) {
             Some(e) => self.deps.hud.status(hud::State::Error, &e),
             None => self.set_ready(&ready_hint(&cfg)),
@@ -1049,6 +1060,7 @@ impl Orchestrator {
 
     async fn reload(&mut self, cfg: Config) {
         self.escape(None);
+        self.error_until = None;
         self.agent_ready = false;
         if let Some(job) = self.agenda.take() { job.abort(); }
         let previous = config::get();

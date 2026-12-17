@@ -351,6 +351,8 @@ impl Orchestrator {
             let shown = match self.deps.hud.state() {
                 hud::State::Ready => true,
                 hud::State::Speaking | hud::State::Thinking => pending,
+                // Erreur de l’agent : lisible un moment, puis veille. Jamais une panne audio.
+                hud::State::Error => self.error_until.is_some_and(|t| now >= t) && self.deps.voice.faults.message().is_none(),
                 _ => false,
             };
             if !shown || !self.deps.voice.quiet_for_listening(true) {
@@ -360,6 +362,7 @@ impl Orchestrator {
             // Attendre la fin de la réverbération avant même d'afficher « Parlez ».
             if self.deps.voice.quiet_for_listening(false) {
                 let follow_up = self.follow_up_until.take().is_some_and(|deadline| now < deadline);
+                self.error_until = None;
                 self.listener = Some(Session::new(&self.deps.hud, now, follow_up));
             }
             return;
@@ -1334,5 +1337,73 @@ mod tests {
                 assert!(orch.deps.audio_state.lock().unwrap().recording);
             });
         }).await;
+    }
+
+    #[tokio::test]
+    async fn agent_error_stays_readable_then_albert_returns_but_never_over_an_audio_fault() {
+        Deps::simulated(async |d, _, messages| {
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::Fr;
+            cfg.audio.hands_free = true;
+            cfg.audio.cues = false;
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+                let hold = super::super::ERROR_HOLD;
+                let fail = async |o: &mut Orchestrator| {
+                    o.deps.voice.begin_turn();
+                    o.deps.voice.simulated_delivery(true);
+                    finished_turn(o, Some(TurnReply::Spoken)).await;
+                    o.deps.hud.status(hud::State::Error, "Fournisseur indisponible (f4-private)");
+                    o.follow_turn(false);
+                    assert!(o.idle() && o.follow_up_until.is_none());
+                    assert_eq!(o.deps.hud.state(), hud::State::Error);
+                    Instant::now()
+                };
+                // Erreur affichée tant que dure ERROR_HOLD : ni écoute, ni micro.
+                let failed = fail(&mut orch).await;
+                messages.try_iter().for_each(drop);
+                orch.listen_at(failed);
+                assert!(orch.listener.is_none() && orch.deps.audio_state.lock().unwrap().hands_free.is_none());
+                assert_eq!(orch.deps.hud.state(), hud::State::Error);
+                assert!(messages.try_recv().is_err());
+                // Puis veille « Albert » sous son témoin, sans relance ni Prêt intermédiaire.
+                orch.listen_at(failed + hold);
+                let s = orch.listener.as_mut().expect("veille après erreur");
+                assert!(!s.awake() && !s.follow_up && orch.error_until.is_none());
+                assert_eq!(orch.deps.hud.state(), hud::State::Listening);
+                let sent: Vec<_> = messages.try_iter().collect();
+                let [hud::AppMsg::Status { state: hud::State::Listening, presented: Some(p), .. }] = &sent[..] else { panic!() };
+                assert!(Arc::ptr_eq(p, &s.shown));
+                s.shown.store(true, Ordering::Release);
+                orch.listen_at(failed + hold);
+                assert!(orch.deps.audio_state.lock().unwrap().hands_free.is_some());
+                s_wake(&mut orch, failed + hold);
+                orch.drop_listener();
+                // Une erreur hors fin de tour reste affichée : aucune échéance.
+                orch.deps.hud.status(hud::State::Error, "réglages : f4-private");
+                orch.listen_at(failed + hold * 3);
+                assert!(orch.listener.is_none() && orch.deps.hud.state() == hud::State::Error);
+                // Une nouvelle demande annule l’échéance précédente.
+                fail(&mut orch).await;
+                orch.start_turn(Input::Text("   ".into()));
+                assert!(orch.error_until.is_none());
+                while !orch.turn.as_ref().unwrap().task.is_finished() { tokio::task::yield_now().await; }
+                orch.follow_turn(false);
+                // Panne audio : l’erreur reste, même après l’échéance.
+                let failed = fail(&mut orch).await;
+                orch.deps.voice.faults.on_error(audio::Stream::Output, cpal::StreamError::DeviceNotAvailable);
+                orch.listen_at(failed + hold * 2);
+                assert!(orch.listener.is_none() && orch.deps.hud.state() == hud::State::Error);
+                assert!(!std::fs::read_to_string(orch.deps.lat.path()).unwrap_or_default().contains("f4-private"));
+            }).await;
+        }).await;
+    }
+
+    /// Le réveil fonctionne de nouveau : « Albert » ouvre la demande.
+    fn s_wake(orch: &mut Orchestrator, now: Instant) {
+        let s = orch.listener.as_mut().unwrap();
+        s.begin_decode(&orch.deps, now).send(Some("Albert".into())).unwrap();
+        orch.listen_at(now);
+        assert!(orch.listener.as_ref().expect("réveil").awake());
     }
 }

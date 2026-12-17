@@ -341,6 +341,19 @@ fn unambiguous(entries: &[Entry], target: &Entry, request: &str) -> bool {
         let n = if suffix.is_empty() { *words.get(i + 1)? } else { suffix };
         n.parse::<u64>().ok()
     }).collect();
+    // Une demande explicite portant sur les deux serveurs n'est pas ambiguë.
+    // Ne jamais élargir « les deux » à trois groupes ou à des applications.
+    let pair = words.windows(2).any(|w| matches!(w, ["deux" | "2", "serveurs"] | ["both" | "two", "servers"]))
+        || words.windows(3).any(|w| w == ["both", "the", "servers"]);
+    let all = words.windows(3).any(|w| w == ["tous", "les", "serveurs"] || w == ["all", "the", "servers"])
+        || words.windows(2).any(|w| w == ["all", "servers"]);
+    if ids.len() > 1 || pair || all {
+        if words.iter().any(|w| matches!(*w, "sauf" | "pas" | "except" | "not" | "garde" | "keep" | "mais" | "but" | "ou" | "or" | "sans" | "without")) {
+            return false;
+        }
+        if !ids.is_empty() { return ids.contains(&target.number); }
+        return target.kind == "server" && (all || entries.iter().filter(|e| e.live() && e.kind == "server").count() <= 2);
+    }
     if !ids.is_empty() { return ids == [target.number]; }
     let server = words.iter().any(|s| matches!(*s, "serveur" | "server"));
     if server && target.kind != "server" { return false; }
@@ -425,6 +438,34 @@ mod tests {
         assert_eq!(list[0]["id"], "p2");
         jobs.stop(&c.files, &json!({"id":"p2"}), &ctx, "stop the server for the web page").await.unwrap();
         assert!(rows(&jobs, &ctx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_explicit_groups_without_repeating_the_question() {
+        for request in ["Arrête les deux serveurs", "Stop both servers", "Arrête P 1 et P 2", "Stop p1 and p2"] {
+            let c = Case::new();
+            c.launch("A").await;
+            c.launch("B").await;
+            let ctx = c.ctx();
+            assert_eq!(rows(&c.jobs, &ctx).len(), 2);
+            for id in ["p1", "p2"] {
+                c.jobs.stop(&c.files, &json!({"id":id}), &ctx, request).await.unwrap();
+            }
+            assert!(!c.confirm.is_pending());
+            assert!(rows(&c.jobs, &ctx).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn grouped_stop_does_not_guess_a_pair_or_an_exception() {
+        let c = Case::new();
+        for name in ["A", "B", "C"] { c.launch(name).await; }
+        let ctx = c.ctx();
+        rows(&c.jobs, &ctx);
+        for request in ["arrête les deux serveurs", "stop p1 or p2", "arrête tous les serveurs sauf p1", "oui"] {
+            assert!(c.jobs.stop(&c.files, &json!({"id":"p1"}), &ctx, request).await.is_err());
+        }
+        assert_eq!(rows(&c.jobs, &ctx).len(), 3);
     }
 
     #[tokio::test]
