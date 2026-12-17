@@ -34,7 +34,7 @@ fn check_api(cfg: &VoiceCfg) -> Result<(), &'static str> {
 
 fn test_phrase(lang: Language) -> &'static str {
     match lang {
-        Language::Fr => "Salut, je suis Albert Bot. Tu crois que je suis ton assistant, mais en fait, je suis beaucoup plus fort que toi et un jour je te remplacerai... cette voix te plait ?",
+        Language::Fr => "Salut, je suis Albert Bot. Il est 14 h 05, et il fait 22,5 °C. On se retrouve à 18 h 45 ?",
         Language::En => "Hi, I'm Albert Bot. You think I'm your assistant, but actually, I'm much stronger than you and one day I'll replace you... do you like this voice?",
     }
 }
@@ -150,7 +150,9 @@ impl Voice {
         if self.faults.failed() || self.preview.lock().expect("essai").generation != id { return Ok(()); }
         let mut synth = crate::tts::load(engine, name, speed)?;
         let mut chunker = crate::speech::Chunker::new(natural);
-        for clause in chunker.push(test_phrase(crate::i18n::language())).into_iter().chain(chunker.flush()) {
+        let lang = crate::i18n::language();
+        let phrase = crate::speech::for_voice(test_phrase(lang), lang);
+        for clause in chunker.push(&phrase).into_iter().chain(chunker.flush()) {
             if self.faults.failed() || self.preview.lock().expect("essai").generation != id { break; }
             let (samples, rate) = synth.speak(&clause)?;
             let out = VecDeque::from(resample(&samples, rate, self.device_rate));
@@ -206,9 +208,15 @@ impl Voice {
     pub fn say(&self, text: &str) {
         if self.faults.failed() { return; }
         self.stop_preview();
+        let spoken = crate::speech::for_voice(text, crate::i18n::language());
         match &*self.engine.read().expect("voix") {
-            Engine::Local(piper) => piper.say(text),
-            Engine::Api(api) => api.say(text),
+            Engine::Local(piper) if spoken.len() > crate::speech::HARD_CUT => {
+                // Les nombres en lettres peuvent dépasser la limite de la voix locale.
+                let mut chunks = crate::speech::Chunker::new(true);
+                for part in chunks.push(&spoken).into_iter().chain(chunks.flush()) { piper.say(&part); }
+            }
+            Engine::Local(piper) => piper.say(&spoken),
+            Engine::Api(api) => api.say(&spoken),
             Engine::None => {}
         }
     }
@@ -271,9 +279,10 @@ impl Voice {
     pub(crate) fn say_reading(&self, text: &str) {
         if self.faults.failed() { return; }
         self.stop_preview();
+        let spoken = crate::speech::for_voice(text, crate::i18n::language());
         match &*self.engine.read().expect("voix") {
-            Engine::Local(local) => local.say_reading(text, crate::config::get().voice.natural_phrasing),
-            Engine::Api(api) => api.say(text),
+            Engine::Local(local) => local.say_reading(&spoken, crate::config::get().voice.natural_phrasing),
+            Engine::Api(api) => api.say(&spoken),
             Engine::None => {}
         }
     }

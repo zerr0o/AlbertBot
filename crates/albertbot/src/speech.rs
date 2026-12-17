@@ -1,5 +1,20 @@
 //! Texte destiné à la voix : découpe en clauses, nettoyage, lecture d'un oui/non.
 
+mod french;
+
+/// Dernière étape avant la voix uniquement. Ne change ni le fil ni les commandes.
+pub(crate) fn for_voice(text: &str, language: crate::i18n::Language) -> std::borrow::Cow<'_, str> {
+    if language != crate::i18n::Language::Fr { return text.into(); }
+    let mut out = if text.bytes().any(|b| b.is_ascii_digit()) {
+        std::borrow::Cow::Owned(french::spoken(text))
+    } else { std::borrow::Cow::Borrowed(text) };
+    // Marques de pause des listes et incises. Garder les questions et les signes moins.
+    if out.contains(" — ") || out.contains(" • ") {
+        out = std::borrow::Cow::Owned(out.replace(" — ", ", ").replace(" • ", "; "));
+    }
+    out
+}
+
 /// Découpe un flux de tokens en clauses prononçables. Chaque clause est
 /// synthétisée à part : une coupe mal placée s'entend (intonation de fin de
 /// phrase, pause). Règles :
@@ -25,7 +40,7 @@ pub struct Chunker {
     natural: bool,
 }
 
-const HARD_CUT: usize = 260;
+pub(crate) const HARD_CUT: usize = 260;
 /// Mots avant une virgule pour couper : première clause, puis les suivantes.
 const SOFT_WORDS_FIRST: usize = 3;
 const SOFT_WORDS_NEXT: usize = 12;
@@ -93,7 +108,19 @@ impl Chunker {
                 return Some(end);
             }
         }
-        Some(self.buf[..limit].rfind(' ').filter(|&i| i > 0).unwrap_or(limit))
+        // Ne pas séparer l'heure, les milliers et l'unité au bord de la fenêtre.
+        let head = &self.buf[..limit];
+        let safe = head.match_indices(char::is_whitespace).filter_map(|(i, _)| {
+            let left = self.buf[..i].trim_end();
+            let right = self.buf[i..].trim_start();
+            let numeric = left.ends_with(|c: char| c.is_ascii_digit());
+            let unit = right.starts_with(['€', '%', '°', 'h', 'H']);
+            let digit = right.starts_with(|c: char| c.is_ascii_digit());
+            let hour = left.ends_with(['h', 'H']);
+            (!left.is_empty() && !(numeric && (digit || unit) || hour && digit)
+                && !right.starts_with(['?', '!', ';', ':'])).then_some(i)
+        }).last();
+        Some(safe.or_else(|| head.rfind(' ').filter(|&i| i > 0)).unwrap_or(limit))
     }
 
     pub fn flush(&mut self) -> Option<String> {
@@ -240,6 +267,22 @@ mod tests {
     fn new_false_is_the_reactive_default() {
         let text = "Oui, bien sûr, je peux le faire tout de suite, sans problème.";
         assert_eq!(clauses_with(Chunker::new(false), text), clauses(text));
+    }
+
+    #[test]
+    fn speech_only_french_and_natural_breaks() {
+        use crate::i18n::Language::{Fr, En};
+        let original = "Il est 14 h 05 — tu viens ?";
+        assert_eq!(for_voice(original, Fr), "Il est quatorze heures cinq, tu viens ?");
+        assert_eq!(for_voice(original, En), original);
+        assert_eq!(for_voice("Thé • café • lait ?", Fr), "Thé; café; lait ?");
+        for group in ["14 h 05", "1 250 €", "22,5 °C"] {
+            let input = format!("{} {group} demain ?", "a".repeat(HARD_CUT - 6));
+            for natural in [true, false] {
+                let chunks = clauses_with(Chunker::new(natural), &input);
+                assert!(chunks.iter().any(|s| s.contains(group)), "{chunks:?}");
+            }
+        }
     }
 
     #[test]
