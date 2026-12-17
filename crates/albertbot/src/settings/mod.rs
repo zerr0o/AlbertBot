@@ -318,7 +318,7 @@ impl Settings {
     /// fenêtre les reprend. Sinon elle prévient : « Appliquer » les écraserait.
     fn follow_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Juste après « Appliquer », AlbertBot n'a pas encore pris les nouveaux réglages.
-        if self.applied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+        if crate::orchestrator::apply_waiting() || self.applied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
             return;
         }
         let live = config::get();

@@ -180,6 +180,10 @@ pub fn erase_idle(kind: Erase, lat: &LatencyLog, conversation: Option<&crate::co
 }
 
 static RELOAD: OnceLock<mpsc::UnboundedSender<(Config, Reload)>> = OnceLock::new();
+static APPLY_WAITING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn apply_waiting() -> bool { APPLY_WAITING.load(Ordering::Acquire) }
+
 
 /// Écouter avant la première construction de l'agent : même si elle échoue,
 /// le bouton Appliquer doit permettre de corriger un fournisseur manquant.
@@ -1039,6 +1043,10 @@ impl Orchestrator {
     /// serveurs MCP) en gardant la conversation.
     /// ponytail: la boucle attend la connexion des serveurs MCP (20 s au pire) ;
     /// passer la reconstruction en tâche de fond si cela gêne.
+    fn defer_for_mission(&self, cfg: &Config) -> bool {
+        self.deps.confirm.mission_pending() && !config::get().interrupts_missions(cfg)
+    }
+
     async fn reload(&mut self, cfg: Config) {
         self.escape(None);
         self.agent_ready = false;
@@ -1048,7 +1056,7 @@ impl Orchestrator {
             crate::journal::invalidate();
         }
         if !cfg.agent.keep_history { crate::subagents::pause_history(); }
-        if !previous.same_protected_settings(&cfg) { crate::subagents::permissions_changed(); }
+        if previous.interrupts_missions(&cfg) { crate::subagents::permissions_changed(); }
         self.deps.agent.conversation.set_retention(cfg.agent.keep_history);
         self.deps.hud.status(hud::State::Boot, tr("application des réglages", "applying settings"));
         // Même si la reconnexion échoue, aucune surveillance n'utilise l'ancien registre.
@@ -1165,6 +1173,7 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
     let mut orch = Orchestrator::new(deps, dictation);
     orch.start_agenda();
     let mut downloads = false;
+    let mut deferred_apply: Option<Config> = None;
     stt::prepare(crate::models::transcription_pack(&config::get().audio.transcription).ok());
     if !orch.audio_lost() {
         orch.set_ready(&ready_hint(&config::get()));
@@ -1193,16 +1202,35 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
                         let _ = reply.send(status);
                     }
                 }
-                Reload::Language => orch.relanguage(cfg.language),
+                Reload::Language => {
+                    if let Some(pending) = &mut deferred_apply { pending.language = cfg.language; }
+                    orch.relanguage(cfg.language);
+                }
                 Reload::Models => downloads = true,
                 // Reconnexion et rechargement par outil ne doivent jamais
                 // rétablir les permissions d'une copie placée dans la file.
+                Reload::Now if orch.defer_for_mission(&cfg) => {
+                    // Seul le dernier Appliquer explicite compte. Un rechargement
+                    // demandé par outil ne doit jamais pouvoir le remplacer.
+                    orch.pending_reload = None;
+                    deferred_apply = Some(cfg);
+                    APPLY_WAITING.store(true, Ordering::Release);
+                }
+                Reload::Refresh if orch.deps.confirm.mission_pending() => {
+                    deferred_apply.get_or_insert_with(|| (*config::get()).clone());
+                    APPLY_WAITING.store(true, Ordering::Release);
+                }
+                Reload::AfterTurn if deferred_apply.is_some() => (),
                 Reload::Refresh => orch.reload((*config::get()).clone()).await,
                 Reload::AfterTurn if !cfg.same_protected_settings(&config::get()) => (),
                 Reload::AfterTurn if !orch.idle() => orch.pending_reload = Some(cfg),
                 _ => {
                     // Appliquer réarme aussi une écoute suspendue à la voix.
-                    if matches!(mode, Reload::Now) { orch.free_paused = false; }
+                    if matches!(mode, Reload::Now) {
+                        deferred_apply = None;
+                        APPLY_WAITING.store(false, Ordering::Release);
+                        orch.free_paused = false;
+                    }
                     orch.pending_reload = None;
                     downloads = false;
                     orch.reload(cfg).await;
@@ -1211,7 +1239,12 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
         }
         orch.audio_lost();
         if orch.idle() {
-            if let Some(cfg) = orch.pending_reload.take() {
+            if let Some(cfg) = deferred_apply.take() {
+                orch.free_paused = false;
+                downloads = false;
+                orch.reload(cfg).await;
+                APPLY_WAITING.store(false, Ordering::Release);
+            } else if let Some(cfg) = orch.pending_reload.take() {
                 if cfg.same_protected_settings(&config::get()) { orch.reload(cfg).await; }
             } else if downloads {
                 orch.use_downloads();
@@ -1491,6 +1524,26 @@ mod tests {
         input.faults.on_error(audio::Stream::Output, cpal::StreamError::DeviceNotAvailable);
         assert!(!input.submit(Input::Resume("s1".into())));
         assert!(rx.is_empty() && !input.tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn apply_preserves_pending_mission_question_until_answer() {
+        Deps::simulated(async |deps, _, _| {
+            let confirm = deps.confirm.clone();
+            let mut asking = Box::pin(confirm.ask_for("Read?", "Read A?", true));
+            assert!(futures::poll!(&mut asking).is_pending());
+            let orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            let mut cfg = (*config::get()).clone();
+            assert!(orch.defer_for_mission(&cfg));
+            cfg.voice.natural_phrasing = !cfg.voice.natural_phrasing;
+            assert!(orch.defer_for_mission(&cfg));
+            cfg.files.ask_powershell = !cfg.files.ask_powershell;
+            assert!(!orch.defer_for_mission(&cfg));
+            let id = confirm.simulated_press();
+            confirm.answer(id, Some(true));
+            assert!(asking.await);
+            assert!(!confirm.mission_pending());
+        }).await;
     }
 
     #[tokio::test]

@@ -811,11 +811,22 @@ fn auth_blocked(lang: Language) -> &'static str {
 
 /// Enregistre la fin d'un sous-agent et prévient l'agent principal.
 fn checked_outcome(task: &str, outcome: Result<String>, verified: bool) -> (State, String, Brief) {
+    let handoff = outcome.as_ref().map(|s| report::handoff_reason(s)).unwrap_or_default();
     let decoded = report::decode(outcome, task);
     if decoded.0 == State::Done {
         use report::Requires;
         let (_, text, mut brief) = decoded;
         let reason = match brief.requires {
+            Requires::User if verified => {
+                let result = report::safe_line(&brief.headline, 70);
+                brief.headline = tr("Mission terminée, à vous de prendre le relais.", "Mission complete, please take over.").into();
+                let why = if handoff.is_empty() {
+                    tr("Le sous-agent n’a pas précisé pourquoi.", "The subagent did not explain why.").to_string()
+                } else { handoff };
+                brief.summary = if result.is_empty() { why } else { format!("{} ; {why}", result.trim_end_matches('.')) };
+                brief.notification = report::Mode::Direct;
+                return (State::Done, format!("{}\n{text}", brief.spoken()), brief);
+            }
             Requires::User => tr("Une intervention de votre part reste nécessaire.", "Your input is still needed."),
             Requires::MainAgent => tr("Le sous-agent demande à Albert de prendre le relais.", "The subagent needs Albert to take over."),
             Requires::External => tr("La mission attend une action extérieure.", "The mission is waiting for an external action."),
@@ -978,6 +989,7 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
     // Taille du dernier envoi, mesurée par le fournisseur quand il la donne.
     let mut prompt_tokens = 0u64;
     let (mut floor, mut settling) = (0u64, false);
+    let mut asked_handoff = false;
     for _ in 0..cfg.subagents.max_tool_iters {
         ensure!(!ctx.stopped(), tr("Mission arrêtée.", "Mission stopped."));
         for message in std::mem::take(&mut *sub.inbox.lock().expect("messages")) {
@@ -1001,6 +1013,22 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
             // Une correction vocale peut être arrivée pendant la génération du bilan.
             if !sub.inbox.lock().expect("messages").is_empty() {
                 continue;
+            }
+            if !asked_handoff && checks.verified() && report::needs_handoff_detail(&reply.content) {
+                asked_handoff = true;
+                // Correction du bilan seul : aucune opération supplémentaire.
+                messages.push(json!({"role":"user", "content":tr(
+                    "Complète uniquement le bilan JSON : next_action et handoff_reason doivent préciser quoi faire et pourquoi l’utilisateur doit prendre le relais, sans données privées.",
+                    "Complete only the JSON report: next_action and handoff_reason must explain what to do and why the user must take over, without private data.")}));
+                if let Ok(fix) = client.background(&messages, &[]).await {
+                    if fix.calls.is_empty() && report::valid_handoff(&fix.content) {
+                        if !sub.inbox.lock().expect("messages").is_empty() { continue; }
+                        if let Some(full) = report::complete_handoff(&reply.content, &fix.content) {
+                            push(&mut messages, json!({"role":"assistant", "content":full}));
+                            return Ok(full);
+                        }
+                    }
+                }
             }
             return Ok(reply.content);
         }
@@ -1078,6 +1106,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verified_user_handoff_announces_why_and_what_next() {
+        let raw = json!({"status":"done","requires":"user","headline":"OK","next_action":"Tester le rendu.",
+            "handoff_reason":"Seul votre écran permet ce contrôle.","notification":"silent"}).to_string();
+        assert!(report::valid_handoff(&raw));
+        let (state, _, brief) = checked_outcome("demo", Ok(raw.clone()), true);
+        assert_eq!(state, State::Done);
+        assert!(brief.spoken().contains("votre écran"));
+        assert!(brief.spoken().contains("Tester le rendu"));
+        assert_eq!(checked_outcome("demo", Ok(raw), false).0, State::Blocked);
+    }
+
+    #[test]
     fn blocked_notifications_explain_the_reason_without_replaying_the_report() {
         let (state, _, shell) = checked_outcome("demo", Ok(shell_blocked()), false);
         assert_eq!(state, State::Blocked);
@@ -1086,7 +1126,7 @@ mod tests {
             let raw = json!({"status":"done", "requires":"user", "headline":"OK",
                 "notification":"silent", "next_action":"Tester le rendu.", "report":"private-marker"});
             let (state, text, brief) = checked_outcome("demo", Ok(raw.to_string()), verified);
-            assert_eq!(state, State::Blocked);
+            assert_eq!(state, if verified { State::Done } else { State::Blocked });
             assert_eq!(brief.notification, report::Mode::Direct);
             assert!(brief.spoken().to_lowercase().contains("tester le rendu"));
             assert!(!brief.spoken().contains("private-marker"));

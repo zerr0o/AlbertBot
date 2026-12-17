@@ -338,6 +338,13 @@ impl Default for McpServer {
 }
 
 impl Config {
+    /// Les missions gardent leur client et leur registre. La voix, le HUD et les
+    /// notifications ne sont pas des autorisations de la mission.
+    pub(crate) fn interrupts_missions(&self, next: &Self) -> bool {
+        self.brain != next.brain || self.providers != next.providers || self.subagents != next.subagents
+            || self.files != next.files || self.mcp != next.mcp
+    }
+
     /// Seul Appliquer peut changer ces droits ou destinations. Recontrôler
     /// aussi à la réception d’un rechargement différé : il peut être périmé.
     pub fn same_protected_settings(&self, live: &Self) -> bool {
@@ -721,6 +728,27 @@ mod tests {
         fs::write(&path, "language = 'en'").unwrap();
         assert_eq!(Config::load(&path).unwrap().unwrap().language, Language::En);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn apply_preserves_missions_except_model_or_tool_access_changes() {
+        let base = Config::default();
+        let mut next = base.clone();
+        assert!(!base.interrupts_missions(&next));
+        next.voice.natural_phrasing = !base.voice.natural_phrasing;
+        next.notifications.enabled = !base.notifications.enabled;
+        next.audio.hands_free = !base.audio.hands_free;
+        next.agent.computer_use = !base.agent.computer_use;
+        assert!(!base.interrupts_missions(&next));
+        assert!(!base.same_protected_settings(&next));
+        next.files.ask_powershell = !base.files.ask_powershell;
+        assert!(base.interrupts_missions(&next));
+        next = base.clone();
+        next.subagents.max_parallel += 1;
+        assert!(base.interrupts_missions(&next));
+        next = base.clone();
+        next.brain.provider.push('x');
+        assert!(base.interrupts_missions(&next));
     }
 
     #[test]

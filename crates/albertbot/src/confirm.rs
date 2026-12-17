@@ -106,6 +106,10 @@ impl Confirm {
         self.pending.lock().expect("confirm").as_ref().map(|q| q.id)
     }
 
+    pub(crate) fn mission_pending(&self) -> bool {
+        self.pending.lock().expect("confirm").as_ref().is_some_and(|q| q.mission)
+    }
+
     pub fn is_pending(&self) -> bool { self.ticket().is_some() }
 
     fn take(&self, id: u64) -> Option<Question> {

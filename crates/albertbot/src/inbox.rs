@@ -56,7 +56,7 @@ impl Alert {
     }
 
     fn spoken(&self, t: i64, lang: Language) -> String {
-        self.brief.as_ref().map(|b| b.spoken()).filter(|s| !s.trim().is_empty())
+        self.brief.as_ref().map(|b| b.spoken_in(lang)).filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.label(t, lang))
     }
 
@@ -577,11 +577,12 @@ fn summary(q: &Queue, t: i64, lang: Language) -> Option<Reading> {
     let mut text = String::new();
     let mut context = tl(lang, "Notifications lues :", "Notifications read aloud:").to_owned();
     for a in items.iter().take(3) {
-        let line = a.spoken(t, lang);
-        if !keys.is_empty() && text.chars().count() + line.chars().count() > 720 { break; }
+        let mut line = a.spoken(t, lang).trim().to_owned();
+        if !line.ends_with(['.', '?', '!', '…']) { line.push('.'); }
+        // Un bilan trop long pour ce lot est reporté entier, jamais coupé.
+        if !keys.is_empty() && text.chars().count() + 1 + line.chars().count() > 720 { break; }
         if !text.is_empty() { text.push(' '); }
-        text.push_str(line.trim());
-        if !text.ends_with(['.', '?', '!', '…']) { text.push('.'); }
+        text.push_str(&line);
         keys.push(a.key.clone());
         context.push_str(&format!("\n{}. {}", keys.len(), a.context_line(t, lang)));
     }
@@ -1224,5 +1225,29 @@ mod tests {
         let simulated = simulated_reading();
         assert_eq!(simulated.keys.len(), 2);
         assert!(simulated.context.starts_with("Notifications lues :\n1. Rappel : Appeler Léa\n2. Mission s12 bloquée (exécution 123) : "));
+    }
+
+    #[test]
+    fn done_user_handoff_is_heard_whole_even_after_a_long_batch() {
+        let mut q = Queue { visible: true, ..Default::default() };
+        for i in 1..=2 {
+            q.add_mission(format!("s{i}:1"), Kind::Done, 100, Brief { headline: format!("Analyse {i} vérifiée {}", "avec soin ".repeat(12)),
+                summary: "Chaque fichier du projet a été relu ".repeat(5), ..Brief::default() }).unwrap();
+        }
+        let next = "Je prends le relais dès votre accord, car l’envoi engage votre compte.";
+        q.add_mission("s9:7".into(), Kind::Done, 101, Brief { headline: "Mission terminée".into(),
+            summary: "Le devis est prêt et vérifié.".into(), next_action: next.into(),
+            requires: Requires::User, notification: Mode::Direct, ..Brief::default() }).unwrap();
+        let first = summary(&q, 102, Language::Fr).unwrap();
+        assert!(!first.keys.contains(&"s9:7".to_owned()) && !first.text.contains("relais"));
+        assert!(first.text.chars().count() <= 720 + " Il reste 2 notifications.".len());
+        complete(&mut q, first, 103);
+        let disk = serde_json::to_string(&q).unwrap();
+        assert!(!disk.contains("relais") && !disk.contains("devis"));
+        assert!(q.entries(104, false).iter().any(|a| a.key == "s9:7"));
+        let mut heard = String::new();
+        while let Some(r) = summary(&q, 104, Language::Fr) { heard.push_str(&r.text); complete(&mut q, r, 104); }
+        assert!(heard.contains("Mission terminée.") && heard.contains("Le devis est prêt et vérifié.") && heard.contains(next));
+        assert!(q.entries(105, false).is_empty());
     }
 }

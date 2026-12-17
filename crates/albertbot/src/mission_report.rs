@@ -23,6 +23,7 @@ pub(crate) fn instructions(lang: Language) -> &'static str {
 - blocker : la cause précise du blocage ou de l'échec ; vide si done.\n\
 - next_action : l'action utile suivante et qui peut la faire ; vide si rien.\n\
 - requires : main_agent si l'assistant principal peut continuer (par exemple une action à l'écran : tu n'as ni écran ni réglages) ; user si une décision ou une autorisation de l'utilisateur est nécessaire ; external si un service ou une personne extérieure doit agir ; none sinon.\n\
+- Si le travail est terminé et vérifié mais que la suite revient à l’utilisateur, indique done + user, next_action (action précise) et handoff_reason (pourquoi lui seul peut la faire). Si une étape indispensable manque, indique blocked.\n\
 - notification : silent seulement pour un succès que la mission demande explicitement de ne pas annoncer ; direct si la conclusion est claire en deux ou trois phrases ; summarize si elle est complexe.\n\
 - headline, summary, blocker et next_action : phrases simples, sans chemin, commande, identifiant, secret ni markdown.\n\
 - report : le compte rendu complet : ce qui est fait, fichiers créés ou modifiés, vérifications et méthode, résultats, ce qui reste ou n'a pas pu être vérifié. Les détails techniques vont ici.",
@@ -34,6 +35,7 @@ pub(crate) fn instructions(lang: Language) -> &'static str {
 - blocker: the precise cause of the blocker or failure; empty if done.\n\
 - next_action: the next useful action and who can do it; empty if nothing.\n\
 - requires: main_agent if the main assistant can continue (for example an on-screen action: you have no screen and no settings); user if a decision or permission from the user is needed; external if an outside service or person must act; none otherwise.\n\
+- For verified completion followed by a user handoff, set done + user, next_action (specific action) and handoff_reason (why the user is needed). If a required step is missing, set blocked.\n\
 - notification: silent only for a success that the mission explicitly asks not to announce; direct if the conclusion is clear in two or three sentences; summarize if it is complex.\n\
 - headline, summary, blocker and next_action: simple sentences, with no path, command, identifier, secret or markdown.\n\
 - report: the full report: what is done, files created or modified, checks and method, results, what remains or could not be verified. Technical details go here.",
@@ -248,6 +250,29 @@ pub(crate) fn safe_line(text: &str, max: usize) -> String {
 }
 
 // ------------------------------------------------------------------ JSON
+
+// Le complément ne peut remplacer ni le rapport initial ni son statut.
+pub(super) fn complete_handoff(original: &str, fix: &str) -> Option<String> {
+    let mut map = parse_json(original)?;
+    let details = parse_json(fix)?;
+    for key in ["next_action", "handoff_reason"] {
+        map.insert(key.into(), Value::String(safe_line(&field(&details, key), 120)));
+    }
+    Some(Value::Object(map).to_string())
+}
+
+fn user_handoff(raw: &str) -> Option<bool> {
+    let map = parse_json(raw)?;
+    if field(&map, "status") != "done" || field(&map, "requires") != "user" || !field(&map, "blocker").is_empty() { return None; }
+    Some(!handoff_reason(raw).is_empty() && !safe_line(&field(&map, "next_action"), 120).is_empty())
+}
+
+pub(super) fn needs_handoff_detail(raw: &str) -> bool { user_handoff(raw) == Some(false) }
+pub(super) fn valid_handoff(raw: &str) -> bool { user_handoff(raw) == Some(true) }
+
+pub(super) fn handoff_reason(raw: &str) -> String {
+    parse_json(raw).map(|map| first_sentence(&safe_line(&field(&map, "handoff_reason"), 120))).unwrap_or_default()
+}
 
 fn parse_json(text: &str) -> Option<Map<String, Value>> {
     let mut candidates = Vec::new();
