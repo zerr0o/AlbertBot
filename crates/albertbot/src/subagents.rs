@@ -959,8 +959,8 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
     let cfg = crate::config::get();
     let tools = tools_for_sub(&registry);
     let ctx = Ctx::background(sub.cancel.clone(), m.confirm.clone());
-    let evidence = tr("Après une reprise, avant toute modification, relis chaque fichier modifié, liste les dossiers source et destination des déplacements et le dossier de chaque suppression. Un résultat archivé ne prouve pas l’état actuel. Sans preuve, indique le blocage et qui doit décider.",
-                      "After resuming, before any changes, read back every changed file, list both folders of each move and the parent folder of each deletion. Archived results do not prove the current state. Without evidence report the blocker and who must decide.");
+    let evidence = tr("Après une reprise, poursuis les actions indépendantes. Vérifie les fichiers concernés avant de conclure : relis les modifications, liste les dossiers des déplacements et suppressions. Si un contenu a changé, adapte la modification au texte actuel. Ne répète pas une action incertaine.",
+                      "After resuming, continue independent work. Before concluding, read back edits and list folders affected by moves or deletions. If content changed, adapt the edit to the current text. Never repeat an uncertain action.");
     let mut messages = vec![json!({ "role": "system", "content": format!("{}\n{evidence}", system_prompt(sub)) })];
     messages.extend(history);
     // Chaque message est écrit dans le fichier dès qu'il existe.

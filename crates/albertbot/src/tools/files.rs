@@ -57,7 +57,7 @@ pub fn schemas() -> Vec<Value> {
 /// Aucun chemin ou contenu en clair dans les reçus de reprise.
 pub(crate) type Key = [u8; 32];
 
-fn key(path: &Path) -> Key {
+pub(super) fn key(path: &Path) -> Key {
     Sha256::digest(show(path).to_lowercase().as_bytes()).into()
 }
 

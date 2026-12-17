@@ -259,9 +259,27 @@ impl Synth for Supertonic {
 
         let outputs = self.vocoder.run(ort::inputs!["latent" => Tensor::<f32>::from_array((shape, latent.into_boxed_slice()))?])?;
         let (_, wav) = outputs[0].try_extract_tensor::<f32>()?;
-        // Le vocodeur rend des trames entières : on coupe à la durée prédite.
-        Ok((wav[..wav_len.min(wav.len())].to_vec(), self.sample_rate))
+        Ok((tail(wav.to_vec(), wav_len, self.sample_rate), self.sample_rate))
     }
+}
+
+/// Seuil audible (-60 dBFS), le même que le jalon de lecture.
+const AUDIBLE: f32 = 0.001;
+
+/// Le vocodeur rend des trames entières et la durée prédite peut tomber avant
+/// la fin de la dernière syllabe, surtout sur une phrase courte. On garde la
+/// durée prédite, prolongée jusqu'au dernier son audible de la trame, puis
+/// une extinction de 10 ms au lieu d'une coupure nette.
+fn tail(mut wav: Vec<f32>, predicted: usize, rate: u32) -> Vec<f32> {
+    let fade = rate as usize / 100;
+    let heard = wav.iter().rposition(|s| s.abs() >= AUDIBLE).map_or(0, |i| i + 1);
+    let end = heard.saturating_add(fade).max(predicted).min(wav.len());
+    wav.truncate(end);
+    let n = fade.min(end);
+    for (i, s) in wav[end - n..].iter_mut().enumerate() {
+        *s *= (n - 1 - i) as f32 / n as f32;
+    }
+    wav
 }
 
 /// Voix installées : fichiers `.json` de `models/supertonic/voice_styles`, si les réseaux et réglages sont là.
@@ -341,6 +359,26 @@ mod tests {
         assert_eq!(preprocess("Ça coûte 12,50 € !", Language::Fr), "<fr>C\u{327}a cou\u{302}te 12,50 €!</fr>");
         assert_eq!(preprocess("Vraiment ?!", Language::Fr), "<fr>Vraiment?!</fr>");
         assert_eq!(preprocess("du pain, du lait, des œufs", Language::Fr), "<fr>du pain, du lait, des œufs.</fr>");
+    }
+
+    #[test]
+    fn the_last_syllable_survives_the_predicted_duration() {
+        let rate = 1000;
+        // Durée prédite 50, voix audible jusqu'à 70, trame rendue jusqu'à 100.
+        let wav: Vec<f32> = (0..100).map(|i| if i < 70 { 0.5 } else { 0.0 }).collect();
+        let out = tail(wav.clone(), 50, rate);
+        assert_eq!(out.len(), 80);
+        assert!(out[..70].iter().all(|s| *s == 0.5));
+        assert_eq!(*out.last().unwrap(), 0.0);
+        // Silence après la durée prédite : rien n'est ajouté, la fin s'éteint quand même.
+        let short: Vec<f32> = (0..100).map(|i| if i < 20 { 0.5 } else { 0.0 }).collect();
+        assert_eq!(tail(short, 50, rate).len(), 50);
+        // Voix jusqu'au bout de la trame : tout est gardé, extinction sans clic.
+        let full = tail(vec![0.5; 100], 50, rate);
+        assert_eq!(full.len(), 100);
+        assert!(full[..90].iter().all(|s| *s == 0.5) && full[99] == 0.0);
+        assert!(full[90..].windows(2).all(|w| w[1] <= w[0]));
+        assert!(tail(Vec::new(), 50, rate).is_empty());
     }
 
     #[test]

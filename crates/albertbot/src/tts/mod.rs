@@ -128,10 +128,19 @@ pub(crate) fn load(engine: &str, voice: &str, speed: f32) -> Result<Box<dyn Synt
     })
 }
 
+/// Une clause reste à dire si sa génération est la génération en cours. Une
+/// annonce d'attente survit à l'abandon de la narration : seule une annulation
+/// complète (`floor`) la retire.
+pub(crate) fn live(current: u64, floor: u64, generation: u64, thinking: bool) -> bool {
+    if thinking { generation >= floor } else { generation == current }
+}
+
 pub struct Local {
     tx: Sender<(u64, String, bool)>,
     /// Augmente à chaque annulation : les clauses d'une génération passée sont jetées.
     generation: Arc<AtomicU64>,
+    /// Plus petite génération d'annonce encore valable.
+    floor: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
 }
@@ -139,23 +148,28 @@ pub struct Local {
 impl Local {
     /// Charge la voix à la vitesse `speed` et démarre son thread.
     pub fn start(engine: &str, voice: &str, speed: f32, queue: PlaybackQueue, device_rate: u32) -> Result<Self> {
-        let mut synth = load(engine, voice, speed)?;
+        Self::spawn(load(engine, voice, speed)?, queue, device_rate)
+    }
+
+    fn spawn(mut synth: Box<dyn Synth>, queue: PlaybackQueue, device_rate: u32) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<(u64, String, bool)>();
         let generation = Arc::new(AtomicU64::new(0));
+        let floor = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(AtomicBool::new(false));
-        let (current, left, error) = (generation.clone(), pending.clone(), failed.clone());
+        let (current, lowest, left, error) = (generation.clone(), floor.clone(), pending.clone(), failed.clone());
+        let alive = move |generation, thinking| live(current.load(Ordering::Acquire), lowest.load(Ordering::Acquire), generation, thinking);
         std::thread::Builder::new().name("voix".into()).spawn(move || {
             // Premier appel lent (initialisations) : fait hors conversation.
             let _ = synth.speak(crate::i18n::tr("bonjour", "hello"));
             for (generation, text, thinking) in rx {
-                if generation == current.load(Ordering::Relaxed) {
+                if alive(generation, thinking) {
                     match synth.speak(&text) {
                         // Une annulation a pu arriver pendant la synthèse.
-                        Ok((samples, rate)) if generation == current.load(Ordering::Relaxed) => {
+                        Ok((samples, rate)) if alive(generation, thinking) => {
                             let out = resample(&samples, rate, device_rate);
                             let mut audio = queue.lock().expect("file de lecture");
-                            if generation == current.load(Ordering::Acquire) {
+                            if alive(generation, thinking) {
                                 if out.is_empty() {
                                     if !thinking { error.store(true, Ordering::Release); }
                                 } else {
@@ -166,7 +180,7 @@ impl Local {
                         }
                         Ok(_) => {}
                         Err(_) => {
-                            if !thinking && generation == current.load(Ordering::Acquire) { error.store(true, Ordering::Release); }
+                            if !thinking && alive(generation, false) { error.store(true, Ordering::Release); }
                             crate::note!(TtsFailed);
                         }
                     }
@@ -174,7 +188,7 @@ impl Local {
                 left.fetch_sub(1, Ordering::Release);
             }
         })?;
-        Ok(Self { tx, generation, pending, failed })
+        Ok(Self { tx, generation, floor, pending, failed })
     }
 
     pub fn say(&self, text: &str) { self.enqueue(text, false); }
@@ -205,8 +219,15 @@ impl Local {
         !self.failed.load(Ordering::Acquire)
     }
 
+    /// Annulation complète : annonce comprise.
     pub fn cancel(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.floor.store(next, Ordering::Release);
+    }
+
+    /// Jette la narration demandée jusqu'ici ; l'annonce d'attente reste dite.
+    pub(crate) fn drop_answer(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn pending(&self) -> bool {
@@ -218,7 +239,7 @@ impl Local {
 #[test]
 fn a_long_reading_preserves_the_end_and_detects_a_missing_clause() {
     let (tx, rx) = mpsc::channel();
-    let local = Local { tx, generation: Arc::new(AtomicU64::new(0)), pending: Arc::new(AtomicUsize::new(0)), failed: Arc::new(AtomicBool::new(false)) };
+    let local = Local { tx, generation: Arc::new(AtomicU64::new(0)), floor: Arc::new(AtomicU64::new(0)), pending: Arc::new(AtomicUsize::new(0)), failed: Arc::new(AtomicBool::new(false)) };
     let text = format!("{}Je peux prendre le relais.", "Le logiciel a été vérifié. ".repeat(25));
     local.say_reading(&text, true);
     let clauses: Vec<_> = rx.try_iter().map(|(_, phrase, thinking)| { assert!(!thinking); phrase }).collect();
@@ -230,6 +251,65 @@ fn a_long_reading_preserves_the_end_and_detects_a_missing_clause() {
     assert!(local.delivery_ok());
     local.say_reading("Bilan indisponible.", true);
     assert!(!local.delivery_ok());
+}
+
+/// Voix simulée : chaque phrase attend le feu vert du test, comme une synthèse lente.
+#[cfg(test)]
+struct Gated { warm: bool, said: Sender<String>, gate: mpsc::Receiver<()> }
+
+#[cfg(test)]
+impl Synth for Gated {
+    fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
+        if std::mem::replace(&mut self.warm, false) { return Ok((Vec::new(), 16_000)); }
+        self.said.send(text.into())?;
+        self.gate.recv()?;
+        Ok((vec![0.5; 4], 16_000))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_quick_answer_drops_the_narration_but_never_the_announcement() {
+    use crate::audio::THINKING;
+    let (said, heard) = mpsc::channel();
+    let (go, gate) = mpsc::channel();
+    let queue = PlaybackQueue::default();
+    let local = Local::spawn(Box::new(Gated { warm: true, said, gate }), queue.clone(), 16_000).unwrap();
+    let settle = || {
+        let start = std::time::Instant::now();
+        while local.pending() { assert!(start.elapsed().as_secs() < 3, "voix bloquée"); std::thread::sleep(std::time::Duration::from_millis(2)); }
+    };
+    let wait = || heard.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    local.enqueue("Je réfléchis.", true);
+    local.say("Je vais regarder.");
+    assert_eq!(wait(), "Je réfléchis.");
+    // Narration abandonnée pendant la synthèse de l'annonce : l'annonce reste entière.
+    local.drop_answer();
+    go.send(()).unwrap();
+    settle();
+    let chunks: Vec<_> = queue.lock().unwrap().chunks.iter().map(|(id, pcm)| (*id, pcm.len())).collect();
+    assert_eq!(chunks, [(THINKING, 4)]);
+    assert!(local.delivery_ok());
+    // La réponse suivante passe après l'annonce, dans l'ordre.
+    local.say("Voici.");
+    assert_eq!(wait(), "Voici.");
+    go.send(()).unwrap();
+    settle();
+    assert_eq!(queue.lock().unwrap().chunks.len(), 2);
+    // Une interruption volontaire retire aussi une annonce en cours.
+    local.enqueue("Un instant.", true);
+    assert_eq!(wait(), "Un instant.");
+    local.cancel();
+    go.send(()).unwrap();
+    settle();
+    assert_eq!(queue.lock().unwrap().chunks.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_full_cancel_removes_an_announcement() {
+    assert!(live(3, 2, 2, true) && !live(3, 2, 2, false));
+    assert!(live(3, 2, 3, false) && !live(3, 3, 2, true));
 }
 
 #[cfg(test)]

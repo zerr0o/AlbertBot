@@ -743,7 +743,7 @@ impl Agent {
             // L'utilisateur n'entend que la réponse finale : le texte écrit en
             // même temps qu'un appel d'outil est coupé.
             if spoke {
-                self.voice.silence();
+                self.voice.drop_narration();
                 self.lat.event("narration_killed", json!({ "iter": iter }));
             }
             let calls = llm::assistant_calls(&reply);

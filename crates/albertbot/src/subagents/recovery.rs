@@ -91,8 +91,8 @@ impl Checks {
             if let Some(key) = key {
                 ensure!(!self.pending.contains(&key), tr("Action interrompue, effet incertain : non répétée. Vérifie l’état actuel avant de conclure.",
                     "Interrupted action with an uncertain effect: not repeated. Check the current state before concluding."));
-                ensure!(self.ready(), tr("Vérifie les fichiers déjà modifiés avant toute autre action.",
-                    "Verify previously changed files before taking another action."));
+                ensure!(self.pending.is_empty(), tr("Action interrompue sans reçu de fin : effet incertain. Signale le blocage, sans réessayer.",
+                    "Interrupted action without a completion receipt: uncertain effect. Report the blocker without retrying."));
                 self.pending.insert(key);
                 checkpoint(key, "pending", &[])?;
             }
@@ -111,8 +111,19 @@ impl Checks {
             let key = key.context("invalid file action")?;
             ensure!(!self.seen.contains(&key), tr("Action déjà demandée, non répétée. Relis le résultat avant de conclure.",
                 "Action already requested, not repeated. Read back the result before concluding."));
-            ensure!(self.ready(), tr("Vérifie les fichiers déjà modifiés avant toute autre action.",
-                "Verify previously changed files before taking another action."));
+            ensure!(self.pending.is_empty(), tr("Action interrompue sans reçu de fin : effet incertain. Signale le blocage, sans réessayer.",
+                "Interrupted action without a completion receipt: uncertain effect. Report the blocker without retrying."));
+            // Une cible obsolète ne verrouille pas le reste du projet. file_edit vérifie déjà le texte source.
+            if name != "file_edit" {
+                for field in ["path", "from", "to"] {
+                    if let Some(raw) = args[field].as_str() {
+                        let id = tools.file_key(raw);
+                        ensure!(!matches!(self.targets.get(&id), Some((_, false))), tr(
+                            "Cible non vérifiée ou modifiée : relis-la. Si le contenu a changé, utilise une modification ciblée sur le texte actuel.",
+                            "Target unchecked or changed: read it back. If it changed, use a targeted edit matching the current text."));
+                    }
+                }
+            }
             self.seen.insert(key);
             self.pending.insert(key);
             checkpoint(key, "pending", &[])
@@ -301,6 +312,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eight_readbacks_allow_independent_work_and_targeted_reconciliation() {
+        let root = std::env::temp_dir().join(format!("ab-eight-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        std::fs::create_dir_all(root.join("ok")).unwrap();
+        let tools = Arc::new(Registry::simulated(&root));
+        let sub = load(r#"{"kind":"meta","id":"s1","task":"test"}"#).unwrap();
+        sub.persist.store(false, Ordering::Release);
+        let ctx = Ctx::background(sub.cancel.clone(), Arc::new(Confirm::simulated()));
+        let mut run = Checks::default();
+        for i in 0..8 {
+            run.execute(&sub,"file_write",&json!({"path":format!("{i}.txt"),"content":"A"}),&tools,&ctx).await.unwrap();
+        }
+        let mut resumed = Checks::restore(&sub.memo.lock().unwrap().join("\n"), &tools).unwrap();
+        std::fs::write(root.join("ok/7.txt"), "changed").unwrap();
+        for i in [0,4] {
+            let extra: Vec<_> = (1..4).map(|j| format!("{}.txt", i+j)).collect();
+            resumed.execute(&sub,"file_read",&json!({"path":format!("{i}.txt"),"additional_paths":extra}),&tools,&ctx).await.unwrap();
+        }
+        assert!(!resumed.verified());
+        resumed.execute(&sub,"file_write",&json!({"path":"other.txt","content":"independent"}),&tools,&ctx).await.unwrap();
+        assert!(resumed.execute(&sub,"file_write",&json!({"path":"7.txt","content":"overwrite"}),&tools,&ctx).await.is_err());
+        resumed.execute(&sub,"file_edit",&json!({"path":"7.txt","old":"changed","new":"fixed"}),&tools,&ctx).await.unwrap();
+        assert!(resumed.verified());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn interrupted_commands_are_not_replayed_and_only_real_success_counts() {
         let root = std::env::temp_dir().join(format!("ab-shell-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
         std::fs::create_dir_all(root.join("ok")).unwrap();
@@ -328,15 +365,16 @@ mod tests {
         assert!(!root.join("ok/new.txt").exists());
         cut.execute(&sub, "get_time", &json!({}), &tools, &ctx()).await.unwrap();
         assert!(!cut.verified());
-        // Après reprise, aucune commande avant la relecture des fichiers modifiés.
+        // Une commande indépendante peut servir à vérifier les fichiers dès la reprise.
         run.execute(&sub, "file_edit", &json!({"path":"note.txt","old":"A","new":"AB"}), &tools, &ctx()).await.unwrap();
         let mut resumed = Checks::restore(&sub.memo.lock().unwrap().join("\n"), &tools).unwrap();
         let n = memo();
         assert!(resumed.execute(&sub, "shell", &empty, &tools, &ctx()).await.is_err());
-        assert_eq!(memo(), n);
+        assert_eq!(memo(), n + 2);
+        assert!(!resumed.verified());
         resumed.execute(&sub, "file_read", &json!({"path":"note.txt"}), &tools, &ctx()).await.unwrap();
         assert!(resumed.execute(&sub, "shell", &empty, &tools, &ctx()).await.is_err());
-        assert_eq!(memo(), n + 2, "garde franchi, effet connu");
+        assert_eq!(memo(), n + 4, "les deux tentatives ont un reçu de fin");
         assert!(proves("shell", "[code 0]\nok") && proves("srv__tool", "ok"));
         for (name, text) in [("shell", "[code 1]\n"), ("shell", "[code -1]\n"), ("shell", "erreur : [code 0]\n"),
                              ("get_time", "x"), ("log_read", "x"), ("settings_reload", "x")] {

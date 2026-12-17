@@ -146,6 +146,10 @@ impl Registry {
     }
 
     /// Même résolution Windows que les outils ; aucune lecture du contenu ici.
+    pub(crate) fn file_key(&self, raw: &str) -> [u8; 32] {
+        files::key(&crate::access::resolve(raw, &self.files.work_dir))
+    }
+
     pub(crate) fn file_identity(&self, raw: &str) -> String {
         files::show(&crate::access::resolve(raw, &self.files.work_dir)).to_lowercase()
     }
