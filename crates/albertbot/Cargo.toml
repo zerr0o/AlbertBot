@@ -1,6 +1,6 @@
 [package]
 name = "albertbot"
-version = "1.0.0-beta.7"
+version = "1.0.0-beta.8"
 edition = "2024"
 
 [features]
@@ -10,6 +10,7 @@ cuda = ["whisper-rs/cuda"]
 whisper-rs = "0.16"
 chrono-tz = "0.10"
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
+winreg = "0.56"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",

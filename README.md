@@ -244,6 +244,10 @@ Limits:
 
 ### Mises à jour / Updates
 
+**FR.** Dans **Réglages → Mises à jour**, activez **Démarrer avec Windows** puis cliquez sur **Appliquer** pour lancer AlbertBot à l’ouverture de votre session. Désactivez-le avant de déplacer le programme. Cette option ne déclenche pas la vérification GitHub.
+
+**EN.** In **Settings → Updates**, enable **Start with Windows** and click **Apply** to launch AlbertBot when you sign in. Disable it before moving the program. This option does not enable GitHub checks.
+
 **FR.** Depuis la bêta 6, activez **Vérifier au démarrage** puis appliquez pour consulter GitHub au prochain lancement. L’option est désactivée par défaut. Activez aussi les notifications pour recevoir une alerte. Les notes de version et la progression du téléchargement sont affichées dans cet onglet. L’installation reste sur clic.
 
 **EN.** From beta 6, enable **Check at startup** and apply to query GitHub on next launch. This is off by default. Also enable notifications to receive an alert. The tab shows release notes and download progress. Installation still requires a click.

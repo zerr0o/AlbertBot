@@ -418,6 +418,19 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )))
     });
     let auto = ui::section(tr("Au démarrage", "At startup"), None).child(ui::setting_row(
+        tr("Démarrer avec Windows", "Start with Windows"),
+        if s.startup.unavailable() {
+            tr("Démarrage inaccessible ou déjà configuré pour une autre installation.",
+               "Startup unavailable or already configured for another installation.")
+        } else {
+            tr("Lance AlbertBot à l’ouverture de votre session Windows. Cliquez sur Appliquer pour confirmer.",
+               "Launch AlbertBot when you sign in to Windows. Click Apply to confirm.")
+        },
+        ui::toggle("windows-startup", s.startup.enabled, s.startup.unavailable(), cx.listener(|this, checked: &bool, _, cx| {
+            this.startup.enabled = *checked;
+            cx.notify();
+        })),
+    )).child(ui::setting_row(
         tr("Vérifier au démarrage", "Check at startup"),
         tr(
             "Interroge GitHub une fois après le lancement, sans rien télécharger. Signale une version plus récente. Prend effet après « Appliquer », au prochain démarrage.",

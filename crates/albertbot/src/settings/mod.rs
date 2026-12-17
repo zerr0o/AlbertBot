@@ -14,6 +14,7 @@ mod skills;
 mod subagents;
 mod transcription;
 mod ui;
+mod startup;
 mod updates;
 mod voice;
 
@@ -91,6 +92,7 @@ pub struct Settings {
     keys: keys::Keys,
     journal: journal::Journal,
     updates: updates::Check,
+    startup: startup::Startup,
 }
 
 /// Runtime du processus, pour les appels réseau et MCP ; le résultat revient
@@ -259,6 +261,7 @@ impl Settings {
             keys: keys::Keys::new(window, cx),
             journal: journal::Journal::new(window, cx),
             updates: updates::Check::Idle,
+            startup: startup::Startup::load(),
         };
         this.fill(window, cx);
         // Root gère déjà Tab et Maj+Tab. Lui laisser un point de départ,
@@ -297,7 +300,7 @@ impl Settings {
     }
 
     fn dirty(&self) -> bool {
-        self.cfg != self.saved
+        self.cfg != self.saved || self.startup.dirty()
     }
 
     /// Remplit les champs de toutes les pages depuis `self.cfg`.
@@ -355,6 +358,13 @@ impl Settings {
         self.external = false;
         self.applied_at = Some(std::time::Instant::now());
         crate::orchestrator::apply_config(self.cfg.clone());
+        if self.startup.apply().is_err() {
+            self.applied_at = None;
+            self.note.clear();
+            self.save_error = Some(tr("Démarrage Windows inchangé. Les autres réglages sont enregistrés.",
+                "Windows startup unchanged. Other settings were saved."));
+            return;
+        }
         self.note = tr("Réglages enregistrés. Rechargement demandé.", "Settings saved. Reload requested.").into();
     }
 

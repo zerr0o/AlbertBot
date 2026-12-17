@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "albertbot"
-version = "1.0.0-beta.7"
+version = "1.0.0-beta.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -69,6 +69,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "whisper-rs",
  "windows 0.61.3",
+ "winreg",
 ]
 
 [[package]]
