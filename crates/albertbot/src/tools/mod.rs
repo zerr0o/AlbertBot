@@ -150,6 +150,13 @@ impl Registry {
         files::key(&crate::access::resolve(raw, &self.files.work_dir))
     }
 
+    /// SHA-256 local d’un fichier lisible sans question, revalidé maintenant
+    /// (chemin, empreinte dans `ids`, permissions). Rend (empreinte du chemin, SHA-256).
+    /// Aucun contenu rendu. Bloquant.
+    pub(crate) fn local_hash(&self, raw: &str, ids: &std::collections::HashSet<[u8; 32]>) -> Option<([u8; 32], [u8; 32])> {
+        self.files.local_hash(raw, ids)
+    }
+
     pub(crate) fn file_identity(&self, raw: &str) -> String {
         files::show(&crate::access::resolve(raw, &self.files.work_dir)).to_lowercase()
     }

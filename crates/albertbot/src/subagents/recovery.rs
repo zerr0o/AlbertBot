@@ -22,6 +22,7 @@ fn effect(name: &str, args: &Value, tools: &Registry) -> Option<Key> {
 
 #[derive(Default)]
 pub(super) struct Checks {
+    paths: Vec<String>,
     seen: HashSet<Key>,
     pending: HashSet<Key>,
     /// Dernier état attendu par cible, et preuve obtenue pendant cette exécution.
@@ -56,12 +57,17 @@ impl Checks {
                     }
                 }
                 // Archives antérieures : même un appel sans réponse a pu modifier un fichier.
-                Some("message") if legacy => {
+                Some("message") => {
                     if let Some(calls) = line["message"]["tool_calls"].as_array() {
                         for c in calls {
                             let f = &c["function"];
                             let name = f["name"].as_str().unwrap_or_default();
-                            if matches!(name, "file_write" | "file_edit" | "file_move" | "file_delete") {
+                            if matches!(name, "file_write" | "file_edit") {
+                                if let Ok(args) = serde_json::from_str::<Value>(f["arguments"].as_str().unwrap_or_default()) {
+                                    if let Some(path) = args["path"].as_str() { checks.paths.push(path.to_owned()); }
+                                }
+                            }
+                            if legacy && matches!(name, "file_write" | "file_edit" | "file_move" | "file_delete") {
                                 let args = serde_json::from_str(f["arguments"].as_str().unwrap_or_default())?;
                                 let key = effect(name, &args, tools).context("invalid file action")?;
                                 checks.seen.insert(key);
@@ -75,6 +81,38 @@ impl Checks {
             }
         }
         Ok(checks)
+    }
+
+    // Les chemins proviennent des appels archivés, jamais de nouveaux champs du journal.
+    pub(super) async fn local_check(&mut self, tools: Arc<Registry>, cancel: Arc<AtomicBool>) -> (usize, usize, usize) {
+        let mut ids: HashSet<Key> = self.targets.iter().filter_map(|(id, (expected, _))|
+            matches!(expected, Expected::Content(_)).then_some(*id)).collect();
+        let total = ids.len();
+        if total == 0 { return (0, 0, 0); }
+        let paths = std::mem::take(&mut self.paths);
+        let found = tokio::task::spawn_blocking(move || {
+            let mut found = Vec::new();
+            let mut seen = HashSet::new();
+            for path in paths.iter().rev() {
+                if ids.is_empty() || cancel.load(Ordering::Acquire) { break; }
+                if !seen.insert(path) { continue; }
+                if let Some((id, hash)) = tools.local_hash(path, &ids) {
+                    ids.remove(&id);
+                    found.push((id, hash));
+                }
+            }
+            found
+        }).await.unwrap_or_default();
+        let checked = found.len();
+        let mut same = 0;
+        for (id, hash) in found {
+            if let Some((Expected::Content(expected), ok)) = self.targets.get_mut(&id) {
+                *ok = *expected == hash;
+                same += usize::from(*ok);
+            }
+        }
+        self.observed |= same > 0;
+        (same, checked - same, total - checked)
     }
 
     pub(super) async fn execute(&mut self, sub: &Sub, name: &str, args: &Value, tools: &Arc<Registry>, ctx: &Ctx) -> Result<String> {
@@ -308,6 +346,36 @@ mod tests {
         std::fs::write(root.join("ok/a.txt"), "recreated").unwrap();
         resumed.execute(&sub, "file_list", &json!({"path":"."}), &tools, &ctx).await.unwrap();
         assert!(!resumed.verified());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_resume_verifies_eight_files_without_model_reads() {
+        let root = std::env::temp_dir().join(format!("ab-local-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        std::fs::create_dir_all(root.join("ok")).unwrap();
+        let tools = Arc::new(Registry::simulated(&root));
+        let sub = load(r#"{"kind":"meta","id":"s1","task":"test"}"#).unwrap();
+        sub.persist.store(false, Ordering::Release);
+        let ctx = Ctx::background(sub.cancel.clone(), Arc::new(Confirm::simulated()));
+        let mut run = Checks::default();
+        let mut lines = vec![json!({"kind":"state","checked":true}).to_string()];
+        for i in 0..8 {
+            let args = json!({"path":format!("{i}.txt"),"content":"A"});
+            lines.push(json!({"kind":"message","message":{"role":"assistant","tool_calls":[
+                {"function":{"name":"file_write","arguments":args.to_string()}}]}}).to_string());
+            run.execute(&sub,"file_write",&args,&tools,&ctx).await.unwrap();
+        }
+        lines.extend(sub.memo.lock().unwrap().clone());
+        lines.push(json!({"kind":"reset"}).to_string());
+        let journal = lines.join("\n");
+        let mut fresh = Checks::restore(&journal, &tools).unwrap();
+        assert_eq!(fresh.local_check(tools.clone(), sub.cancel.clone()).await, (8,0,0));
+        assert!(fresh.verified());
+        std::fs::write(root.join("ok/7.txt"), "changed").unwrap();
+        std::fs::remove_file(root.join("ok/6.txt")).unwrap();
+        let mut changed = Checks::restore(&journal, &tools).unwrap();
+        assert_eq!(changed.local_check(tools.clone(), sub.cancel.clone()).await, (6,1,1));
+        assert!(!changed.verified());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -959,8 +959,11 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
     let cfg = crate::config::get();
     let tools = tools_for_sub(&registry);
     let ctx = Ctx::background(sub.cancel.clone(), m.confirm.clone());
-    let evidence = tr("Après une reprise, poursuis les actions indépendantes. Vérifie les fichiers concernés avant de conclure : relis les modifications, liste les dossiers des déplacements et suppressions. Si un contenu a changé, adapte la modification au texte actuel. Ne répète pas une action incertaine.",
-                      "After resuming, continue independent work. Before concluding, read back edits and list folders affected by moves or deletions. If content changed, adapt the edit to the current text. Never repeat an uncertain action.");
+    let evidence = if history.is_empty() { String::new() } else {
+        let (same, changed, unknown) = checks.local_check(registry.clone(), sub.cancel.clone()).await;
+        crate::tr_fmt!("Reprise : empreintes locales, {same} fichiers inchangés déjà vérifiés, {changed} modifiés, {unknown} non vérifiés. Ne relis pas les fichiers inchangés pour preuve. Contrôle les écarts et les dossiers des déplacements/suppressions. Poursuis les actions indépendantes sans répéter une action incertaine.",
+            "Resume: local hashes, {same} unchanged files already verified, {changed} changed, {unknown} unchecked. Do not reread unchanged files for evidence. Check discrepancies and folders of moves/deletions. Continue independent work without repeating uncertain actions.")
+    };
     let mut messages = vec![json!({ "role": "system", "content": format!("{}\n{evidence}", system_prompt(sub)) })];
     messages.extend(history);
     // Chaque message est écrit dans le fichier dès qu'il existe.
