@@ -73,14 +73,13 @@ impl State {
         }
     }
 
-    // Le compteur ne fait pas partie du dernier message : une fin de mission
-    // ne doit ni attendre le tour suivant ni remplacer une question ou une erreur.
-    fn heading(self, running: usize) -> SharedString {
-        match (self, running) {
-            (Self::Ready, 1) => tr("prêt · 1 mission en cours", "ready · 1 active mission").into(),
-            (Self::Ready, n) if n > 1 => crate::tr_fmt!("prêt · {n} missions en cours", "ready · {n} active missions").into(),
-            _ => self.label().into(),
-        }
+    /// Missions en cours : prêt, écoute, réflexion et parole seulement, zéro compris.
+    fn missions(self, running: usize) -> Option<String> {
+        matches!(self, Self::Ready | Self::Listening | Self::Thinking | Self::Speaking).then(|| match running {
+            0 => tr("0 mission", "0 missions").to_string(),
+            1 => "1 mission".to_string(),
+            n => crate::tr_fmt!("{n} missions", "{n} missions"),
+        })
     }
 
     /// Couleur du point d'état : jetons de statut de Prime Agent Studio.
@@ -1012,7 +1011,13 @@ impl Hud {
                 return true;
             }
         }
-        changed && self.state == State::Ready
+        changed && self.missions().is_some()
+    }
+
+    // Compteur hors du dernier message : une fin de mission n’attend pas le tour
+    // suivant. Une destination présentée garde toute la ligne de titre.
+    fn missions(&self) -> Option<String> {
+        self.presented.is_none().then(|| self.state.missions(self.running)).flatten()
     }
 }
 
@@ -1097,7 +1102,12 @@ impl Render for Hud {
                     .text_size(px(14.))
                     .text_color(gpui::rgb(theme::TEXT))
                     .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(self.state.heading(self.running)))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(self.state.label()))
+                    // Zéro discret, sinon texte courant ; jamais tronqué.
+                    .children(self.missions().map(|label| {
+                        let color = if self.running == 0 { theme::MUTED } else { theme::TEXT };
+                        div().flex_none().whitespace_nowrap().text_size(px(12.)).text_color(gpui::rgb(color)).child(label)
+                    }))
                     .children(unread_label(self.unread).map(|label| {
                         div()
                             .flex_none()
@@ -1460,30 +1470,40 @@ mod tests {
     }
 
     #[test]
-    fn ready_mission_count_is_live_even_without_notifications() {
+    fn mission_count_is_live_in_requested_modes_only() {
         use crate::config::{Config, TEST_CONFIG};
         use crate::i18n::Language;
-        for (language, single, many) in [
-            (Language::Fr, "prêt · 1 mission en cours", "prêt · 2 missions en cours"),
-            (Language::En, "ready · 1 active mission", "ready · 2 active missions"),
+        for (language, zero, one, many) in [
+            (Language::Fr, "0 mission", "1 mission", "2 missions"),
+            (Language::En, "0 missions", "1 mission", "2 missions"),
         ] {
             for enabled in [false, true] {
                 let mut cfg = Config { language, ..Default::default() };
                 cfg.notifications.enabled = enabled;
                 TEST_CONFIG.sync_scope(cfg.into(), || {
-                    let mut view = Hud {
-                        state: State::Ready, detail: "PTT".into(), presented: None, live: "".into(),
-                        retry_prompt: false, opacity: 1., unread: 0, running: 0,
-                    };
-                    for (n, expected) in [(2, many), (1, single), (0, State::Ready.label())] {
-                        assert!(view.tick(n));
-                        assert!(!view.tick(n));
-                        assert_eq!(view.state.heading(view.running).as_ref(), expected);
+                    for state in [State::Ready, State::Listening, State::Thinking, State::Speaking] {
+                        let mut view = Hud {
+                            state, detail: "PTT".into(), presented: None, live: "".into(),
+                            retry_prompt: false, opacity: 1., unread: 0, running: 0,
+                        };
+                        assert_eq!(view.missions().as_deref(), Some(zero), "explicit zero");
+                        for (n, expected) in [(2, many), (1, one), (0, zero)] {
+                            assert!(view.tick(n));
+                            assert!(!view.tick(n));
+                            assert_eq!(view.missions().as_deref(), Some(expected));
+                        }
+                        // Une destination présentée garde la ligne de titre.
+                        view.presented = Some(Arc::new(AtomicBool::new(false)));
+                        assert!(!view.tick(3));
+                        assert_eq!(view.missions(), None);
                     }
-                    for state in [State::Error, State::Confirm, State::Dictation, State::Thinking] {
-                        view.state = state;
+                    for state in [State::Boot, State::Error, State::Confirm, State::Dictation, State::Tool] {
+                        let mut view = Hud {
+                            state, detail: "PTT".into(), presented: None, live: "".into(),
+                            retry_prompt: false, opacity: 1., unread: 0, running: 0,
+                        };
                         assert!(!view.tick(1));
-                        assert_eq!(view.state.heading(view.running).as_ref(), state.label());
+                        assert_eq!(view.missions(), None);
                         assert!(!view.tick(0));
                         assert_eq!(view.detail.as_ref(), "PTT");
                     }

@@ -50,6 +50,7 @@ pub(super) async fn authorize(files: &Files, args: &Value, ctx: &Ctx, background
         ctx.require(spoken, &shown).await?;
     } else if !crate::confirm::safe_text(&command.replace(['\r', '\n', '\t'], " ")) || !crate::confirm::safe_text(&show(&cwd)) {
         // Le plafond du bandeau ne s’applique pas. Ne jamais journaliser la commande ici.
+        ctx.unsafe_shell.store(true, std::sync::atomic::Ordering::Release);
         ctx.deny();
         bail!(crate::i18n::tr("Commande sensible ou illisible.", "Sensitive or unreadable command."));
     }

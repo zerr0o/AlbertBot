@@ -29,6 +29,7 @@ pub struct Ctx {
     confirm: Arc<Confirm>,
     background: bool,
     blocked: AtomicBool,
+    pub(crate) unsafe_shell: AtomicBool,
     // Un arrêt doit viser une entrée réellement observée pendant ce tour.
     listed_jobs: std::sync::Mutex<Vec<String>>,
     pub(crate) listed_reminders: std::sync::Mutex<Vec<String>>,
@@ -36,7 +37,7 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {
-        Self { cancel, confirm, background: false, blocked: AtomicBool::new(false), listed_jobs: Default::default(), listed_reminders: Default::default() }
+        Self { cancel, confirm, background: false, blocked: AtomicBool::new(false), unsafe_shell: AtomicBool::new(false), listed_jobs: Default::default(), listed_reminders: Default::default() }
     }
 
     pub(crate) fn background(cancel: Arc<AtomicBool>, confirm: Arc<Confirm>) -> Self {

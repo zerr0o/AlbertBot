@@ -792,6 +792,16 @@ fn start(sub: &Arc<Sub>, message: String, registry: Arc<Registry>, new: bool) ->
 }
 
 /// Rapport interne quand une confirmation hors périmètre manque. `decode` reconnaît les deux préfixes.
+fn shell_blocked() -> String {
+    json!({
+        "status":"blocked", "requires":"user", "notification":"direct",
+        "headline":tr("Mission bloquée.", "Mission blocked."),
+        "blocker":tr("PowerShell : commande ou dossier sensible ou illisible, exécution bloquée.",
+            "PowerShell: sensitive or unreadable command or folder, execution blocked."),
+        "next_action":tr("Vérifiez la demande avant de reprendre.", "Review the request before resuming.")
+    }).to_string()
+}
+
 fn auth_blocked(lang: Language) -> &'static str {
     match lang {
         Language::Fr => "BLOQUÉ : opération non autorisée en arrière-plan. Aucune demande d’accord en attente. Vérifiez le périmètre avant de reprendre.",
@@ -802,8 +812,21 @@ fn auth_blocked(lang: Language) -> &'static str {
 /// Enregistre la fin d'un sous-agent et prévient l'agent principal.
 fn checked_outcome(task: &str, outcome: Result<String>, verified: bool) -> (State, String, Brief) {
     let decoded = report::decode(outcome, task);
-    if decoded.0 == State::Done && (!verified || decoded.2.requires != report::Requires::None) {
-        return report::decode(Ok(recovery::unchecked()), task);
+    if decoded.0 == State::Done {
+        use report::Requires;
+        let (_, text, mut brief) = decoded;
+        let reason = match brief.requires {
+            Requires::User => tr("Une intervention de votre part reste nécessaire.", "Your input is still needed."),
+            Requires::MainAgent => tr("Le sous-agent demande à Albert de prendre le relais.", "The subagent needs Albert to take over."),
+            Requires::External => tr("La mission attend une action extérieure.", "The mission is waiting for an external action."),
+            Requires::None if !verified => return report::decode(Ok(recovery::unchecked()), task),
+            Requires::None => return (State::Done, text, brief),
+        };
+        brief.headline = tr("Mission bloquée.", "Mission blocked.").into();
+        brief.summary.clear();
+        brief.blocker = reason.into();
+        brief.notification = report::Mode::Direct;
+        return (State::Blocked, format!("{}\n{text}", brief.spoken()), brief);
     }
     decoded
 }
@@ -1023,7 +1046,9 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
             push(&mut messages, llm::tool_result(call, &text));
         }
         if ctx.blocked() {
-            let blocked = auth_blocked(language());
+            let blocked = if ctx.unsafe_shell.load(std::sync::atomic::Ordering::Acquire) {
+                shell_blocked()
+            } else { auth_blocked(language()).to_owned() };
             push(&mut messages, json!({"role":"assistant", "content":blocked}));
             return Ok(blocked.to_owned());
         }
@@ -1048,6 +1073,24 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_notifications_explain_the_reason_without_replaying_the_report() {
+        let (state, _, shell) = checked_outcome("demo", Ok(shell_blocked()), false);
+        assert_eq!(state, State::Blocked);
+        assert!(shell.spoken().contains("PowerShell"));
+        for verified in [true, false] {
+            let raw = json!({"status":"done", "requires":"user", "headline":"OK",
+                "notification":"silent", "next_action":"Tester le rendu.", "report":"private-marker"});
+            let (state, text, brief) = checked_outcome("demo", Ok(raw.to_string()), verified);
+            assert_eq!(state, State::Blocked);
+            assert_eq!(brief.notification, report::Mode::Direct);
+            assert!(brief.spoken().to_lowercase().contains("tester le rendu"));
+            assert!(!brief.spoken().contains("private-marker"));
+            assert!(text.contains("private-marker"));
+        }
+    }
+
 
     #[tokio::test]
     async fn a_stopped_mission_cannot_restart_before_its_task_exits() {

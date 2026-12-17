@@ -124,6 +124,46 @@ pub fn check(test: &mut TestAppContext) {
     }
     live(&view, cx, &destinations);
     resize(cx, HUD_HEIGHT);
+    missions(&view, cx);
+}
+
+// Compteur compact lu sur la ligne de titre, zéro compris, sans couper le titre
+// ni les notifications ; absent hors des modes demandés et devant un accord.
+fn missions(view: &Entity<Hud>, cx: &mut VisualTestContext) {
+    CLEAR.set(true);
+    let unread = unread_label(123).unwrap();
+    let shown = [State::Ready, State::Listening, State::Thinking, State::Speaking];
+    for state in shown.into_iter().chain([State::Boot, State::Dictation, State::Tool, State::Error, State::Confirm]) {
+        for (running, presented) in [(0, false), (1, false), (123, false), (2, true)] {
+            super::begin_frame();
+            BOXES.set(None);
+            view.update_in(cx, |v, _, cx| {
+                v.state = state;
+                v.detail = "PTT".into();
+                v.presented = presented.then(|| Arc::new(AtomicBool::new(false)));
+                v.live = "".into();
+                v.unread = 123;
+                v.tick(running);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let scene = super::frame();
+            let (title, b) = BOXES.get().unwrap();
+            let count = match running {
+                0 => tr("0 mission", "0 missions").to_string(),
+                1 => "1 mission".to_string(),
+                n => format!("{n} missions"),
+            };
+            let count = if shown.contains(&state) && !presented { count } else { String::new() };
+            let expected: String = [state.label(), count.as_str(), unread.as_str()].concat();
+            let mut line: Vec<_> = scene.iter().filter(|(x, y, c)| !c.is_whitespace() && title.contains(&point(px(*x), px(*y)))).collect();
+            line.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert!(line.iter().map(|g| g.2).eq(expected.chars().filter(|c| !c.is_whitespace())), "{state:?} {running}: clipped or misplaced mission count");
+            assert!(title.right() <= px(HUD_WIDTH) && title.bottom() <= b.top());
+            assert!(super::painted(&scene, b, "PTT"), "status hidden by the mission count");
+        }
+    }
+    view.update_in(cx, |v, _, _| { v.presented = None; v.state = State::Ready; v.tick(1); });
 }
 
 // Transcription provisoire : fin lisible sur une ligne, sous un libellé intact,
