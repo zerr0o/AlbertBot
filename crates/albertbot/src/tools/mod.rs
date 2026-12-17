@@ -79,6 +79,14 @@ impl Ctx {
     }
 
     pub async fn confirm(&self, spoken: &str, shown: &str) -> bool {
+        // Un refus antérieur, Échap et le verrouillage restent prioritaires.
+        if crate::config::get().files.no_confirmations {
+            if self.stopped() || !self.confirm.available() || self.confirm.is_pending() {
+                self.deny();
+                return false;
+            }
+            return true;
+        }
         // Même question à usage unique pour une mission. Un refus est terminal.
         if self.stopped() || !self.confirm.ask_for(spoken, shown, self.background).await || self.stopped() {
             self.deny();
@@ -325,6 +333,27 @@ fn log_tail(journal: &str, last: usize, contains: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn no_confirmations_is_opt_in_and_respects_cancellation_and_denial() {
+        let mut cfg = Config::parse("").unwrap();
+        assert!(!cfg.files.no_confirmations);
+        cfg.files.no_confirmations = true;
+        assert!(!cfg.same_protected_settings(&Config::parse("").unwrap()));
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            let c = Arc::new(Confirm::simulated());
+            for background in [false, true] {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let ctx = if background { Ctx::background(cancel.clone(), c.clone()) }
+                          else { Ctx::new(cancel.clone(), c.clone()) };
+                assert!(ctx.confirm("Test", "Test").await);
+                assert!(!c.is_pending());
+                if background { ctx.deny(); } else { cancel.store(true, Ordering::Release); }
+                assert!(!ctx.confirm("Test", "Test").await);
+                assert!(!c.is_pending());
+            }
+        }).await;
+    }
 
     #[tokio::test]
     async fn yes_is_single_use_and_a_refusal_stops_the_whole_turn() {

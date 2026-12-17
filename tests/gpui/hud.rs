@@ -54,7 +54,8 @@ pub fn check(test: &mut TestAppContext) {
         assert!(title.top() >= px(0.) && title.bottom() <= b.top());
         assert!(b.left() >= px(0.) && b.right() <= px(HUD_WIDTH) && b.bottom() <= px(height));
         let heading = state.label();
-        let counter = unread_label(123).unwrap();
+        let counter = if state == State::Confirm { "M : 1N : 99+".to_string() }
+            else { format!("1 mission{}", unread_label(123).unwrap()) };
         let mut line: Vec<_> = scene.iter().filter(|(x, y, _)| title.contains(&point(px(*x), px(*y)))).collect();
         line.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert!(line.iter().map(|g| g.2).eq(heading.chars().chain(counter.chars())), "clipped title or counter");
@@ -128,13 +129,13 @@ pub fn check(test: &mut TestAppContext) {
 }
 
 // Compteur compact lu sur la ligne de titre, zéro compris, sans couper le titre
-// ni les notifications ; absent hors des modes demandés et devant un accord.
+// ni les notifications, y compris devant un accord ou pendant l’écoute.
 fn missions(view: &Entity<Hud>, cx: &mut VisualTestContext) {
     CLEAR.set(true);
     let unread = unread_label(123).unwrap();
     let shown = [State::Ready, State::Listening, State::Thinking, State::Speaking];
     for state in shown.into_iter().chain([State::Boot, State::Dictation, State::Tool, State::Error, State::Confirm]) {
-        for (running, presented) in [(0, false), (1, false), (123, false), (2, true)] {
+        for (running, presented, messages) in [(0, false, 0), (1, false, 123), (123, false, 123), (2, true, 123), (0, true, 0)] {
             super::begin_frame();
             BOXES.set(None);
             view.update_in(cx, |v, _, cx| {
@@ -142,7 +143,7 @@ fn missions(view: &Entity<Hud>, cx: &mut VisualTestContext) {
                 v.detail = "PTT".into();
                 v.presented = presented.then(|| Arc::new(AtomicBool::new(false)));
                 v.live = "".into();
-                v.unread = 123;
+                v.unread = messages;
                 v.tick(running);
                 cx.notify();
             });
@@ -154,8 +155,11 @@ fn missions(view: &Entity<Hud>, cx: &mut VisualTestContext) {
                 1 => "1 mission".to_string(),
                 n => format!("{n} missions"),
             };
-            let count = if shown.contains(&state) && !presented { count } else { String::new() };
-            let expected: String = [state.label(), count.as_str(), unread.as_str()].concat();
+            let count = if state == State::Confirm { format!("M : {running}") } else { count };
+            let unread = if state == State::Confirm {
+                if messages == 0 { "N : 0" } else { "N : 99+" }
+            } else if messages == 0 { tr("0 notification", "0 notifications") } else { &unread };
+            let expected: String = [state.label(), count.as_str(), unread].concat();
             let mut line: Vec<_> = scene.iter().filter(|(x, y, c)| !c.is_whitespace() && title.contains(&point(px(*x), px(*y)))).collect();
             line.sort_by(|a, b| a.0.total_cmp(&b.0));
             assert!(line.iter().map(|g| g.2).eq(expected.chars().filter(|c| !c.is_whitespace())), "{state:?} {running}: clipped or misplaced mission count");

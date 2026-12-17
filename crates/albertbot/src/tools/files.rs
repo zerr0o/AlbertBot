@@ -405,6 +405,27 @@ mod tests {
 
     // Seules les autorisations sont testées : aucun fichier n'est déplacé.
     #[tokio::test]
+    async fn no_confirmations_can_edit_an_env_file_without_a_ticket() {
+        let (root, files) = sandbox("no-confirm-env", true);
+        let mut cfg = crate::config::Config::default();
+        cfg.files.no_confirmations = true;
+        let path = root.join(".env");
+        std::fs::write(&path, "PORT=8080").unwrap();
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            let confirm = Arc::new(Confirm::simulated());
+            let ctx = Ctx::background(Arc::new(AtomicBool::new(false)), confirm.clone());
+            let args = serde_json::json!({"path":"../.env"});
+            let (read, _) = files.execute("file_read", &args, &ctx, || Ok(())).await.unwrap();
+            assert!(read.contains("PORT=8080"));
+            let change = serde_json::json!({"path":"../.env","old":"8080","new":"8090"});
+            files.execute("file_edit", &change, &ctx, || Ok(())).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "PORT=8090");
+            assert!(!confirm.is_pending());
+        }).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn move_asks_once_for_both_targets_and_a_refusal_is_terminal() {
         let (root, files) = sandbox("move", true);
         let confirm = Arc::new(Confirm::simulated());

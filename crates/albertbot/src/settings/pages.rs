@@ -97,8 +97,13 @@ pub fn number(state: &Entity<InputState>, unit: &'static str) -> Div {
         .child(div().w(px(20.)).text_color(c(MUTED)).child(unit))
 }
 
+const NO_CONFIRM_FR: &str = "Désactivé par défaut. Activé : Albert et les missions de fond utilisent les outils activés sans jamais demander, y compris PowerShell, les opérations hors des dossiers autorisés et les processus de fond. Les réglages ci-dessous sont ignorés mais conservés ; désactivez puis appliquez pour les rétablir. Attention : effets irréversibles possibles (suppression, écrasement, envoi), commandes hors des dossiers autorisés, aucun bac à sable. Aucun droit Windows supplémentaire : vos droits actuels seulement.";
+const NO_CONFIRM_EN: &str = "Off by default. On: Albert and background missions use enabled tools without ever asking, including PowerShell, operations outside the allowed folders and background processes. The settings below are ignored but kept; turn off and apply to restore them. Warning: effects can be irreversible (deletion, overwrite, sending), commands can run outside the allowed folders, no sandbox. No extra Windows rights: your current rights only.";
+
 pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let dirs = &s.cfg.files.allowed_dirs;
+    // Prioritaire sans effacer : les choix ci-dessous sont grisés mais conservés.
+    let all = s.cfg.files.no_confirmations;
     div()
         .child(ui::page_title(tr("Outils", "Tools"), tr("Fichiers · commandes PowerShell", "Files · PowerShell commands")))
         .child(
@@ -152,12 +157,22 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
             ),
         )
         .child(ui::setting_row(
+            tr("Sans confirmation", "No confirmations"),
+            tr(NO_CONFIRM_FR, NO_CONFIRM_EN),
+            ui::toggle("no-confirmations", all, false, cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.cfg.files.no_confirmations = *checked;
+                    cx.notify();
+                },
+            )),
+        ))
+        .child(ui::setting_row(
             tr("Confirmation hors des dossiers autorisés", "Confirm outside allowed folders"),
             tr(
                 "Désactivé par défaut : les outils de fichiers accèdent à tous vos dossiers sans demander. Activez puis appliquez pour qu’une opération hors de ces dossiers exige un oui. Un refus arrête la demande.",
                 "Off by default: file tools can access all your folders without asking. Turn on and apply so each operation outside these folders requires a yes. A refusal stops the request.",
             ),
-            ui::toggle("ask-outside", s.cfg.files.ask_outside, false, cx.listener(
+            ui::toggle("ask-outside", s.cfg.files.ask_outside && !all, all, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.files.ask_outside = *checked;
                     cx.notify();
@@ -170,7 +185,7 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 "Désactivé : l’agent principal exécute PowerShell sans demander, avec vos droits Windows actuels. Une commande peut modifier ou supprimer des fichiers hors des dossiers autorisés. Activez puis appliquez pour demander un accord à chaque commande. S’applique aussi aux missions de fond et aux lancements ou arrêts de processus de fond.",
                 "Off: the main agent runs PowerShell without asking, with your current Windows rights. A command can change or delete files outside the allowed folders. Turn on and apply to approve each command. Also applies to background missions and to starting or stopping background processes.",
             ),
-            ui::toggle("ask-powershell", s.cfg.files.ask_powershell, false, cx.listener(
+            ui::toggle("ask-powershell", s.cfg.files.ask_powershell && !all, all, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.files.ask_powershell = *checked;
                     cx.notify();
@@ -276,4 +291,19 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )
                 .child(input(&b.dump_frames, true)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NO_CONFIRM_FR, NO_CONFIRM_EN};
+
+    #[test]
+    fn no_confirm_warning_names_every_risk() {
+        for needle in ["Désactivé par défaut", "missions", "conservés", "rétablir", "irréversibles", "hors des dossiers autorisés", "aucun bac à sable", "Aucun droit Windows supplémentaire"] {
+            assert!(NO_CONFIRM_FR.contains(needle), "{needle}");
+        }
+        for needle in ["Off by default", "missions", "kept", "restore", "irreversible", "outside the allowed folders", "no sandbox", "No extra Windows rights"] {
+            assert!(NO_CONFIRM_EN.contains(needle), "{needle}");
+        }
+    }
 }

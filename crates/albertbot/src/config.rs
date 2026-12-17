@@ -261,6 +261,8 @@ pub const END_PHRASES: [&str; 4] = ["OK", "Merci", "Stop", "OK, merci"];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Files {
+    /// Activation volontaire, prioritaire sur les demandes individuelles.
+    pub no_confirmations: bool,
     /// Dossiers accessibles aux outils de fichiers, hors chemins protégés.
     /// Partout ailleurs, il demande une confirmation vocale.
     pub allowed_dirs: Vec<String>,
@@ -290,7 +292,7 @@ pub struct McpServer {
 
 impl Default for Files {
     fn default() -> Self {
-        Self { allowed_dirs: Vec::new(), ask_outside: true, ask_powershell: false, shell_timeout_s: None }
+        Self { no_confirmations: false, allowed_dirs: Vec::new(), ask_outside: true, ask_powershell: false, shell_timeout_s: None }
     }
 }
 impl Default for Brain {
