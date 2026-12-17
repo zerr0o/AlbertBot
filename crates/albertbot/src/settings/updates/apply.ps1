@@ -17,7 +17,8 @@ function Restart-Albert {
 $swapped = $false
 $moved = $false
 try {
-    [IO.Directory]::Move($data,$oldData)
+    if ((Test-VoiceData) -ne $hadData) { throw 'Voice data changed during installation' }
+    if ($hadData) { [IO.Directory]::Move($data,$oldData) }
     [IO.Directory]::Move($newData,$data)
     $moved = $true
     [IO.File]::Replace($newExe,$exe,$oldExe)
