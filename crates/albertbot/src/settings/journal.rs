@@ -1,5 +1,5 @@
 //! Page « Journal » : derniers événements de `logs/albertbot-latency.jsonl` et
-//! envoi d'une demande texte à AlbertBot.
+//! envoi d'une demande texte à AlbertBot, performances par tour tirées des mêmes traces.
 use super::ui::{self, c, Kind};
 use super::{field_on, input, line, set, Settings};
 use crate::config;
@@ -15,6 +15,103 @@ const MAX_EVENTS: usize = 200;
 /// Fin du fichier lue à chaque rafraîchissement : assez pour 200 lignes.
 const TAIL_BYTES: u64 = 256 * 1024;
 const MAX_VALUE_CHARS: usize = 80;
+/// Tours affichés dans « Performances par tour ».
+const MAX_TURNS: usize = 20;
+
+/// Jetons d'une catégorie : somme des valeurs déclarées par le fournisseur et
+/// nombre de passes qui les ont déclarées. Jamais d'estimation.
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub struct Declared {
+    sum: u64,
+    passes: u32,
+}
+
+impl Declared {
+    fn add(&mut self, value: Option<&Value>) {
+        if let Some(n) = value.and_then(Value::as_u64) {
+            self.sum = self.sum.saturating_add(n);
+            self.passes += 1;
+        }
+    }
+}
+
+/// Un tour terminé, reconstruit depuis les traces existantes du journal de
+/// latence (`llm_request` iter 0, `llm_first_token`, `llm_reply`, `llm_end`).
+/// Ces lignes ne portent que des nombres : ni texte, ni nom d'outil, ni argument.
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct TurnPerf {
+    epoch_ms: i64,
+    /// Durée totale du tour côté modèle et outils (`llm_end.ms`).
+    ms: u64,
+    first_token_ms: Option<u64>,
+    /// Passes du modèle, passe finale forcée comprise.
+    passes: u32,
+    /// Outils réellement lancés (`llm_end.tool_count`).
+    tools: u64,
+    input: Declared,
+    output: Declared,
+}
+
+/// Tours terminés, du plus ancien au plus récent. Un tour annulé, en erreur
+/// ou coupé par la fenêtre de lecture n'apparaît pas : rien n'est complété.
+pub fn turns(text: &str) -> Vec<TurnPerf> {
+    let mut done = Vec::new();
+    let mut current: Option<TurnPerf> = None;
+    for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        let num = |k: &str| v.get(k).and_then(Value::as_u64);
+        match v.get("event").and_then(Value::as_str).unwrap_or_default() {
+            "llm_request" if num("iter") == Some(0) => current = Some(TurnPerf::default()),
+            "llm_first_token" => if let Some(t) = current.as_mut() {
+                t.first_token_ms = t.first_token_ms.or(num("ms"));
+            },
+            "llm_reply" => if let Some(t) = current.as_mut() {
+                t.passes += 1;
+                t.input.add(v.get("prompt_tokens"));
+                t.output.add(v.get("completion_tokens"));
+            },
+            "llm_end" => if let Some(mut t) = current.take() {
+                match (v.get("epoch_ms").and_then(Value::as_i64), num("ms")) {
+                    (Some(epoch), Some(ms)) if t.passes > 0 => {
+                        t.epoch_ms = epoch;
+                        t.ms = ms;
+                        t.tools = num("tool_count").unwrap_or(0);
+                        done.push(t);
+                    }
+                    _ => (),
+                }
+            },
+            "llm_error" | "app_start" => current = None,
+            _ => (),
+        }
+    }
+    done
+}
+
+/// Secondes à une décimale, séparateur selon la langue.
+fn seconds(ms: u64) -> String {
+    format!("{:.1} s", ms as f64 / 1000.0).replace('.', tr(",", "."))
+}
+
+/// Jetons déclarés : « non déclaré » si aucune passe ne les donne, mention
+/// des passes couvertes si seules certaines les donnent.
+fn tokens(d: Declared, passes: u32) -> String {
+    match d.passes {
+        0 => tr("non déclaré", "not reported").to_string(),
+        n if n >= passes => d.sum.to_string(),
+        n => crate::tr_fmt!("{sum} ({n}/{passes} passes)", "{sum} ({n}/{passes} passes)", sum = d.sum),
+    }
+}
+
+/// Résumé lisible d'un tour, sur une ligne.
+pub fn summary(t: &TurnPerf) -> String {
+    let first = t.first_token_ms.map(|ms| crate::tr_fmt!(" · 1er jeton {s}", " · first token {s}", s = seconds(ms))).unwrap_or_default();
+    crate::tr_fmt!(
+        "{total}{first} · {passes} passe(s) · {tools} outil(s) · entrée {input} · sortie {output}",
+        "{total}{first} · {passes} pass(es) · {tools} tool(s) · input {input} · output {output}",
+        total = seconds(t.ms), passes = t.passes, tools = t.tools,
+        input = tokens(t.input, t.passes), output = tokens(t.output, t.passes),
+    )
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Event {
@@ -29,6 +126,8 @@ pub struct Event {
 pub struct Journal {
     /// Le plus récent d'abord.
     events: Vec<Event>,
+    /// Derniers tours terminés, le plus récent d'abord.
+    turns: Vec<TurnPerf>,
     /// Rangée dépliée, désignée par son horodatage et son nom : la liste est
     /// relue chaque seconde, donc un numéro de rangée ne suffirait pas.
     open: Option<(i64, String)>,
@@ -43,6 +142,7 @@ impl Journal {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
         Self {
             events: Vec::new(),
+            turns: Vec::new(),
             open: None,
             missing: false,
             confirm: None,
@@ -62,10 +162,12 @@ impl Journal {
             Ok(text) => {
                 self.missing = false;
                 self.events = text.lines().rev().filter_map(parse_event).take(MAX_EVENTS).collect();
+                self.turns = turns(&text).into_iter().rev().take(MAX_TURNS).collect();
             }
             Err(_) => {
                 self.missing = true;
                 self.events.clear();
+                self.turns.clear();
             }
         }
     }
@@ -235,6 +337,30 @@ fn privacy(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(deletion(s, cx))
 }
 
+/// Performances des derniers tours terminés de la session, sans contenu.
+fn performance(j: &Journal) -> Div {
+    let section = ui::section(tr("Performances par tour", "Per-turn performance"), Some(tr(
+        "Session en cours, 20 derniers tours terminés. Temps mesuré localement ; jetons tels que déclarés par le fournisseur, jamais estimés.",
+        "Current session, last 20 completed turns. Time measured locally; tokens as reported by the provider, never estimated.")));
+    if j.turns.is_empty() {
+        return section.child(ui::status(FAINT, tr("Aucun tour terminé pour l'instant.", "No completed turn yet.")));
+    }
+    section.child(div().flex().flex_col().children(j.turns.iter().map(|t| {
+        div()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(c(LINE_SOFT))
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_META))
+            .child(div().w(px(60.)).flex_none().text_color(c(FAINT)).child(clock(t.epoch_ms)))
+            .child(div().flex_1().min_w(px(0.)).truncate().text_color(c(MUTED)).child(summary(t)))
+    })))
+}
+
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let j = &s.journal;
     let events = if j.missing {
@@ -307,13 +433,68 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 ),
             ),
         )
+        .child(performance(j))
         .child(privacy(s, cx))
         .child(ui::section(tr("Événements", "Events"), None).child(events))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_event, MAX_VALUE_CHARS};
+    use super::{parse_event, summary, turns, Declared, TurnPerf, MAX_VALUE_CHARS};
+
+    /// Trace simulée, au format écrit par `LatencyLog` : un tour à deux passes,
+    /// un tour annulé, un tour sans jetons, un tour partiel.
+    const TRACE: &str = concat!(
+        r#"{"event":"app_start","t_rel_ms":0,"epoch_ms":10}"#, "\n",
+        r#"{"event":"llm_request","iter":0,"ms":1,"estimated_tokens":900}"#, "\n",
+        r#"{"event":"llm_first_token","ms":420}"#, "\n",
+        r#"{"event":"llm_reply","ms":500,"tool_count":2,"prompt_tokens":1000,"completion_tokens":30}"#, "\n",
+        r#"{"event":"tool_exec","ms":80,"ok":true}"#, "\n",
+        r#"{"event":"llm_request","iter":1,"ms":700}"#, "\n",
+        r#"{"event":"llm_first_token","ms":900}"#, "\n",
+        r#"{"event":"llm_reply","ms":400,"tool_count":0,"prompt_tokens":1200,"completion_tokens":12}"#, "\n",
+        r#"{"event":"llm_end","epoch_ms":2000,"ms":1240,"prompt_tokens":1200,"tool_count":2,"chars":40}"#, "\n",
+        r#"{"event":"llm_request","iter":0,"ms":1}"#, "\n",
+        r#"{"event":"llm_reply","ms":300,"tool_count":1,"prompt_tokens":800}"#, "\n",
+        "coupée sans json\n",
+        r#"{"event":"llm_request","iter":0,"ms":2}"#, "\n",
+        r#"{"event":"llm_reply","ms":250,"tool_count":0}"#, "\n",
+        r#"{"event":"llm_end","epoch_ms":3000,"ms":260,"tool_count":0,"chars":5}"#, "\n",
+        r#"{"event":"llm_request","iter":0,"ms":2}"#, "\n",
+        r#"{"event":"llm_reply","ms":250,"tool_count":1,"prompt_tokens":50}"#, "\n",
+        r#"{"event":"llm_reply","ms":250,"tool_count":0}"#, "\n",
+        r#"{"event":"llm_end","epoch_ms":4000,"ms":600,"tool_count":1}"#, "\n",
+        r#"{"event":"llm_request","iter":0,"ms":2}"#, "\n",
+        r#"{"event":"llm_reply","ms":250,"tool_count":0,"prompt_tokens":9}"#, "\n",
+        r#"{"event":"llm_error","code":"timeout"}"#, "\n",
+        r#"{"event":"llm_end","epoch_ms":5000,"ms":700,"tool_count":0}"#, "\n",
+    );
+
+    #[test]
+    fn turns_aggregate_existing_traces_without_inventing_tokens() {
+        let t = turns(TRACE);
+        assert_eq!(t.len(), 3, "cancelled and failed turns are skipped: {t:?}");
+        assert_eq!(t[0], TurnPerf {
+            epoch_ms: 2000, ms: 1240, first_token_ms: Some(420), passes: 2, tools: 2,
+            input: Declared { sum: 2200, passes: 2 }, output: Declared { sum: 42, passes: 2 },
+        });
+        assert_eq!((t[1].passes, t[1].input, t[1].output), (1, Declared::default(), Declared::default()));
+        assert_eq!((t[1].first_token_ms, t[1].epoch_ms), (None, 3000));
+        assert_eq!((t[2].passes, t[2].tools, t[2].input, t[2].output), (2, 1, Declared { sum: 50, passes: 1 }, Declared::default()));
+    }
+
+    #[test]
+    fn turn_summary_states_missing_and_partial_tokens() {
+        let t = turns(TRACE);
+        let s: Vec<String> = t.iter().map(summary).collect();
+        let missing = |l: &str| l.matches("non déclaré").count() + l.matches("not reported").count();
+        assert_eq!(missing(&s[1]), 2, "{}", s[1]);
+        assert!(s[0].contains("2200") && s[0].contains("42") && (s[0].contains("1,2 s") || s[0].contains("1.2 s")), "{}", s[0]);
+        assert_eq!(missing(&s[0]), 0);
+        assert!(s[2].contains("50 (1/2 passes)"), "{}", s[2]);
+        assert_eq!(missing(&s[2]), 1);
+        assert!(s[1].contains("0,3 s") || s[1].contains("0.3 s"), "{}", s[1]);
+    }
 
     #[test]
     fn event_keeps_useful_fields() {

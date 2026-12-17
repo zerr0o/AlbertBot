@@ -11,6 +11,8 @@ use std::sync::{Arc, RwLock};
 #[serde(default)]
 pub struct Config {
     pub language: Language,
+    /// Vérification GitHub au démarrage, uniquement sur consentement.
+    pub check_updates: bool,
     pub brain: Brain,
     /// Fournisseurs OpenAI-compatibles, par nom. `brain.provider` choisit l'actif.
     pub providers: BTreeMap<String, Provider>,
@@ -721,6 +723,7 @@ mod tests {
     #[test]
     fn new_installation_uses_all_sixteen_switches_without_migrating_older_profiles() {
         let c = new_installation();
+        assert!(!c.check_updates && !Config::parse("").unwrap().check_updates);
         let n = &c.notifications;
         assert!(c.audio.hands_free && c.audio.cues && c.dictation.mute_output);
         assert!(c.agent.computer_use && c.agent.keep_history && c.agent.keep_images);

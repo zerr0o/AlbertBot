@@ -2,6 +2,7 @@
 //! puis une réponse orale ou une fin silencieuse choisie après une action.
 //! Le texte part vers la voix clause par clause, pendant
 //! que le modèle écrit encore.
+mod batch;
 mod look;
 mod methods;
 mod projects;
@@ -302,7 +303,9 @@ fn quick_answer(result: &str, notifications: bool, lang: Language) -> &'static s
 
 /// Durée de cette seule passe et comptes : jamais le texte, les noms ni les arguments.
 fn reply_metrics(ms: u128, reply: &Reply) -> Value {
-    json!({ "ms": ms, "tool_count": reply.calls.len(), "prompt_tokens": reply.prompt_tokens })
+    // Jetons tels que déclarés par le fournisseur : absents, ils restent `null` puis sont omis.
+    json!({ "ms": ms, "tool_count": reply.calls.len(), "prompt_tokens": reply.prompt_tokens,
+        "completion_tokens": reply.completion_tokens })
 }
 
 // Une seule annonce par demande au modèle, jamais par outil ou réessai.
@@ -333,7 +336,8 @@ const READ_BATCH: [&str; 2] = [
 ];
 
 fn system_prompt(cfg: &Config) -> String {
-    let batch = match cfg.language { Language::Fr => READ_BATCH[0], Language::En => READ_BATCH[1] };
+    let lang = (cfg.language == Language::En) as usize;
+    let batch = format!("{} {}", READ_BATCH[lang], batch::ACTION_BATCH[lang]);
     let dirs = crate::access::allowed(&cfg.files.allowed_dirs).join(", ");
     let work = crate::access::work_dir(&cfg.files.allowed_dirs);
     let work = work.display();
@@ -748,6 +752,7 @@ impl Agent {
             // Tous les résultats `tool` d'abord, les captures ensuite : c'est
             // l'ordre que le format OpenAI impose quand il y a plusieurs appels.
             let mut images = Vec::new();
+            let mut pass = batch::Pass::default();
             for step in ctx.batch(&reply.calls) {
                 let call = match step {
                     Ok(call) => call,
@@ -757,6 +762,12 @@ impl Agent {
                         continue;
                     }
                 };
+                // Retenu sans question ni exécution : la preuve est déjà en échec.
+                if let Some(held) = pass.hold(call).filter(|_| !finishing) {
+                    if let Some(log) = &mut tape { log.messages.push(llm::tool_result(call, held)); }
+                    messages.push(llm::tool_result(call, held));
+                    continue;
+                }
                 let key = signature(call);
                 if guard.repeated(key) {
                     proof = Proof::Failed;
@@ -778,6 +789,7 @@ impl Agent {
                     self.run_tool(call, key, &ctx, &text, requested).await
                 };
                 proof.observe(&call.name, ok, &text);
+                pass.record(call, &text);
                 if image.is_some() { archive_image = call.name == "journal_read"; }
                 if let Some(log) = &mut tape { log.messages.push(llm::tool_result(call, &text)); }
                 if guard.check_result(&call.name, &mut text, image.is_none()) {
@@ -873,9 +885,9 @@ mod tests {
     #[test]
     fn reply_metrics_hold_only_counts_and_batch_rule_keeps_dependent_steps_apart() {
         let call = llm::ToolCall { id: "id-secret".into(), name: "file_read".into(), arguments: r#"{"path":"secret"}"#.into() };
-        let reply = Reply { content: "secret".into(), calls: vec![call.clone(), call], prompt_tokens: Some(42) };
+        let reply = Reply { content: "secret".into(), calls: vec![call.clone(), call], prompt_tokens: Some(42), completion_tokens: Some(5) };
         let v = reply_metrics(7, &reply);
-        assert_eq!(v, json!({"ms":7, "tool_count":2, "prompt_tokens":42}));
+        assert_eq!(v, json!({"ms":7, "tool_count":2, "prompt_tokens":42, "completion_tokens":5}));
         assert!(!v.to_string().contains("secret") && !v.to_string().contains("file_read"));
         let [fr, en] = READ_BATCH;
         assert!(fr.contains("indépendantes") && fr.contains("paramètres") && fr.contains("jamais un effet, une confirmation ou une vérification"));

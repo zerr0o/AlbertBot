@@ -94,6 +94,9 @@ impl Alert {
                 else if en { format!("Appointment in {} minutes", (left + 59) / 60) }
                 else { format!("Rendez-vous dans {} minutes", (left + 59) / 60) }
             }
+            Kind::Reminder if self.key.starts_with("release:") => tl(lang,
+                "Une mise à jour d’AlbertBot est disponible dans les réglages.",
+                "An AlbertBot update is available in Settings.").into(),
             Kind::Reminder if self.key.starts_with("watch:") => watch::label(self, lang),
             Kind::Reminder if self.message.is_empty() => tl(lang, "C’est l’heure de ton rappel", "Time for your reminder").into(),
             // Le texte du rappel appartient à l'utilisateur : jamais traduit.
@@ -136,6 +139,13 @@ struct Queue {
 }
 
 impl Queue {
+    // Même file que les surveillances, sans texte provenant de GitHub.
+    fn add_release(&mut self, tag: &str, t: i64) -> bool {
+        let key = format!("release:{}:{tag}", env!("CARGO_PKG_VERSION"));
+        self.alerts.retain(|a| !a.key.starts_with("release:") || a.key == key);
+        self.add(key, Kind::Reminder, t, t + DAY)
+    }
+
     fn add(&mut self, key: String, kind: Kind, now: i64, expires: i64) -> bool {
         if expires <= now || self.alerts.iter().any(|a| a.key == key) { return false; }
         let due = if kind == Kind::Agenda { expires - crate::agenda_watch::LEAD } else { now };
@@ -462,6 +472,12 @@ pub(crate) fn set_readers(readers: Option<&Arc<crate::tools::Registry>>) {
     lock().readers = readers.map(Arc::downgrade).unwrap_or_default();
 }
 
+pub fn update_available(tag: &str) {
+    let mut q = lock();
+    let cfg = config::get();
+    if cfg.check_updates && cfg.notifications.enabled && q.add_release(tag, now()) { save(&q); }
+}
+
 pub fn configure(full: &config::Config) {
     let cfg = &full.notifications;
     let mut q = lock();
@@ -471,7 +487,10 @@ pub fn configure(full: &config::Config) {
     let reset = !cfg.enabled && q.paused_until != 0;
     if reset { q.paused_until = 0; }
     let paused = watch::configure(&mut q, full);
-    if q.clean(now(), cfg) || reset || paused { save(&q); }
+    let before = q.alerts.len();
+    q.alerts.retain(|a| !a.key.starts_with("release:") || (full.check_updates
+        && a.key.starts_with(concat!("release:", env!("CARGO_PKG_VERSION"), ":"))));
+    if q.clean(now(), cfg) || reset || paused || before != q.alerts.len() { save(&q); }
     for a in &mut q.alerts { if a.kind == Kind::Agenda { a.confirmed = false; } }
     // Amorcer le cache une seule fois après restauration, jamais au moment
     // d'un appui. Ne pas retenir le verrou pendant la lecture du journal.
@@ -1023,6 +1042,19 @@ mod tests {
         assert_eq!(q.entries(700,false).len(),1);
         q.sync(462,&[],true,vec![]);
         assert_eq!(q.entries(462,false).len(),1);
+    }
+
+    #[test]
+    fn release_notice_is_localized_and_replaced_not_stacked() {
+        let mut q = Queue::default();
+        assert!(q.add_release("v1.1.0", 100));
+        assert!(!q.add_release("v1.1.0", 110));
+        assert!(q.add_release("v1.2.0", 120));
+        assert_eq!(q.alerts.len(), 1);
+        let a = &q.alerts[0];
+        assert!(a.mission_ref().is_none());
+        assert!(a.spoken(120, Language::Fr).contains("mise à jour"));
+        assert!(a.spoken(120, Language::En).contains("update"));
     }
 
     #[test]

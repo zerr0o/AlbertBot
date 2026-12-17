@@ -219,7 +219,7 @@ impl LatencyLog {
         if let Value::Object(extra) = fields {
             for (key, value) in extra {
                 match key.as_str() {
-                    "ms" | "queued_ms" | "callback_ms" | "clear_ms" | "iter" | "status" | "estimated_tokens" | "prompt_tokens" | "tokens"
+                    "ms" | "queued_ms" | "callback_ms" | "clear_ms" | "iter" | "status" | "estimated_tokens" | "prompt_tokens" | "completion_tokens" | "tokens"
                     | "tool_count" | "minutes" | "edits" | "chars" if value.is_u64() => { map.insert(key, value); }
                     "first_run" | "whisper" | "cuda_kit" | "tap" | "speech" | "ptt" | "ok" | "silent" | "retry" if value.is_boolean() => { map.insert(key, value); }
                     "code" => { map.insert(key, json!(code(value.as_str().unwrap_or_default()))); }
@@ -376,16 +376,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("albert-lat-reply-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
         let path = dir.join("latency.jsonl");
         let log = LatencyLog::new(&path).unwrap();
-        log.event("llm_reply", json!({"ms":12, "tool_count":2, "prompt_tokens":300, "text":"private-marker",
+        log.event("llm_reply", json!({"ms":12, "tool_count":2, "prompt_tokens":300, "completion_tokens":40, "text":"private-marker",
             "name":"private-marker", "args":{"path":"private-marker"}}));
-        log.event("llm_reply", json!({"ms":5, "tool_count":0, "prompt_tokens":null}));
+        log.event("llm_reply", json!({"ms":5, "tool_count":0, "prompt_tokens":null, "completion_tokens":"private-marker"}));
         drop(log);
         let r = rows(&path);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("private-marker"));
         assert_eq!((r[0]["event"].as_str(), r[0]["ms"].as_u64(), r[0]["tool_count"].as_u64(), r[0]["prompt_tokens"].as_u64()),
             (Some("llm_reply"), Some(12), Some(2), Some(300)));
-        assert_eq!(r[0].as_object().unwrap().len(), 6);
-        assert!(r[1].get("prompt_tokens").is_none() && r[1]["tool_count"] == 0);
+        assert_eq!(r[0]["completion_tokens"].as_u64(), Some(40));
+        assert_eq!(r[0].as_object().unwrap().len(), 7);
+        assert!(r[1].get("prompt_tokens").is_none() && r[1].get("completion_tokens").is_none() && r[1]["tool_count"] == 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

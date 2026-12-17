@@ -8,11 +8,18 @@ use crate::i18n::tr;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Atomic};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const API: &str = "https://api.github.com/repos/zerr0o/AlbertBot/releases?per_page=20";
 const PAGE: &str = "https://github.com/zerr0o/AlbertBot/releases/tag/";
 const MAX_BODY: usize = 2 << 20;
+/// Notes de version affichées : texte brut, bornées en caractères et en lignes.
+const MAX_NOTES: usize = 2000;
+const MAX_NOTE_LINES: usize = 30;
+/// Délai avant la vérification au démarrage, pour ne pas ralentir le lancement.
+const STARTUP_DELAY: Duration = Duration::from_secs(8);
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 /// Message (français, anglais), traduit à l'affichage.
@@ -22,22 +29,25 @@ const REFUSED: Failure = ("GitHub a refusé la demande (limite atteinte ?). Rée
 const INVALID: Failure = ("Réponse de GitHub illisible ou trop grande.", "GitHub response unreadable or too large.");
 const UNKNOWN: Failure = ("Version installée non reconnue : comparaison impossible.", "Installed version not recognized: cannot compare.");
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub enum Check {
     #[default]
     Idle,
     Running,
     Latest,
     Found(Update),
-    Installing,
+    /// Octets reçus (partagés avec le téléchargement) et taille attendue.
+    Installing(Arc<AtomicU64>, u64),
     Failed(Failure),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Update {
     tag: String,
     beta: bool,
     asset: Option<download::Asset>,
+    /// Notes de version en texte brut, sans lien actif (voir `notes`).
+    notes: String,
 }
 
 impl Update {
@@ -55,6 +65,74 @@ struct Release {
     prerelease: bool,
     #[serde(default)]
     assets: serde_json::Value,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// Caractères de contrôle, de direction (bidi) et invisibles : jamais affichés.
+fn hidden(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Une ligne Markdown en texte brut : `[texte](url)` et `![alt](url)` gardent
+/// seulement le texte ; titres et puces simplifiés ; caractères cachés retirés.
+fn plain(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find('[') {
+        let (before, after) = rest.split_at(i);
+        let link = after[1..].split_once("](").and_then(|(text, tail)| tail.split_once(')').map(|(_, r)| (text, r)));
+        match link {
+            Some((text, r)) if !text.contains('[') => {
+                out.push_str(before.strip_suffix('!').unwrap_or(before));
+                out.push_str(text);
+                rest = r;
+            }
+            _ => {
+                out.push_str(before);
+                out.push('[');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    let out: String = out.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|&c| !hidden(c)).collect();
+    let t = out.trim();
+    let t = t.trim_start_matches('#').trim_start();
+    match t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+        Some(item) => format!("• {}", item.trim_start()),
+        None => t.to_string(),
+    }
+}
+
+/// Corps GitHub (Markdown) réduit à du texte brut borné, lignes vides fusionnées.
+fn notes(body: &str) -> String {
+    let mut out = String::new();
+    let (mut count, mut lines, mut blank, mut cut) = (0, 0, false, false);
+    for line in body.lines().map(plain) {
+        if line.is_empty() {
+            blank = true;
+            continue;
+        }
+        if lines >= MAX_NOTE_LINES { cut = true; break; }
+        if !out.is_empty() {
+            out.push('\n');
+            if blank { out.push('\n'); }
+        }
+        blank = false;
+        lines += 1;
+        let room = MAX_NOTES.saturating_sub(count);
+        let n = line.chars().count();
+        if n > room {
+            out.extend(line.chars().take(room));
+            cut = true;
+            break;
+        }
+        out.push_str(&line);
+        count += n;
+    }
+    if cut { out.push('…'); }
+    out
 }
 
 /// SemVer 2.0 sans métadonnées de build : `[v]X.Y.Z[-pré.version]`.
@@ -124,7 +202,71 @@ fn pick(current: &str, releases: &[Release]) -> Result<Option<Update>, Failure> 
         })
         .filter(|(v, ..)| compare(v, &now).is_gt())
         .max_by(|a, b| compare(&a.0, &b.0))
-        .map(|(_, beta, r)| Update { tag: r.tag_name.clone(), beta, asset: download::asset(&serde_json::json!({"tag_name":r.tag_name,"assets":r.assets}), &r.tag_name) }))
+        .map(|(_, beta, r)| Update {
+            tag: r.tag_name.clone(),
+            beta,
+            asset: download::asset(&serde_json::json!({"tag_name":r.tag_name,"assets":r.assets}), &r.tag_name),
+            notes: notes(r.body.as_deref().unwrap_or_default()),
+        }))
+}
+
+/// État affiché à partir du résultat d'une vérification.
+fn outcome(result: Result<Option<Update>, Failure>) -> Check {
+    match result {
+        Ok(Some(update)) => Check::Found(update),
+        Ok(None) => Check::Latest,
+        Err(e) => Check::Failed(e),
+    }
+}
+
+/// Dernier résultat de la vérification au démarrage, repris par la fenêtre
+/// de réglages (ouverte avant ou après) tant qu'elle n'a rien vérifié elle-même.
+static PUBLISHED: Mutex<Option<Check>> = Mutex::new(None);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn published() -> Option<Check> {
+    PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Range le résultat et renvoie l'étiquette à signaler si une version plus récente existe.
+fn publish(result: Result<Option<Update>, Failure>) -> Option<String> {
+    let check = outcome(result);
+    let tag = match &check { Check::Found(u) => Some(u.tag.clone()), _ => None };
+    *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(check);
+    tag
+}
+
+/// Vérification au démarrage, une seule fois par processus, sans téléchargement
+/// de l'archive. Appelée seulement si l'option est activée.
+pub(super) fn startup() {
+    if STARTED.swap(true, Atomic::SeqCst) { return; }
+    tokio().spawn(async {
+        tokio::time::sleep(STARTUP_DELAY).await;
+        let result = fetch().await.and_then(|list| pick(CURRENT, &list));
+        if let Some(tag) = publish(result) {
+            crate::inbox::update_available(&tag);
+        }
+    });
+}
+
+/// Si la fenêtre n'a pas encore vérifié, elle reprend le résultat du démarrage.
+fn adopt(s: &mut Settings) {
+    if matches!(s.updates, Check::Idle) {
+        if let Some(check) = published() { s.updates = check; }
+    }
+}
+
+/// Fraction (0 à 1) et texte d'avancement, en Mo.
+fn progress(done: u64, total: u64) -> (f32, String) {
+    let done = done.min(total);
+    let ratio = if total == 0 { 0. } else { done as f32 / total as f32 };
+    let mb = |n: u64| n as f64 / 1_048_576.;
+    (ratio, format!("{:.1} / {:.1} Mo · {} %", mb(done), mb(total), (ratio * 100.).floor() as u32))
+}
+
+fn progress_bar(ratio: f32) -> Div {
+    div().w_full().h(px(6.)).rounded(px(3.)).bg(c(LINE)).overflow_hidden()
+        .child(div().h_full().w(relative(ratio.clamp(0., 1.))).rounded(px(3.)).bg(c(ACCENT)))
 }
 
 fn decode(body: &[u8]) -> Result<Vec<Release>, Failure> {
@@ -162,17 +304,13 @@ async fn fetch() -> Result<Vec<Release>, Failure> {
 }
 
 fn check(s: &mut Settings, cx: &mut Context<Settings>) {
-    if matches!(s.updates, Check::Running | Check::Installing) { return; }
+    if matches!(s.updates, Check::Running | Check::Installing(..)) { return; }
     s.updates = Check::Running;
     let job = tokio().spawn(fetch());
     cx.spawn(async move |this, cx| {
         let result = job.await.unwrap_or(Err(NETWORK)).and_then(|list| pick(CURRENT, &list));
         let _ = this.update(cx, |s, cx| {
-            s.updates = match result {
-                Ok(Some(update)) => Check::Found(update),
-                Ok(None) => Check::Latest,
-                Err(e) => Check::Failed(e),
-            };
+            s.updates = outcome(result);
             cx.notify();
         });
     })
@@ -190,6 +328,7 @@ fn can_restart(s: &Settings) -> Result<(), Failure> {
 }
 
 fn install(s: &mut Settings, cx: &mut Context<Settings>) {
+    adopt(s);
     let Check::Found(update) = &s.updates else { return };
     let Some(asset) = update.asset.clone() else { return };
     if let Err(e) = can_restart(s) {
@@ -197,9 +336,10 @@ fn install(s: &mut Settings, cx: &mut Context<Settings>) {
         cx.notify();
         return;
     }
-    s.updates = Check::Installing;
+    let done = Arc::new(AtomicU64::new(0));
+    s.updates = Check::Installing(done.clone(), asset.size());
     cx.notify();
-    let job = tokio().spawn(install::prepare(asset));
+    let job = tokio().spawn(install::prepare(asset, done));
     cx.spawn(async move |this, cx| {
         let result = job.await.unwrap_or(Err(install::FAILED));
         let _ = this.update(cx, |s, cx| {
@@ -212,18 +352,26 @@ fn install(s: &mut Settings, cx: &mut Context<Settings>) {
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
-    let running = matches!(s.updates, Check::Running);
-    let (color, word) = match &s.updates {
+    let startup = published();
+    let state = match (&s.updates, &startup) {
+        (Check::Idle, Some(check)) => check,
+        _ => &s.updates,
+    };
+    let running = matches!(state, Check::Running);
+    let (color, word) = match state {
         Check::Idle => (FAINT, tr("Non vérifié", "Not checked").to_string()),
         Check::Running => (BLUE, tr("Vérification…", "Checking…").to_string()),
-        Check::Installing => (BLUE, tr("Téléchargement et vérification avant redémarrage…", "Downloading and verifying before restart…").to_string()),
+        Check::Installing(done, total) if done.load(Atomic::Relaxed) < *total => (BLUE, tr("Téléchargement avant redémarrage…", "Downloading before restart…").to_string()),
+        Check::Installing(..) => (BLUE, tr("Vérification et préparation avant redémarrage…", "Verifying and preparing before restart…").to_string()),
         Check::Latest => (GREEN, tr("Aucune version plus récente", "No newer version").to_string()),
         Check::Found(u) if u.beta => (AMBER, crate::tr_fmt!("Préversion disponible : {}", "Pre-release available: {}", u.tag)),
         Check::Found(u) => (AMBER, crate::tr_fmt!("Version disponible : {}", "Version available: {}", u.tag)),
         Check::Failed((fr, en)) => (RED, tr(fr, en).to_string()),
     };
-    let found = match &s.updates { Check::Found(u) => Some(u.url()), _ => None };
-    let available = matches!(&s.updates, Check::Found(u) if u.asset.is_some());
+    let found = match state { Check::Found(u) => Some(u.url()), _ => None };
+    let release_notes = match state { Check::Found(u) if !u.notes.is_empty() => Some(u.notes.clone()), _ => None };
+    let download = match state { Check::Installing(done, total) => Some(progress(done.load(Atomic::Relaxed), *total)), _ => None };
+    let available = matches!(state, Check::Found(u) if u.asset.is_some());
     let panel = ui::section(
         tr("Vérification", "Check for updates"),
         Some(tr(
@@ -248,6 +396,16 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             }),
     )
     .child(ui::status(color, word))
+    .when_some(download, |d, (ratio, text)| d.child(
+        div().flex().flex_col().gap(px(4.))
+            .child(progress_bar(ratio))
+            .child(ui::mono(text).text_color(c(MUTED))),
+    ))
+    .when_some(release_notes, |d, text| d.child(
+        div().flex().flex_col().gap(px(2.))
+            .child(ui::label(tr("Notes de version", "Release notes")))
+            .children(text.lines().map(|line| div().min_h(px(8.)).text_color(c(MUTED)).child(line.to_string()))),
+    ))
     .when(available, |d| d.child(ui::button("update-install", tr("Installer et redémarrer", "Install and restart"), Kind::Primary)
         .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
             if e.click_count() == 1 { install(s, cx); }
@@ -259,17 +417,29 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 "Manual install: quit AlbertBot, download the archive from this official page, then replace albertbot.exe and espeak-ng-data in the current folder. Keep albertbot.toml and the models, skills, logs and travail folders: they are your profile. API keys stay in Windows Credential Manager.",
             )))
     });
+    let auto = ui::section(tr("Au démarrage", "At startup"), None).child(ui::setting_row(
+        tr("Vérifier au démarrage", "Check at startup"),
+        tr(
+            "Interroge GitHub une fois après le lancement, sans rien télécharger. Signale une version plus récente. Prend effet après « Appliquer », au prochain démarrage.",
+            "Queries GitHub once after launch, without downloading anything. Reports a newer version. Takes effect after \"Apply\", at next startup.",
+        ),
+        ui::toggle("update-startup", s.cfg.check_updates, false, cx.listener(|this, checked: &bool, _, cx| {
+            this.cfg.check_updates = *checked;
+            cx.notify();
+        })),
+    ));
     div()
         .child(ui::page_title(tr("Mises à jour", "Updates"), "GitHub Releases · zerr0o/AlbertBot"))
         .child(panel)
+        .child(auto)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compare, decode, parse, pick, Ordering, Release, CURRENT, INVALID, MAX_BODY, UNKNOWN};
+    use super::{compare, decode, notes, parse, pick, progress, publish, published, Check, Ordering, Release, CURRENT, INVALID, MAX_BODY, MAX_NOTES, MAX_NOTE_LINES, NETWORK, UNKNOWN};
 
     fn rel(tag: &str, draft: bool, prerelease: bool) -> Release {
-        Release { tag_name: tag.into(), draft, prerelease, assets: serde_json::Value::Null }
+        Release { tag_name: tag.into(), draft, prerelease, assets: serde_json::Value::Null, body: None }
     }
 
     fn tag(current: &str, list: &[Release]) -> Option<String> {
@@ -334,5 +504,54 @@ mod tests {
         assert_eq!(tag("1.0.0-beta.2", &list).as_deref(), Some("v1.0.0-beta.3"));
         assert_eq!(decode(b"{}").err(), Some(INVALID));
         assert_eq!(decode(&vec![b' '; MAX_BODY + 1]).err(), Some(INVALID));
+    }
+
+    #[test]
+    fn release_notes_are_bounded_plain_text_without_links() {
+        let body = "## Nouveautés\r\n\r\n- Voir [la doc](https://evil.example/x) et ![logo](https://x/y.png)\r\n* puce\u{202E}inversée\u{200B}\r\n\r\n\r\n\u{1b}[31mrouge [crochet] (parenthèse)";
+        assert_eq!(notes(body), "Nouveautés\n\n• Voir la doc et logo\n• puceinversée\n\n[31mrouge [crochet] (parenthèse)");
+        assert!(!notes(body).contains("https://"));
+        assert_eq!(notes(""), "");
+        assert_eq!(notes("\n \n\t\n"), "");
+        let long = "é".repeat(MAX_NOTES + 50);
+        let cut = notes(&long);
+        assert_eq!(cut.chars().count(), MAX_NOTES + 1);
+        assert!(cut.ends_with('…'));
+        let many = (0..100).map(|i| format!("ligne {i}")).collect::<Vec<_>>().join("\n");
+        let cut = notes(&many);
+        assert_eq!(cut.lines().count(), MAX_NOTE_LINES);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn found_release_carries_its_notes_from_the_github_body() {
+        let payload = br#"[{"tag_name":"v9.0.0","draft":false,"prerelease":false,"body":"- [Correctif](https://x)"},
+                           {"tag_name":"v8.0.0","draft":false,"prerelease":false,"body":null}]"#;
+        let u = pick("1.0.0", &decode(payload).unwrap()).unwrap().unwrap();
+        assert_eq!(u.notes, "• Correctif");
+        let u = pick("1.0.0", &decode(br#"[{"tag_name":"v8.0.0","draft":false,"prerelease":false}]"#).unwrap()).unwrap().unwrap();
+        assert_eq!(u.notes, "");
+    }
+
+    #[test]
+    fn startup_result_is_published_and_reports_only_newer_versions() {
+        // Seul test qui touche l'état partagé : simulation hors ligne.
+        assert_eq!(publish(Err(NETWORK)), None);
+        assert!(matches!(published(), Some(Check::Failed(e)) if e == NETWORK));
+        assert_eq!(publish(Ok(None)), None);
+        assert!(matches!(published(), Some(Check::Latest)));
+        let found = pick("1.0.0", &[rel("v1.2.0", false, false)]).unwrap();
+        assert_eq!(publish(Ok(found)).as_deref(), Some("v1.2.0"));
+        assert!(matches!(published(), Some(Check::Found(u)) if u.tag == "v1.2.0"));
+    }
+
+    #[test]
+    fn download_progress_is_clamped_and_readable() {
+        assert_eq!(progress(0, 0), (0., "0.0 / 0.0 Mo · 0 %".to_string()));
+        let (r, t) = progress(1_048_576, 4 * 1_048_576);
+        assert_eq!(r, 0.25);
+        assert_eq!(t, "1.0 / 4.0 Mo · 25 %");
+        assert_eq!(progress(10, 5).0, 1.);
+        assert_eq!(progress(4_194_303, 4_194_304).1, "4.0 / 4.0 Mo · 99 %");
     }
 }

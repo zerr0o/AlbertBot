@@ -3,6 +3,7 @@
 //! L'URL est reconstruite ici : celle fournie par l'API n'est jamais suivie.
 use super::{Failure, INVALID, NETWORK, REFUSED};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const REPO: &str = "zerr0o/AlbertBot";
@@ -79,6 +80,11 @@ impl Asset {
         format!("https://github.com/{REPO}/releases/download/{}/{}", self.tag, self.name)
     }
 
+    /// Taille exacte publiée, en octets.
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
     /// Empreinte SHA-256 attendue, en hexadécimal minuscule.
     pub(super) fn digest(&self) -> String {
         self.sha256.iter().map(|b| format!("{b:02x}")).collect()
@@ -91,8 +97,10 @@ impl Asset {
     }
 
     /// Requête anonyme sans cookie. Redirections limitées aux hôtes officiels
-    /// en HTTPS, corps borné à la taille annoncée puis vérifié.
-    pub(super) async fn download(&self) -> Result<Vec<u8>, Failure> {
+    /// en HTTPS, corps borné à la taille annoncée puis vérifié. `received`
+    /// suit les octets reçus, pour la barre de progression.
+    pub(super) async fn download(&self, received: &AtomicU64) -> Result<Vec<u8>, Failure> {
+        received.store(0, Ordering::Relaxed);
         let policy = reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 attempt.error("too many redirects")
@@ -130,6 +138,7 @@ impl Asset {
             let Some(chunk) = chunk else { break };
             if (body.len() + chunk.len()) as u64 > self.size { return Err(INVALID); }
             body.extend_from_slice(&chunk);
+            received.store(body.len() as u64, Ordering::Relaxed);
         }
         self.verify(&body)?;
         Ok(body)
@@ -245,5 +254,6 @@ mod tests {
     fn asset_is_cloneable_and_comparable() {
         let a: Asset = asset(&release(entry(b"x")), TAG).unwrap();
         assert_eq!(a.clone(), a);
+        assert_eq!(a.size(), 1);
     }
 }

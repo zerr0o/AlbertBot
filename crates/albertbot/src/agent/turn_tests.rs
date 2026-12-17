@@ -781,3 +781,105 @@ async fn a_finished_reading_is_an_assistant_reply_before_an_implicit_follow_up()
         assert_eq!(history[5], json!({"role":"assistant","content":answer}));
     }).await;
 }
+
+
+fn edit_other(index: usize) -> Value {
+    action(index, "file_edit", r#"{"path":"other.txt","old":"X","new":"XY"}"#)
+}
+
+fn last_results(body: &Value, n: usize) -> Vec<Value> {
+    let messages = body["messages"].as_array().unwrap();
+    let results = messages[messages.len() - n..].to_vec();
+    assert!(results.iter().all(|m| m["role"] == "tool"));
+    results
+}
+
+/// Avancer le tour jusqu’à la prochaine question réelle et la prendre.
+async fn next_question<F: std::future::Future>(turn: &mut std::pin::Pin<Box<F>>, confirm: &Confirm) -> u64 {
+    std::future::poll_fn(|cx| {
+        assert!(turn.as_mut().poll(cx).is_pending());
+        if confirm.is_pending() { Poll::Ready(confirm.simulated_press()) } else { Poll::Pending }
+    }).await
+}
+
+#[tokio::test]
+async fn independent_actions_share_one_model_pass_and_keep_their_proofs() {
+    bilingual(async |c| {
+        fs::write(c.root.0.join("ok/other.txt"), "X").unwrap();
+        let exchange = async {
+            let read = action(2, "file_read", r#"{"path":"note.txt"}"#);
+            let first = c.send(json!({"tool_calls":[edit(0), edit_other(1), read]})).await;
+            assert!(!offers_silence(&first));
+            // Une seule passe suivante, avec les trois résultats dans l’ordre.
+            let second = c.send(json!({"tool_calls":[action(0, "finish_silently", "{}")]})).await;
+            assert!(offers_silence(&second));
+            let results = last_results(&second, 3);
+            for (i, result) in results.iter().enumerate() { assert_eq!(result["tool_call_id"], format!("c{i}")); }
+            assert!(results[0]["content"].as_str().unwrap().starts_with(tr("modifié : ", "edited: ")));
+            assert!(results[1]["content"].as_str().unwrap().contains("other.txt"));
+            assert!(results[2]["content"].as_str().unwrap().contains("AB"));
+        };
+        let (outcome, ()) = tokio::join!(c.agent.turn(tr("Modifie les deux notes.", "Edit both notes.").into(), Arc::default()), exchange);
+        assert!(matches!(outcome, Some(TurnReply::SilentAction)));
+        assert_eq!((c.note().as_str(), fs::read_to_string(c.root.0.join("ok/other.txt")).unwrap().as_str()), ("AB", "XY"));
+        // Gain : deux passes au lieu de quatre pour trois appels successifs et la fin.
+        assert_eq!(c.events("llm_request"), 2);
+        assert_eq!(c.events("tool_exec"), 3);
+        assert!(!c.agent.confirm.is_pending());
+    }).await;
+}
+
+#[tokio::test]
+async fn a_failed_action_holds_later_actions_of_its_pass_but_not_reads_or_a_new_pass() {
+    bilingual(async |c| {
+        let held = tr("Non exécuté : une action précédente", "Not run: an earlier action");
+        let exchange = async {
+            let failed = action(0, "file_edit", r#"{"path":"note.txt","old":"Z","new":"AB"}"#);
+            let read = action(2, "file_read", r#"{"path":"note.txt"}"#);
+            c.send(json!({"tool_calls":[failed, edit(1), read]})).await;
+            let second = c.send(json!({"tool_calls":[edit(0)]})).await;
+            let results = last_results(&second, 3);
+            assert!(results[0]["content"].as_str().unwrap().starts_with("erreur :"));
+            assert!(results[1]["content"].as_str().unwrap().starts_with(held));
+            assert_eq!(results[1]["tool_call_id"], "c1");
+            assert!(!results[2]["content"].as_str().unwrap().starts_with(held));
+            // Passe suivante : l’action retenue n’est ni bloquée ni mémorisée comme faite.
+            let third = c.send(json!({"content":tr("Note modifiée.", "Note edited.")})).await;
+            assert!(last_results(&third, 1)[0]["content"].as_str().unwrap().starts_with(tr("modifié : ", "edited: ")));
+            assert!(!offers_silence(&third));
+        };
+        tokio::join!(c.agent.turn(tr("Modifie la note.", "Edit the note.").into(), Arc::default()), exchange);
+        assert_eq!(c.note(), "AB");
+        assert_eq!(c.events("llm_request"), 3);
+        assert_eq!(c.events("tool_start"), 3);
+        assert_eq!(c.events("repeat_guard"), 0);
+    }).await;
+}
+
+#[tokio::test]
+async fn grouped_actions_keep_one_question_each_and_a_refusal_ends_the_pass() {
+    bilingual(async |c| {
+        fs::write(c.root.0.join("ok/other.txt"), "X").unwrap();
+        let second = action(2, "file_write", r#"{"path":"skills/second.txt","content":"f4-private"}"#);
+        let calls = json!([protected(0), edit(1), second, edit_other(3)]);
+        let mut turn = Box::pin(c.agent.turn(tr("Traite ce lot.", "Process this batch.").into(), Arc::default()));
+        let confirm = &c.agent.confirm;
+        let (_, first) = tokio::join!(c.send(json!({"tool_calls":calls})), next_question(&mut turn, confirm));
+        // Aucun accord global : l’action suivante attend son propre oui.
+        assert!(!c.root.0.join("ok/skills/demo.txt").exists());
+        confirm.answer(first, Some(true));
+        let again = next_question(&mut turn, confirm).await;
+        assert_ne!(first, again);
+        assert!(c.root.0.join("ok/skills/demo.txt").is_file());
+        assert_eq!(c.note(), "AB");
+        confirm.answer(again, Some(false));
+        assert!(turn.await.is_none());
+        assert!(!confirm.is_pending());
+        assert!(!c.root.0.join("ok/skills/second.txt").exists());
+        assert_eq!(fs::read_to_string(c.root.0.join("ok/other.txt")).unwrap(), "X");
+        assert_eq!(c.events("llm_request"), 1);
+        assert_eq!(c.events("tool_start"), 3);
+        let history = c.agent.conversation.messages();
+        assert!(history[1]["content"].as_str().unwrap().contains(tr("restent en place", "have not been undone")));
+    }).await;
+}

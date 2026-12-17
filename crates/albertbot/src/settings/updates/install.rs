@@ -1,6 +1,6 @@
 //! Préparation hors interface. L'assistant n'est fermé qu'après validation du ZIP.
 use super::{download::Asset, Failure};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{path::PathBuf, process::Stdio, sync::{atomic::AtomicU64, Arc}, time::Duration};
 use tokio::{io::AsyncReadExt, process::{Child, Command}};
 
 pub(super) const FAILED: Failure = (
@@ -22,13 +22,14 @@ impl Ready {
 
 const SCRIPT: &str = concat!(include_str!("prepare.ps1"), "\n& {\n", include_str!("extract.ps1"), "\n}\n", include_str!("apply.ps1"));
 
-pub(super) async fn prepare(asset: Asset) -> Result<Ready, Failure> {
+/// `received` suit le téléchargement (octets reçus) pour l'interface.
+pub(super) async fn prepare(asset: Asset, received: Arc<AtomicU64>) -> Result<Ready, Failure> {
     let exe = std::env::current_exe().map_err(|_| FAILED)?;
     if !exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("albertbot.exe")) { return Err(FAILED); }
     let root = exe.parent().ok_or(FAILED)?;
     let data = root.join("espeak-ng-data");
     if !data.is_dir() { return Err(FAILED); }
-    let zip = asset.download().await?;
+    let zip = asset.download(&received).await?;
     let stage = root.join(format!(".albert-update-{}", std::process::id()));
     tokio::fs::create_dir(&stage).await.map_err(|_| FAILED)?;
     let result = async {

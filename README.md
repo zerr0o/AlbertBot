@@ -236,7 +236,17 @@ Limits:
 
 **EN.** Enable notifications and allow a compatible MCP reader (declared read-only, no required arguments). Try “Notify me when the living room temperature exceeds 25 degrees”. The model receives your request and reader descriptions to propose a rule. Check the reader, field, condition and interval before confirming by key. A compatible reader is required. Every 30 seconds to 1 hour, Albert calls it with `{}` and checks a JSON field locally for a change, match or threshold crossing. The first reading sets a baseline without an alert. Periodic readings are not sent to the model. Pause, resume or remove rules in **Settings → Notifications**.
 
+### Actions groupées et performances / Grouped actions and performance
+
+**FR.** Albert peut demander plusieurs actions indépendantes en un seul appel au modèle. Elles restent exécutées dans l’ordre, avec leurs autorisations individuelles. Un refus arrête le lot. **Réglages → Journal** affiche jusqu’à 20 échanges terminés de la session : durée côté agent (hors fin de lecture audio), premier token, appels, outils et tokens d’entrée/sortie déclarés par le fournisseur. Les valeurs partielles ou absentes sont signalées ; les sous-agents ne sont pas inclus.
+
+**EN.** Albert can request several independent actions in one model call. They run in order with separate permissions. A refusal stops the batch. **Settings → History** shows up to 20 completed turns from this session: agent time (excluding remaining audio playback), first token, calls, tools and provider-reported input/output tokens. Partial or missing counts are marked. Subagents are excluded.
+
 ### Mises à jour / Updates
+
+**FR.** Depuis la bêta 6, activez **Vérifier au démarrage** puis appliquez pour consulter GitHub au prochain lancement. L’option est désactivée par défaut. Activez aussi les notifications pour recevoir une alerte. Les notes de version et la progression du téléchargement sont affichées dans cet onglet. L’installation reste sur clic.
+
+**EN.** From beta 6, enable **Check at startup** and apply to query GitHub on next launch. This is off by default. Also enable notifications to receive an alert. The tab shows release notes and download progress. Installation still requires a click.
 
 **FR.** Dans **Réglages → Mises à jour**, cliquez sur **Vérifier les mises à jour**. Une version stable ignore les préversions. Dès la bêta 5, **Installer et redémarrer** télécharge le ZIP Windows officiel, vérifie son SHA-256 fourni par GitHub et prépare les fichiers avant de quitter AlbertBot. Appliquez vos réglages et terminez les missions avant de lancer l’installation. Windows PowerShell et un dossier accessible en écriture sont nécessaires. Pour une installation manuelle, quittez depuis la zone de notification, sauvegardez le profil et remplacez uniquement `albertbot.exe` et `espeak-ng-data`.
 

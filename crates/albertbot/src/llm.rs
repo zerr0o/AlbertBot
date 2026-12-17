@@ -21,7 +21,9 @@ pub struct ToolCall {
 pub struct Reply {
     pub content: String,
     pub calls: Vec<ToolCall>,
+    /// Jetons déclarés par le fournisseur, jamais estimés : `None` s'il ne les envoie pas.
     pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
 }
 
 pub struct Client {
@@ -397,6 +399,7 @@ struct SseParser {
     content: String,
     calls: Vec<ToolCall>,
     prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
     /// `[DONE]` reçu.
     done: bool,
     finish_reason: Option<String>,
@@ -423,6 +426,9 @@ impl SseParser {
         }
         if let Some(pt) = v["usage"]["prompt_tokens"].as_u64() {
             self.prompt_tokens = Some(pt);
+        }
+        if let Some(ct) = v["usage"]["completion_tokens"].as_u64() {
+            self.completion_tokens = Some(ct);
         }
         let delta = &v["choices"][0]["delta"];
         if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
@@ -470,7 +476,7 @@ impl SseParser {
             _ => {}
         }
         self.calls.retain(|c| !c.name.is_empty());
-        Ok(Reply { content: self.content, calls: self.calls, prompt_tokens: self.prompt_tokens })
+        Ok(Reply { content: self.content, calls: self.calls, prompt_tokens: self.prompt_tokens, completion_tokens: self.completion_tokens })
     }
 }
 
@@ -670,6 +676,16 @@ mod tests {
     }
 
     #[test]
+    fn sse_without_usage_never_invents_tokens() {
+        let mut p = SseParser::default();
+        let mut on = |_: &str| {};
+        assert!(!p.line(r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#, &mut on));
+        assert!(!p.line(r#"data: {"choices":[],"usage":{"prompt_tokens":"12","completion_tokens":null}}"#, &mut on));
+        let r = p.finish().unwrap();
+        assert_eq!((r.prompt_tokens, r.completion_tokens), (None, None));
+    }
+
+    #[test]
     fn sse_assembles_text_and_fragmented_tool_calls() {
         let mut p = SseParser::default();
         let mut heard = String::new();
@@ -679,7 +695,7 @@ mod tests {
             r#"data: {"choices":[{"delta":{"content":"jour"}}]}"#,
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"file_read","arguments":"{\"pa"}}]}}]}"#,
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]}}]}"#,
-            r#"data: {"choices":[],"usage":{"prompt_tokens":42}}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#,
             ": commentaire",
         ] {
             assert!(!p.line(line, &mut on));
@@ -688,7 +704,7 @@ mod tests {
         let r = p.finish().unwrap();
         assert_eq!(heard, "Bonjour");
         assert_eq!(r.content, "Bonjour");
-        assert_eq!(r.prompt_tokens, Some(42));
+        assert_eq!((r.prompt_tokens, r.completion_tokens), (Some(42), Some(7)));
         assert_eq!(
             r.calls,
             vec![ToolCall { id: "c1".into(), name: "file_read".into(), arguments: r#"{"path":"a"}"#.into() }]

@@ -200,6 +200,7 @@ impl Parser {
             Some("response.completed") => {
                 self.completed = true;
                 self.reply.prompt_tokens = v["response"]["usage"]["input_tokens"].as_u64();
+                self.reply.completion_tokens = v["response"]["usage"]["output_tokens"].as_u64();
                 return true;
             }
             Some("response.incomplete") => {
@@ -284,6 +285,11 @@ mod tests {
         assert!(p.line(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":63}}}"#, &mut on));
         let r = p.finish().unwrap();
         assert_eq!((heard.as_str(), r.content.as_str(), r.prompt_tokens), ("Bon", "Bon", Some(63)));
+        assert_eq!(r.completion_tokens, None, "output tokens are never estimated");
+        let mut full = Parser::default();
+        assert!(full.line(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":9}}}"#, &mut |_: &str| {}));
+        let both = full.finish().unwrap();
+        assert_eq!((both.prompt_tokens, both.completion_tokens), (Some(5), Some(9)));
         assert_eq!(r.calls, vec![ToolCall { id: "c1".into(), name: "get_time".into(), arguments: "{}".into() }]);
 
         let mut failed = Parser::default();

@@ -619,6 +619,7 @@ impl gpui::Global for Speaker {}
 /// Initialisation unique, au démarrage de l'application gpui.
 pub fn init(cx: &mut App, voice: std::sync::Arc<crate::voice::Voice>) {
     cx.set_global(Speaker(voice));
+    if config::get().check_updates { updates::startup(); }
     gpui_component::init(cx);
     apply_theme(cx);
 }
