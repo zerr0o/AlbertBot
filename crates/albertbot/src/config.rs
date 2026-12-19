@@ -88,12 +88,8 @@ pub struct Notifications {
     /// L’ancienne clé `agenda` était précochée : elle ne vaut pas accord pour une lecture MCP.
     #[serde(rename = "agenda_opt_in")]
     pub agenda: bool,
-    /// Aucune lecture externe implicite. Un nom vide ne désigne jamais un MCP.
+    /// Aucune lecture externe implicite.
     pub rain: bool,
-    pub unreal: bool,
-    pub printer_mcp: String,
-    pub mail_mcp: String,
-    pub stripe_mcp: String,
     /// Bip discret à l'arrivée d'une notification, joué localement.
     pub sound: bool,
     /// Bip aussi de 22 h à 8 h (jamais de voix, jamais en mode Ne pas
@@ -105,7 +101,7 @@ impl Default for Notifications {
     fn default() -> Self {
         Self {
             enabled: true, missions: true, agenda: false, sound: true, night_sound: false,
-            rain: false, unreal: false, printer_mcp: String::new(), mail_mcp: String::new(), stripe_mcp: String::new(),
+            rain: false,
         }
     }
 }
@@ -422,6 +418,21 @@ pub fn work_dir() -> PathBuf {
     root().join("travail")
 }
 
+/// Les connecteurs locaux suivent l’exécutable, même avec un profil déporté.
+pub fn mcp_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned))
+        .unwrap_or_else(root).join("MCP")
+}
+
+pub(crate) fn mcp_hint(lang: crate::i18n::Language) -> String {
+    let path = mcp_dir();
+    let path = path.display();
+    match lang {
+        crate::i18n::Language::Fr => format!("Pour développer un connecteur MCP sur demande, utilise par défaut un sous-dossier dédié de {path}. Fournis la commande et les arguments absolus. Ne l'active pas toi-même."),
+        crate::i18n::Language::En => format!("When asked to build an MCP connector, default to a dedicated subfolder of {path}. Provide the launch command and absolute paths. Do not enable it yourself."),
+    }
+}
+
 /// Dossier des skills : fiches de savoir-faire que le modèle lit à la demande.
 /// Lecture permise ; une modification requiert un accord.
 pub fn skills_dir() -> PathBuf {
@@ -498,6 +509,8 @@ fn new_installation() -> Config {
 /// Premier lancement si le fichier n'existe pas. Une erreur laisse l'ancienne configuration intacte.
 pub fn init() -> anyhow::Result<bool> {
     let (cfg, first_run) = startup_settings(&path())?;
+    // Une installation en lecture seule doit encore pouvoir démarrer.
+    let _ = std::fs::create_dir_all(mcp_dir());
     set(cfg);
     Ok(first_run)
 }
@@ -763,7 +776,7 @@ mod tests {
         assert!(!c.files.ask_outside && !c.files.ask_powershell && c.voice.natural_phrasing && !c.voice.thinking_phrases);
         assert_eq!(c.audio.end_phrases, END_PHRASES);
         assert!(n.enabled && n.missions && n.agenda && n.sound && n.night_sound);
-        assert!(!n.rain && !n.unreal);
+        assert!(!n.rain);
         assert!(c.files.allowed_dirs.is_empty() && c.mcp.is_empty());
         assert_eq!(Config::parse(&toml::to_string(&c).unwrap()).unwrap(), c);
 
@@ -852,10 +865,20 @@ mod tests {
     }
 
     #[test]
+    fn mcp_projects_default_to_a_dedicated_folder_by_the_executable() {
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.parent().unwrap().join("MCP");
+        assert_eq!(mcp_dir(), path);
+        for lang in [crate::i18n::Language::Fr, crate::i18n::Language::En] {
+            assert!(mcp_hint(lang).contains(path.to_str().unwrap()));
+        }
+    }
+
+    #[test]
     fn local_notifications_default_on_and_calendar_requires_opt_in() {
         let local = Notifications::default();
         assert!(local.enabled && local.missions && local.sound && !local.agenda && !local.night_sound);
-        assert!(!local.rain && !local.unreal && local.printer_mcp.is_empty() && local.mail_mcp.is_empty() && local.stripe_mcp.is_empty());
+        assert!(!local.rain);
         assert_eq!(Config::parse("").unwrap().notifications, local);
         assert_eq!(Config::parse("[notifications]\nsound = false").unwrap().notifications,
             Notifications { sound: false, ..local.clone() });
@@ -868,10 +891,8 @@ mod tests {
         let mut cfg = Config::parse("").unwrap();
         cfg.notifications.agenda = true;
         let before = cfg.clone();
-        cfg.notifications.mail_mcp = "Inbox".into();
-        assert!(!cfg.same_protected_settings(&before));
-        cfg.notifications.unreal = true;
         cfg.notifications.rain = true;
+        assert!(!cfg.same_protected_settings(&before));
         let saved = toml::to_string(&cfg).unwrap();
         assert!(saved.contains("agenda_opt_in = true"));
         assert_eq!(Config::parse(&saved).unwrap(), cfg);

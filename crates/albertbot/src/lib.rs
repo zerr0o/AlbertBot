@@ -4,6 +4,7 @@ pub mod access;
 pub mod agent;
 mod agenda_watch;
 pub mod audio;
+pub mod claude;
 pub mod codex;
 pub mod config;
 pub mod confirm;

@@ -1,8 +1,7 @@
 //! Page « Notifications » : alertes des missions et de l'agenda, écoutées à
 //! la demande. AlbertBot ne prend jamais la parole de lui-même.
 //! Surveillances personnalisées : créées par une demande en langage naturel, confirmées
-//! explicitement, puis vérifiées localement. Les anciennes sources dédiées (Unreal,
-//! imprimante, e-mail, Stripe) ne restent visibles que si elles sont configurées, pour les couper.
+//! explicitement, puis vérifiées localement. Restent aussi les fichiers et la pluie.
 //! Les interrupteurs et les sources des surveillances passent par « Appliquer » ; « Suspendre une heure » et
 //! « Tout marquer comme lu » agissent tout de suite sur la boîte de réception.
 //! « Tester le bip » joue le son une fois, sans rien enregistrer.
@@ -154,111 +153,20 @@ fn watch_line(w: &crate::inbox::watch::Info) -> String {
     crate::tr_fmt!("N° {id} · {what}", "No. {id} · {what}") + state
 }
 
-/// Serveurs proposés : ceux activés dans le brouillon, plus la sélection devenue invalide.
-fn mcp_choices(chosen: &str, mut enabled: Vec<String>) -> (Vec<String>, bool) {
-    let stale = !chosen.is_empty() && !enabled.iter().any(|n| n == chosen);
-    if stale { enabled.push(chosen.into()); }
-    (enabled, stale)
-}
-
-/// Choix d'un serveur MCP activé ; « Désactivé » = nom vide. Effet après « Appliquer ».
-fn mcp_row(
-    s: &Settings,
-    cx: &mut Context<Settings>,
-    id: &'static str,
-    (title, about): (&'static str, &'static str),
-    chosen: &str,
-    field: fn(&mut Notifications) -> &mut String,
-) -> Div {
-    let off = !s.cfg.notifications.enabled;
-    let (names, stale) = mcp_choices(chosen, s.cfg.mcp.iter().filter(|(_, m)| m.enabled).map(|(n, _)| n.clone()).collect());
-    let none = names.is_empty();
-    let options = std::iter::once((String::new(), tr("Désactivé", "Off").to_string())).chain(names.into_iter().map(|n| {
-        let text = if stale && n == chosen { crate::tr_fmt!("{n} · indisponible", "{n} · unavailable") } else { n.clone() };
-        (n, text)
-    }));
-    let picker = ui::segmented(options.enumerate().map(|(i, (value, text))| {
-        ui::segment((id, i), text, value == chosen).when(!off, |d| {
-            d.on_click(cx.listener(move |this, _, _, cx| {
-                *field(&mut this.cfg.notifications) = value.clone();
-                cx.notify();
-            }))
-        })
-    }))
-    .when(off, |d| d.opacity(0.5));
-    ui::block(title)
-        .py(px(14.))
-        .border_t_1()
-        .border_color(c(LINE))
-        .child(ui::help(about))
-        .child(picker)
-        .when(none, |d| d.child(ui::help(tr("Aucun serveur MCP activé (page Serveurs MCP).", "No MCP server enabled (MCP servers page)."))))
-}
-
-/// Anciennes sources dédiées encore configurées, dans les réglages appliqués ou le brouillon.
-/// Elles restent visibles tant qu'il faut pouvoir les couper ; aucune n'est proposée sinon.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Legacy { unreal: bool, printer: bool, mail: bool, stripe: bool }
-
-impl Legacy {
-    fn any(self) -> bool { self.unreal || self.printer || self.mail || self.stripe }
-}
-
-fn legacy(applied: &Notifications, draft: &Notifications) -> Legacy {
-    let on = |f: fn(&Notifications) -> bool| f(applied) || f(draft);
-    Legacy {
-        unreal: on(|n| n.unreal),
-        printer: on(|n| !n.printer_mcp.is_empty()),
-        mail: on(|n| !n.mail_mcp.is_empty()),
-        stripe: on(|n| !n.stripe_mcp.is_empty()),
-    }
-}
-
-/// Météo, puis les anciennes sources configurées. Effet après « Appliquer ».
-fn sources(s: &Settings, cx: &mut Context<Settings>, kept: Legacy) -> Div {
+/// Pluie, seule source réglée ici. Effet après « Appliquer ».
+fn rain(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let n = &s.cfg.notifications;
-    let off = !n.enabled;
-    div()
-        .child(switch_row(
-            cx,
-            "n-rain",
-            (tr("Pluie", "Rain"), tr(
-                "« Préviens-moi quand il va pleuvoir à Lyon. » La ville dictée est envoyée à Open-Meteo.",
-                "\"Notify me when it will rain in Lyon.\" The spoken city is sent to Open-Meteo.",
-            )),
-            n.rain,
-            off,
-            |n, v| n.rain = v,
-        ))
-        .when(kept.any(), |d| {
-            d.child(div().pt(px(14.)).border_t_1().border_color(c(LINE)).child(ui::help(tr(
-                "Anciennes sources, affichées car encore configurées. Désactivez-les ici ; les nouvelles demandes deviennent des surveillances personnalisées.",
-                "Older sources, shown because they are still set up. Turn them off here; new requests become custom watches.",
-            ))))
-        })
-        .when(kept.unreal, |d| d.child(switch_row(
-            cx,
-            "n-unreal",
-            (tr("Compilations Unreal", "Unreal builds"), tr(
-                "Lit la fin du journal local UnrealBuildTool.",
-                "Reads the end of the local UnrealBuildTool log.",
-            )),
-            n.unreal,
-            off,
-            |n, v| n.unreal = v,
-        )))
-        .when(kept.printer, |d| d.child(mcp_row(s, cx, "n-printer", (tr("Imprimante 3D", "3D printer"), tr(
-            "Fin d’impression, par le serveur MCP choisi.",
-            "Print completion, through the chosen MCP server.",
-        )), &n.printer_mcp, |n| &mut n.printer_mcp)))
-        .when(kept.mail, |d| d.child(mcp_row(s, cx, "n-mail", (tr("E-mails", "Email"), tr(
-            "E-mails d’un expéditeur, par le serveur MCP choisi.",
-            "Emails from a sender, through the chosen MCP server.",
-        )), &n.mail_mcp, |n| &mut n.mail_mcp)))
-        .when(kept.stripe, |d| d.child(mcp_row(s, cx, "n-stripe", ("Stripe", tr(
-            "Paiements réussis, par le serveur MCP choisi.",
-            "Successful payments, through the chosen MCP server.",
-        )), &n.stripe_mcp, |n| &mut n.stripe_mcp)))
+    switch_row(
+        cx,
+        "n-rain",
+        (tr("Pluie", "Rain"), tr(
+            "« Préviens-moi quand il va pleuvoir à Lyon. » La ville dictée est envoyée à Open-Meteo.",
+            "\"Notify me when it will rain in Lyon.\" The spoken city is sent to Open-Meteo.",
+        )),
+        n.rain,
+        !n.enabled,
+        |n, v| n.rain = v,
+    )
 }
 
 /// Explication locale d'une surveillance personnalisée ; rien n'est demandé au modèle.
@@ -348,8 +256,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let n = &s.cfg.notifications;
     let off = !n.enabled;
     // Les actions immédiates suivent les réglages appliqués, pas ceux en cours d'édition.
-    let applied = crate::config::get();
-    let live = applied.notifications.enabled;
+    let live = crate::config::get().notifications.enabled;
     div()
         .child(ui::page_title("Notifications", tr("Missions · agenda · surveillances · écoute à la demande", "Missions · calendar · watches · listen on demand")))
         .child(
@@ -385,7 +292,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             off,
             |n, v| n.agenda = v,
         ))
-        .child(sources(s, cx, legacy(&applied.notifications, n)))
+        .child(rain(s, cx))
         .child(switch_row(
             cx,
             "n-sound",
@@ -429,7 +336,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
 #[cfg(test)]
 mod tests {
     // Imports explicites : le glob `gpui::*` apporte un attribut `test` qui masque celui de std.
-    use super::{legacy, may_test_chime, mcp_choices, night_locked, pause_action, state, visible, Legacy, CUSTOM, CUSTOM_EN, HOW, SHOWN};
+    use super::{may_test_chime, night_locked, pause_action, state, visible, CUSTOM, CUSTOM_EN, HOW, SHOWN};
     use crate::config::Notifications;
 
     #[test]
@@ -486,32 +393,6 @@ mod tests {
         for (p, s, v) in [(true, false, false), (false, true, false), (false, false, true)] {
             assert!(!may_test_chime(p, s, v));
         }
-    }
-
-    #[test]
-    fn mcp_choices_keep_only_a_stale_selection() {
-        let on = || vec!["bambu".to_string(), "gmail".to_string()];
-        assert_eq!(mcp_choices("", on()), (on(), false));
-        assert_eq!(mcp_choices("gmail", on()), (on(), false));
-        let (names, stale) = mcp_choices("ghost", on());
-        assert!(stale);
-        assert_eq!(names, ["bambu", "gmail", "ghost"]);
-        assert_eq!(mcp_choices("", vec![]), (vec![], false));
-    }
-
-    #[test]
-    fn older_sources_stay_reachable_only_while_set_up() {
-        let off = Notifications::default();
-        assert!(!legacy(&off, &off).any(), "no dedicated source offered by default");
-        let set = Notifications { unreal: true, printer_mcp: "bambu".into(), mail_mcp: "gmail".into(), stripe_mcp: "stripe".into(), ..off.clone() };
-        let all = Legacy { unreal: true, printer: true, mail: true, stripe: true };
-        // Appliquée ou encore dans le brouillon : la rangée reste pour pouvoir la couper.
-        assert_eq!(legacy(&set, &off), all);
-        assert_eq!(legacy(&off, &set), all);
-        let mail = Notifications { mail_mcp: "gmail".into(), ..off.clone() };
-        assert_eq!(legacy(&off, &mail), Legacy { mail: true, ..Legacy::default() });
-        // La météo n'est pas une ancienne source : son interrupteur reste toujours.
-        assert!(!legacy(&Notifications { rain: true, ..off.clone() }, &off).any());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Page « Voix » : moteur local (Piper, Kokoro, Supertonic) ou service en ligne compatible OpenAI.
 use super::pages::{num, number};
 use super::ui::{self, Kind};
-use super::{field, field_on, go, input, line, set, Page, Settings};
+use super::{field, field_on, go, input, line, lines, set, Page, Settings};
 use crate::config::VoiceCfg;
 use crate::i18n::{language, tr, Language};
 use crate::secrets;
@@ -84,10 +84,6 @@ pub fn reload(s: &mut Settings) {
     s.voice.installed = crate::tts::ENGINES.map(|e| (e.0, crate::tts::voices(e.0))).to_vec();
     s.voice.voices = s.voice.installed.iter().find(|e| e.0 == s.cfg.voice.provider).map(|e| e.1.clone()).unwrap_or_default();
     s.voice.key_stored = secrets::stored(SECRET).is_some();
-}
-
-fn lines(s: InputState) -> InputState {
-    s.auto_grow(2, 8)
 }
 
 /// Message d'erreur si le dictionnaire de prononciation est invalide.

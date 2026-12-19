@@ -105,7 +105,6 @@ function Prepare-Form {
 
     $page = Read-Source (Join-Path $src 'settings/model.rs')
     $page = Replace-One $page '//! Page' '// Page'
-    $page = Replace-One $page 'set, tokio, unique_name' 'set, unique_name'
     $page = Replace-One $page (Slice $page 'fn list_models(' '/// Ce que l') 'fn list_models(_: &mut Settings, _: &mut Context<Settings>) { panic!("no real list") }'
     $page = Replace-One $page 'reqwest::Url' 'gpui::http_client::Url'
     $list = '.children(s.cfg.providers.keys().map('
@@ -152,10 +151,10 @@ function Prepare-Form {
     $skills = Read-Source (Join-Path $src 'settings/skills.rs')
     Save-Probe 'method_view.rs' (Slice $skills 'fn method_name(' 'pub fn render(')
     Save-Probe 'skills.rs' (Read-Source (Join-Path $PSScriptRoot 'skills.rs'))
-    # Vraies sections « Surveillances » et « Surveillances personnalisées », réglages des sources
-    # (météo, anciennes sources configurées) ; état, règles et commandes simulés par watches.rs.
+    # Vraies sections « Surveillances » et « Surveillances personnalisées », vrai interrupteur
+    # « Pluie » ; état, règles et commandes simulés par watches.rs.
     $notifications = Read-Source (Join-Path $src 'settings/notifications.rs')
-    # Avec les réglages par source (interrupteurs et choix du serveur MCP du brouillon).
+    # Avec la ligne « Pluie » (vrai switch_row).
     $watches = (Slice $notifications 'fn switch_row(' '/// Actions immédiates') + (Slice $notifications '/// Libellé d''une surveillance' 'pub fn render(')
     if (-not $watches.Contains('crate::inbox::watch::')) { throw 'Expected watch view imports' }
     $watches = $watches.Replace('crate::inbox::watch::', 'inbox::watch::')

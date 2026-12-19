@@ -295,7 +295,7 @@ fn load_queue(path: &std::path::Path) -> Queue {
     // Une file vide de secours ne doit jamais écraser des rappels illisibles.
     let blocked = || Queue { write_blocked: true, ..Queue::default() };
     match std::fs::read(path) {
-        Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|_| blocked()),
+        Ok(data) => serde_json::from_slice(&data).map(|mut q| { watch::drop_legacy(&mut q); q }).unwrap_or_else(|_| blocked()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Queue::default(),
         Err(_) => blocked(),
     }
@@ -1179,21 +1179,21 @@ mod tests {
     #[test]
     fn reading_context_numbers_exactly_the_spoken_batch_and_keeps_watches_private() {
         for (lang, title, agenda, run, watch) in [
-            (Language::Fr, "Notifications lues :", "1. Rendez-vous dans 10 minutes", "3. Mission s12 bloquée (exécution 123) : ", "2. Surveillance 7 : nouvel e-mail"),
-            (Language::En, "Notifications read aloud:", "1. Appointment in 10 minutes", "3. Mission s12 blocked (run 123): ", "2. Watch 7 : new email"),
+            (Language::Fr, "Notifications lues :", "1. Rendez-vous dans 10 minutes", "3. Mission s12 bloquée (exécution 123) : ", "2. Surveillance 7 : règle MCP déclenchée"),
+            (Language::En, "Notifications read aloud:", "1. Appointment in 10 minutes", "3. Mission s12 blocked (run 123): ", "2. Watch 7 : MCP rule triggered"),
         ] {
             let mut q = Queue { visible: true, ..Default::default() };
             q.sync(100, &["agenda:opaque".into()], true, vec![("agenda:opaque".into(), 700)]);
             let mut brief = blocked_brief();
             brief.summary = "Jeton password=albert-fictif-12345 conservé.".into();
             q.add_mission("s12:123".into(), Kind::Blocked, 100, brief).unwrap();
-            q.alerts.push(Alert { key: "watch:7:mail".into(), kind: Kind::Reminder, due: 101, expires: 101 + DAY,
+            q.alerts.push(Alert { key: "watch:7:custom".into(), kind: Kind::Reminder, due: 101, expires: 101 + DAY,
                 shown: None, read: None, message: "Léa Martin <lea@exemple.test>".into(), confirmed: true, brief: None });
             q.add("s13:456".into(), Kind::Done, 100, 100 + DAY);
             let before = summary(&q, 102, lang).unwrap().text;
             let reading = summary(&q, 102, lang).unwrap();
             assert_eq!(reading.text, before);
-            assert_eq!(reading.keys, ["agenda:opaque", "watch:7:mail", "s12:123"]);
+            assert_eq!(reading.keys, ["agenda:opaque", "watch:7:custom", "s12:123"]);
             let lines: Vec<_> = reading.context.lines().collect();
             assert_eq!(lines.len(), 4, "{}", reading.context);
             assert_eq!(lines[0], title);

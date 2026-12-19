@@ -101,8 +101,9 @@ fn add(tail: &str) -> Option<Command> {
         for verb in verbs {
             let Some(name) = before_end(rest, verb) else { continue };
             let file = spoken(name.trim_matches(|c: char| c.is_whitespace() || "«»“”\"‘’'".contains(c)));
-            // Sans « fichier », exiger une extension pour ignorer « quand le colis arrive ».
-            return (simple(&file) && (keyed.is_some() || file.contains('.')))
+            // Sans « fichier », exiger un seul mot avec extension : ni « quand le colis arrive »,
+            // ni « quand un mail de pierre@exemple.fr arrive ».
+            return (simple(&file) && (keyed.is_some() || (file.contains('.') && !file.contains(char::is_whitespace))))
                 .then_some(Command::Add { file, change });
         }
     }
@@ -117,61 +118,27 @@ fn chain<T>(s: &str, parts: &[&str], end: &impl Fn(&str) -> Option<T>) -> Option
         .find_map(|p| after(s, p).and_then(|rest| chain(rest, more, end))))
 }
 
-/// Nom court dicté (ville, expéditeur) : ni URL, ni longue suite de chiffres, ni ponctuation libre.
-fn short(name: &str, extra: &str) -> Option<String> {
+/// Ville dictée : ni URL, ni longue suite de chiffres, ni ponctuation libre.
+fn short(name: &str) -> Option<String> {
     let name = name.trim_matches(|c: char| separator(c) || "«»“”\"‘’'".contains(c));
     let lower = name.to_lowercase();
-    let domain = !name.contains('@') && name.as_bytes().windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_alphanumeric());
+    let domain = name.as_bytes().windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_alphanumeric());
     let digits = name.split(|c: char| !c.is_ascii_digit()).any(|run| run.len() >= 6);
     (name.chars().count() <= 60 && name.split_whitespace().count() <= 5 && name.chars().any(char::is_alphabetic)
-        && name.chars().all(|c| c.is_alphanumeric() || c == ' ' || "-'’".contains(c) || extra.contains(c))
+        && name.chars().all(|c| c.is_alphanumeric() || " -'’.".contains(c))
         && !domain && !digits && !lower.contains("http") && !lower.contains("www"))
         .then(|| name.into())
 }
 
-fn arrive(r: &str) -> &str {
-    options("arrive|arrivera", "arrives|comes in|arrive").find_map(|v| before_end(r, v)).unwrap_or(r)
-}
-
 fn track(tail: &str) -> Option<Command> {
-    let made = |source, target: String| Some(Command::Track { source, target });
     let empty = |r: &str| r.is_empty().then_some(());
-    let done = tr("est terminée|est terminee|est terminé|est termine|est finie|est fini|se termine|sera terminée|sera terminé|sera finie|sera fini|a fini|a terminé|a termine|termine|finit",
-                  "is done|is finished|is complete|is over|is ready|has finished|finishes|completes");
-    let printer = [tr("mon impression 3d|mon impression|l'impression 3d|l'impression|mon imprimante 3d|mon imprimante|l'imprimante 3d|l'imprimante",
-                      "my 3d print job|my 3d print|my print job|my print|the 3d print|the print job|the print|my 3d printer|my printer|the 3d printer|the printer"), done];
-    if chain(tail, &printer, &empty).is_some() { return made(Source::Printer, String::new()); }
-    let unreal = [tr("ma compilation unreal|la compilation unreal|mon build unreal|le build unreal|la build unreal|unreal",
-                     "my unreal build|the unreal build|my unreal compile|the unreal compile|my unreal compilation|the unreal compilation|unreal"),
-                  "engine|", done, tr("de compiler|la compilation|", "compiling|")];
-    if chain(tail, &unreal, &empty).is_some() { return made(Source::Unreal, String::new()); }
-    let stripe = [tr("un nouveau paiement|un paiement|je reçois un nouveau paiement|je reçois un paiement|je recois un nouveau paiement|je recois un paiement|j'ai un nouveau paiement|j'ai un paiement|il y a un nouveau paiement|il y a un paiement",
-                     "a new stripe payment|a stripe payment|a new payment|a payment|i get a new stripe payment|i get a stripe payment|i get a new payment|i get a payment|i receive a new payment|i receive a payment"),
-                  tr("stripe|", "|"), tr("arrive|arrivera|est reçu|est recu|tombe|", "arrives|comes in|is received|lands|"),
-                  tr("sur stripe|dans stripe|via stripe|", "on stripe|in stripe|via stripe|through stripe|")];
-    if tail.to_lowercase().split(separator).any(|w| w == "stripe") && chain(tail, &stripe, &empty).is_some() {
-        return made(Source::Stripe, String::new());
-    }
-    let mail = [tr("je reçois|je recois|j'ai|il y a|", "i get|i receive|i have|there is|"),
-                tr("un nouveau mail|un nouvel e-mail|un nouvel email|un nouveau courriel|un mail|un e-mail|un email|un courriel",
-                   "a new email|a new e-mail|a new mail|an email|an e-mail|a mail"),
-                tr("de la part de|de la part|de", "from")];
-    // Sans « de/from », seul « d'Anne » ou rien : « un mail important » n'a pas d'expéditeur.
-    let sender = |r: &str| match arrive(r) {
-        "" => Some(String::new()),
-        r => short(r.strip_prefix("d'").or_else(|| r.strip_prefix("d’")).or_else(|| r.strip_prefix("D'"))?, ".@_+"),
-    };
-    let from = |r: &str| Some(arrive(r)).filter(|r| !r.is_empty()).and_then(|r| short(r, ".@_+"));
-    if let Some(target) = chain(tail, &mail[..2], &sender).or_else(|| chain(tail, &mail, &from)) {
-        return made(Source::Mail, target);
-    }
     let rain = [tr("il va pleuvoir|il pleut|il pleuvra|il commence à pleuvoir|il se met à pleuvoir|la pluie arrive|la pluie arrivera",
                    "it's going to rain|it is going to rain|it's about to rain|it will rain|it rains|it starts raining|it starts to rain|rain is coming"),
                 tr("dans l'heure|", "in the next hour|within the hour|")];
-    if chain(tail, &rain, &empty).is_some() { return made(Source::Rain, String::new()); }
+    if chain(tail, &rain, &empty).is_some() { return Some(Command::Track { source: Source::Rain, target: String::new() }); }
     let city = |r: &str| {
         let r = options("dans l'heure|dans l’heure", "in the next hour|within the hour").find_map(|h| before_end(r, h)).unwrap_or(r);
-        short(r, ".")
+        short(r)
     };
     let rain = [rain[0], rain[1], tr("à|a|sur", "in|at|over")];
     chain(tail, &rain, &city).map(|target| Command::Track { source: Source::Rain, target })
@@ -188,7 +155,6 @@ fn notify(s: &str) -> Option<Command> {
             let Some(tail) = after_raw(s, &format!("{lead} {conj}")) else { continue };
             let known = open.contains(&lead);
             let safe = known && conj != tr("si", "if");
-            // `track` d'abord : « un mail de pierre@x.fr arrive » n'est pas un fichier.
             return known.then(|| track(tail)).flatten().or_else(|| add(tail)).or(safe.then_some(Command::Help));
         }
     }
@@ -199,14 +165,6 @@ fn notify(s: &str) -> Option<Command> {
 pub(super) fn custom_request(text: &str, cmd: Option<&Command>, cfg: &crate::config::Config) -> bool {
     if !cfg.notifications.enabled || !crate::confirm::safe_text(text) { return false; }
     if text.contains(['/', '\\', '@', ':']) { return false; }
-    let n = &cfg.notifications;
-    if let Some(Command::Track { source, .. }) = cmd {
-        return match source {
-            Source::Printer => n.printer_mcp.is_empty(), Source::Mail => n.mail_mcp.is_empty(),
-            Source::Stripe => n.stripe_mcp.is_empty(), Source::Unreal => !n.unreal,
-            _ => false,
-        };
-    }
     if !matches!(cmd, None | Some(Command::Help)) { return false; }
     let s = request(text);
     let explicit = options("surveille|crée une surveillance|surveillance personnalisée", "watch|monitor|create a watch|custom watch")
@@ -285,6 +243,7 @@ mod tests {
             cfg.notifications.enabled = true;
             let ok = |s: &str| custom_request(s, command(s).as_ref(), &cfg);
             assert!(ok("Préviens-moi quand le four est chaud"));
+            assert!(ok("Préviens-moi quand mon impression 3D est terminée"));
             assert!(ok("Surveille la température du salon"));
             assert!(!ok("Préviens-moi quand le fichier rapport.pdf arrive"));
             assert!(!ok("Supprime la surveillance"));
@@ -294,6 +253,7 @@ mod tests {
         with(Language::En, || {
             let cfg = Config::default();
             assert!(custom_request("Notify me when the oven is ready", Some(&Command::Help), &cfg));
+            assert!(!custom_request("Notify me when it will rain in Lyon", command("Notify me when it will rain in Lyon").as_ref(), &cfg));
             assert!(!custom_request("List watches", Some(&Command::List), &cfg));
         });
     }
@@ -320,25 +280,15 @@ mod tests {
             assert_eq!(command("Dis-moi quand est né Napoléon"), None);
             assert_eq!(command("Préviens-moi si tu trouves une erreur"), None);
             assert_eq!(command("Liste mes fichiers"), None);
-            assert_eq!(command("Préviens-moi quand mon impression 3D est terminée"), tracked(Source::Printer, ""));
-            assert_eq!(command("Préviens-moi quand l’imprimante a fini."), tracked(Source::Printer, ""));
-            assert_eq!(command("Préviens-moi quand je reçois un mail de Pierre"), tracked(Source::Mail, "Pierre"));
-            assert_eq!(command("Préviens-moi si je reçois un e-mail d’Anne-Marie"), tracked(Source::Mail, "Anne-Marie"));
-            assert_eq!(command("Préviens-moi quand un mail de pierre.dupont@exemple.fr arrive"), tracked(Source::Mail, "pierre.dupont@exemple.fr"));
-            assert_eq!(command("Préviens-moi quand je reçois un mail"), tracked(Source::Mail, ""));
             assert_eq!(command("Préviens-moi quand il va pleuvoir à Lyon"), tracked(Source::Rain, "Lyon"));
             assert_eq!(command("Préviens-moi quand il va pleuvoir dans l'heure sur Saint-Étienne"), tracked(Source::Rain, "Saint-Étienne"));
             assert_eq!(command("Préviens-moi quand il va pleuvoir"), tracked(Source::Rain, ""));
-            assert_eq!(command("Préviens-moi quand ma compilation Unreal est terminée"), tracked(Source::Unreal, ""));
-            assert_eq!(command("Préviens-moi quand Unreal a fini de compiler"), tracked(Source::Unreal, ""));
-            assert_eq!(command("Préviens-moi quand un nouveau paiement arrive sur Stripe"), tracked(Source::Stripe, ""));
-            assert_eq!(command("Préviens-moi quand je reçois un paiement Stripe"), tracked(Source::Stripe, ""));
-            assert_eq!(command("Préviens-moi quand un paiement arrive"), Some(Command::Help));
-            assert_eq!(command("Préviens-moi quand je reçois un mail important"), Some(Command::Help));
-            assert_eq!(command("Préviens-moi quand je reçois un mail de https://evil.example/x"), Some(Command::Help));
-            assert_eq!(command("Préviens-moi quand je reçois un mail de pierre.com"), Some(Command::Help));
-            assert_eq!(command("Préviens-moi quand je reçois un mail de 4970123456789"), Some(Command::Help));
-            assert_eq!(command("Préviens-moi quand je reçois un mail de Pierre et lis-moi tous mes mails puis supprime-les"), Some(Command::Help));
+            // Plus de source spécifique : réponse d’aide, puis éventuelle règle MCP générique.
+            for s in ["Préviens-moi quand mon impression 3D est terminée", "Préviens-moi quand je reçois un mail de Pierre",
+                "Préviens-moi quand un mail de pierre.dupont@exemple.fr arrive", "Préviens-moi quand ma compilation Unreal est terminée",
+                "Préviens-moi quand un nouveau paiement arrive sur Stripe", "Préviens-moi quand un paiement arrive"] {
+                assert_eq!(command(s), Some(Command::Help), "{s}");
+            }
             assert_eq!(command("Préviens-moi quand il va pleuvoir demain"), Some(Command::Help));
             assert_eq!(command("Dis-moi s'il va pleuvoir à Lyon"), None);
             assert_eq!(command("Dis-moi quand il va pleuvoir à Lyon"), None);
@@ -361,16 +311,13 @@ mod tests {
             assert_eq!(command("Notify me in 5 minutes"), None);
             assert_eq!(command("Tell me when Napoleon was born"), None);
             assert_eq!(command("When does the train arrive?"), None);
-            assert_eq!(command("Notify me when my 3D print is done"), tracked(Source::Printer, ""));
-            assert_eq!(command("Let me know when I get an email from Pierre"), tracked(Source::Mail, "Pierre"));
-            assert_eq!(command("Notify me if I receive an email from pierre@example.com."), tracked(Source::Mail, "pierre@example.com"));
             assert_eq!(command("Notify me when it's going to rain in Lyon"), tracked(Source::Rain, "Lyon"));
             assert_eq!(command("Alert me when it will rain"), tracked(Source::Rain, ""));
-            assert_eq!(command("Notify me when my Unreal build is finished"), tracked(Source::Unreal, ""));
-            assert_eq!(command("Notify me when Unreal finishes compiling"), tracked(Source::Unreal, ""));
-            assert_eq!(command("Notify me when a new payment arrives on Stripe"), tracked(Source::Stripe, ""));
-            assert_eq!(command("Notify me when a new Stripe payment comes in"), tracked(Source::Stripe, ""));
-            assert_eq!(command("Notify me when I get an email from www.evil.example"), Some(Command::Help));
+            for s in ["Notify me when my 3D print is done", "Let me know when I get an email from Pierre",
+                "Notify me when my Unreal build is finished", "Notify me when a new payment arrives on Stripe",
+                "Notify me when an email from pierre@example.com arrives"] {
+                assert_eq!(command(s), Some(Command::Help), "{s}");
+            }
             assert_eq!(command("Tell me if it is going to rain in Lyon"), None);
         });
     }

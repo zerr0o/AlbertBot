@@ -80,19 +80,13 @@ impl Ctx {
 
     pub async fn confirm(&self, spoken: &str, shown: &str) -> bool {
         // Un refus antérieur, Échap et le verrouillage restent prioritaires.
-        if crate::config::get().files.no_confirmations {
-            if self.stopped() || !self.confirm.available() || self.confirm.is_pending() {
-                self.deny();
-                return false;
-            }
-            return true;
-        }
-        // Même question à usage unique pour une mission. Un refus est terminal.
-        if self.stopped() || !self.confirm.ask_for(spoken, shown, self.background).await || self.stopped() {
-            self.deny();
-            return false;
-        }
-        true
+        let allowed = !self.stopped() && if crate::config::get().files.no_confirmations {
+            self.confirm.available() && !self.confirm.is_pending()
+        } else {
+            self.confirm.ask_for(spoken, shown, self.background).await && !self.stopped()
+        };
+        if !allowed { self.deny(); }
+        allowed
     }
 }
 
@@ -125,9 +119,15 @@ impl Registry {
     /// les erreurs de connexion : un serveur en panne n'empêche pas le démarrage.
     pub async fn new(cfg: &Config, desktop: Arc<Desktop>, log_path: std::path::PathBuf) -> (Self, Vec<String>) {
         let (mcp, errors) = mcp::Hub::connect(&cfg.mcp).await;
+        let mut registry = Self::local(cfg, desktop, log_path);
+        registry.mcp = mcp;
+        (registry, errors)
+    }
+
+    pub fn local(cfg: &Config, desktop: Arc<Desktop>, log_path: std::path::PathBuf) -> Self {
         let files = files::Files::new(&cfg.files, &log_path.with_file_name(crate::agent::PROJECTS_FILE));
         let desktop = cfg.agent.computer_use.then_some(desktop);
-        (Self { desktop, files, jobs: process::shared(), skills_dir: crate::config::skills_dir(), mcp, log_path, agenda_wake: Arc::default() }, errors)
+        Self { desktop, files, jobs: process::shared(), skills_dir: crate::config::skills_dir(), mcp: Default::default(), log_path, agenda_wake: Arc::default() }
     }
 
     /// Vrai registre sans bureau ni MCP : seul `root/ok` (créé par l’appelant)
@@ -213,14 +213,6 @@ impl Registry {
     /// Ne passe ni par le modèle ni par le journal.
     pub async fn agenda_read(&self) -> Result<String> {
         self.mcp.agenda_read().await
-    }
-
-    pub(crate) fn watch_name(&self, source: crate::inbox::watch::Source, server: &str) -> Option<&str> {
-        self.mcp.watch_name(source, server)
-    }
-
-    pub(crate) async fn watch_read(&self, source: crate::inbox::watch::Source, server: &str) -> Option<Value> {
-        self.mcp.watch_read(source, server).await
     }
 
     /// Lecteurs MCP génériques (`serveur__outil`) : lecture seule explicite, sans paramètre requis.

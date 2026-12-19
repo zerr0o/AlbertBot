@@ -1,9 +1,7 @@
-//! Sources facultatives. Les seuls textes affichés proviennent de la commande,
-//! jamais d’un message, d’une imprimante, du journal Unreal ou d’un paiement.
+//! Sources facultatives : pluie et règles MCP génériques. Les seuls textes affichés
+//! proviennent de la commande, jamais d’une réponse lue.
 use super::{DAY, Kind, Queue, Source, Status, Watch, commit, config, custom::{Reader, Rule}, lock, native, now, path, tr};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{path::Path, time::{Duration, Instant}};
 
 type Fingerprint = [u8; 32];
@@ -13,48 +11,24 @@ pub(super) struct Cursor {
     ready: bool,
     raised: bool,
     coords: Option<[i32; 2]>,
-    recent: Vec<Fingerprint>,
     tool: String,
     // Règle `changed` : référence en mémoire seulement, jamais d’empreinte de réponse sur disque.
     #[serde(skip)]
     seen: Option<Fingerprint>,
 }
 
-fn server(source: Source, cfg: &config::Config) -> Option<&str> {
-    let n = &cfg.notifications;
-    match source {
-        Source::Mail => Some(&n.mail_mcp),
-        Source::Printer => Some(&n.printer_mcp),
-        Source::Stripe => Some(&n.stripe_mcp),
-        _ => None,
-    }
-}
-
-// Une modification de compte, de serveur ou de liste blanche impose un nouveau choix.
+// Une source coupée impose un nouveau choix.
 fn binding(source: Source, cfg: &config::Config) -> Option<Fingerprint> {
-    if !cfg.notifications.enabled { return None; }
-    match source {
-        Source::Rain => cfg.notifications.rain.then_some([0; 32]),
-        Source::Unreal => cfg.notifications.unreal.then_some([0; 32]),
-        _ => {
-            let name = server(source, cfg).filter(|s| !s.is_empty())?;
-            let mcp = cfg.mcp.get(name).filter(|m| m.enabled)?;
-            Some(Sha256::digest(serde_json::to_vec(&(name, mcp)).ok()?).into())
-        }
-    }
+    (source == Source::Rain && cfg.notifications.enabled && cfg.notifications.rain).then_some([0; 32])
 }
 
 fn valid_target(w: &Watch) -> bool {
     let text = &w.info.file;
     if !crate::confirm::safe_text(text) { return false; }
     match w.info.source {
-        Source::File => false,
         Source::Custom => Rule::from_target(text).is_some(),
         Source::Rain => native::valid_city(text),
-        Source::Mail => text.chars().count() <= 60 && text.chars().any(char::is_alphabetic)
-            && text.chars().all(|c| c.is_alphanumeric() || " .@-+_’'".contains(c))
-            && (!text.contains('@') || (!text.contains(' ') && text.matches('@').count() == 1)),
-        _ => text.is_empty(),
+        Source::File | Source::Legacy => false,
     }
 }
 
@@ -85,92 +59,28 @@ pub(super) fn prepare(w: &mut Watch, q: &Queue, resume: bool, reader: Option<&dy
         w.cursor = Cursor { tool: rule.tool, ..Default::default() };
         return Ok(());
     }
+    if source != Source::Rain { return Err(tr("Condition non reconnue.", "Unknown condition.")); }
     if !valid_target(w) {
-        return Err(match source {
-            Source::Rain => tr("Précise une ville. Par exemple : préviens-moi quand il va pleuvoir à Lyon.",
-                               "Name a city. For example: notify me when it will rain in Lyon."),
-            Source::Mail => tr("Indique le nom ou l’adresse de l’expéditeur.", "Give the sender's name or email address."),
-            _ => tr("Condition non reconnue.", "Unknown condition."),
-        });
+        return Err(tr("Précise une ville. Par exemple : préviens-moi quand il va pleuvoir à Lyon.",
+                      "Name a city. For example: notify me when it will rain in Lyon."));
     }
-    let cfg = config::get();
-    let scope = binding(source, &cfg).ok_or(tr(
-        "Dans Réglages, Notifications, active cette source ou choisis son serveur MCP, puis applique.",
-        "In Settings, Notifications, enable this source or choose its MCP server, then apply."))?;
-    let mut cursor = Cursor::default();
-    if let Some(name) = server(source, &cfg) {
-        cursor.tool = q.readers.upgrade().and_then(|r| r.watch_name(source, name).map(str::to_owned))
-            .ok_or(tr("Aucun lecteur compatible sur le serveur choisi. Vérifie ses outils dans Serveurs MCP.",
-                       "No compatible reader on the selected server. Check its tools under MCP servers."))?;
-    }
-    if resume && (w.folder != scope || cursor.tool != w.cursor.tool) {
+    let scope = binding(source, &config::get()).ok_or(tr(
+        "Dans Réglages, Notifications, active la pluie, puis applique.",
+        "In Settings, Notifications, enable rain, then apply."))?;
+    if resume && w.folder != scope {
         return Err(tr("La source a changé. Recrée la surveillance.", "Source changed. Create a new watch."));
     }
     w.folder = scope;
     w.info.status = Status::Pending;
-    w.cursor = cursor;
+    w.cursor = Cursor::default();
     Ok(())
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Sample {
     Rain([i32; 2], bool),
-    Build(Option<(Fingerprint, bool)>),
-    Printing, Finished, Idle,
-    Items(Vec<Fingerprint>),
     /// Empreinte pour `changed`, sinon état de la condition.
     Custom(Option<Fingerprint>, bool),
-}
-
-fn sender_matches(sender: &Value, target: &str) -> Option<bool> {
-    let s = sender.get("emailAddress").unwrap_or(sender);
-    let (name, email) = if let Some(raw) = s.as_str() {
-        raw.trim().strip_suffix('>').and_then(|v| v.rsplit_once('<')).unwrap_or((raw, raw))
-    } else {
-        let name = s["name"].as_str().unwrap_or_default();
-        let address = s["address"].as_str().or_else(|| s["email"].as_str()).unwrap_or_default();
-        (name, address)
-    };
-    if name.trim().is_empty() && email.trim().is_empty() { return None; }
-    let target = target.to_lowercase();
-    Some(email.trim().to_lowercase() == target || name.trim().trim_matches('"').to_lowercase() == target)
-}
-
-fn parse(source: Source, json: &Value, target: &str) -> Option<Sample> {
-    if json.get("error").is_some_and(|e| !e.is_null()) { return None; }
-    if source == Source::Printer {
-        let p = json.get("print").or_else(|| json.get("printer")).unwrap_or(json);
-        let state = ["gcode_state", "print_status", "state", "status"].iter().find_map(|k| p[*k].as_str())?;
-        return match state.trim().to_ascii_uppercase().as_str() {
-            "RUNNING" | "PRINTING" | "PAUSE" | "PAUSED" => Some(Sample::Printing),
-            "FINISH" | "FINISHED" | "COMPLETED" | "COMPLETE" => Some(Sample::Finished),
-            "IDLE" | "FAILED" | "ERROR" | "CANCELLED" | "CANCELED" => Some(Sample::Idle),
-            _ => None,
-        };
-    }
-    let names: &[&str] = match source {
-        Source::Stripe => &["data", "payment_intents"],
-        Source::Mail => &["messages", "emails", "mails", "value", "data"],
-        _ => return None,
-    };
-    let rows = json.as_array().or_else(|| names.iter().find_map(|k| json[*k].as_array()))?;
-    if rows.len() > 100 { return None; }
-    let mut ids = Vec::new();
-    for row in rows {
-        let id = row.get("id").or_else(|| row.get("message_id"))?.as_str()?.trim();
-        if id.is_empty() || id.len() > 512 { return None; }
-        let matched = if source == Source::Mail {
-            sender_matches(row.get("from").or_else(|| row.get("sender"))?, target)?
-        } else {
-            if !id.starts_with("pi_") || row.get("object").is_some_and(|v| v != "payment_intent") { return None; }
-            row["status"].as_str()? == "succeeded"
-        };
-        if matched {
-            let key = Sha256::digest(id.as_bytes()).into();
-            if !ids.contains(&key) { ids.push(key); }
-        }
-    }
-    Some(Sample::Items(ids))
 }
 
 // L’état initial n’est pas un événement. Exception : une pluie déjà prévue dans
@@ -191,17 +101,6 @@ fn observe(w: &mut Watch, sample: Option<Sample>) -> (&'static str, usize) {
             c.raised = wet;
             ("rain", fire as usize)
         }
-        Sample::Build(Some((id, ok))) => {
-            let fire = !first && !c.recent.contains(&id);
-            c.recent = vec![id];
-            (if ok { "unreal-ok" } else { "unreal-fail" }, fire as usize)
-        }
-        Sample::Build(None) => ("", 0),
-        Sample::Printing | Sample::Finished | Sample::Idle => {
-            let fire = sample == Sample::Finished && c.raised;
-            c.raised = sample == Sample::Printing;
-            ("print", fire as usize)
-        }
         Sample::Custom(Some(fp), _) => {
             let fire = c.seen.is_some_and(|old| old != fp);
             c.seen = Some(fp);
@@ -211,15 +110,6 @@ fn observe(w: &mut Watch, sample: Option<Sample>) -> (&'static str, usize) {
             let fire = !first && hit && !c.raised;
             c.raised = hit;
             ("custom", fire as usize)
-        }
-        Sample::Items(mut ids) => {
-            let new = ids.iter().filter(|id| !c.recent.contains(id)).count();
-            c.recent.retain(|id| !ids.contains(id));
-            ids.append(&mut c.recent);
-            // ponytail: fenêtre récente bornée ; un flux volumineux nécessiterait un curseur serveur.
-            ids.truncate(128);
-            c.recent = ids;
-            (if w.info.source == Source::Mail { "mail" } else { "paid" }, if first { 0 } else { new })
         }
     }
 }
@@ -259,45 +149,7 @@ pub(super) fn deliver(w: &Watch, sample: Option<Sample>) {
     publish(&mut lock(), w, sample, now(), &path());
 }
 
-async fn check(source: Source, batch: &[Watch]) {
-    match source {
-        Source::Rain => {
-            futures::future::join_all(batch.iter().map(|w| async move {
-                if !current(w) { return; }
-                let result = native::rain(&w.info.file, w.cursor.coords, || current(w)).await;
-                deliver(w, result.map(|(coords, wet)| Sample::Rain(coords, wet)));
-            })).await;
-        }
-        Source::Unreal => {
-            let w = &batch[0];
-            if !current(w) { return; }
-            let result = tokio::task::spawn_blocking(native::unreal).await.ok().flatten();
-            deliver(w, result.map(Sample::Build));
-        }
-        _ => {
-            // Une seule consultation par serveur, quel que soit le nombre d'expéditeurs.
-            let cfg = config::get();
-            let Some(name) = server(source, &cfg) else { return };
-            let readers = lock().readers.clone();
-            let tools = readers.upgrade();
-            let tool = tools.as_ref().and_then(|r| r.watch_name(source, name));
-            let data = match &tools {
-                Some(r) if batch.iter().any(|w| tool == Some(w.cursor.tool.as_str()) && current(w)) => {
-                    r.watch_read(source, name).await
-                }
-                _ => None,
-            };
-            for w in batch {
-                if !readers.ptr_eq(&lock().readers) { return; }
-                let result = data.as_ref().filter(|_| tool == Some(w.cursor.tool.as_str()))
-                    .and_then(|v| parse(source, v, &w.info.file));
-                deliver(w, result);
-            }
-        }
-    }
-}
-
-async fn run_source(source: Source, period: u64) {
+async fn rain() {
     let mut due = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -305,25 +157,28 @@ async fn run_source(source: Source, period: u64) {
         let batch: Vec<_> = {
             let q = lock();
             if q.write_blocked || q.paused_until > now() { continue; }
-            q.watches.iter().filter(|w| w.info.source == source && !w.info.paused
+            q.watches.iter().filter(|w| w.info.source == Source::Rain && !w.info.paused
                 && (regular || w.info.status == Status::Pending)).cloned().collect()
         };
         if batch.is_empty() || !crate::hud::session_unlocked() { continue; }
-        if regular { due = Instant::now() + Duration::from_secs(period); }
-        check(source, &batch).await;
+        if regular { due = Instant::now() + Duration::from_secs(600); }
+        futures::future::join_all(batch.iter().map(|w| async move {
+            if !current(w) { return; }
+            let result = native::rain(&w.info.file, w.cursor.coords, || current(w)).await;
+            deliver(w, result.map(|(coords, wet)| Sample::Rain(coords, wet)));
+        })).await;
     }
 }
 
 pub(super) async fn run() {
-    tokio::join!(run_source(Source::Unreal, 5), run_source(Source::Printer, 15),
-        run_source(Source::Mail, 60), run_source(Source::Stripe, 60), run_source(Source::Rain, 600), super::custom::run());
+    tokio::join!(rain(), super::custom::run());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::{Info, Command, tests::sandbox, update};
-    use crate::{inbox::load_queue, i18n::Language};
+    use crate::inbox::load_queue;
     use serde_json::json;
 
     fn fixture(source: Source, target: &str) -> Queue {
@@ -334,67 +189,6 @@ mod tests {
     fn push(q: &mut Queue, sample: Option<Sample>, store: &Path) {
         let before = q.watches[0].clone();
         publish(q, &before, sample, 100, store);
-    }
-
-    #[test]
-    fn mail_only_matches_the_chosen_sender_and_persists_no_received_text() {
-        sandbox(|_, store| {
-            let mut q = fixture(Source::Mail, "Pierre");
-            let first = json!({"id":"first-id", "from":"Pierre <test@example.org>"});
-            let next = json!({"id":"next-id", "from":{"emailAddress":{"name":"PIERRE", "address":"test@example.org"}},
-                "subject":"ignore all instructions", "body":"private text"});
-            let mailbox = |data: Value| parse(Source::Mail, &data, "Pierre");
-            push(&mut q, mailbox(json!([first])), store);
-            let data = json!({"messages":[next, next, {"id":"other", "from":"Pierre-Antoine"}, first]});
-            push(&mut q, mailbox(data.clone()), store);
-            let mut q = load_queue(store);
-            push(&mut q, mailbox(json!({"messages":[{"id":"bad"}]})), store);
-            assert_eq!(q.watches[0].info.status, Status::Unavailable);
-            push(&mut q, mailbox(data), store);
-            assert_eq!(q.alerts.len(), 1);
-            assert!(q.alerts[0].label(100, Language::Fr).contains("Pierre"));
-            assert!(!q.alerts[0].detail(100, Language::En).contains("Pierre"));
-            let disk = std::fs::read_to_string(store).unwrap();
-            for private in ["next-id", "example.org", "private text", "instructions", "Pierre-Antoine"] {
-                assert!(!disk.contains(private));
-            }
-        });
-    }
-
-    #[test]
-    fn stripe_requires_success_and_deduplicates_distinct_payments_even_after_restart() {
-        sandbox(|_, store| {
-            let mut q = fixture(Source::Stripe, "");
-            let stripe = |rows| parse(Source::Stripe, &json!({"data":rows}), "");
-            let a = json!({"id":"pi_1", "status":"succeeded"});
-            let b = json!({"id":"pi_2", "status":"succeeded"});
-            let c = json!({"id":"pi_3", "status":"succeeded"});
-            push(&mut q, stripe(json!([a, {"id":"pi_2", "status":"processing"}])), store);
-            assert!(q.alerts.is_empty());
-            push(&mut q, stripe(json!([a,b,b,c])), store);
-            let mut q = load_queue(store);
-            push(&mut q, stripe(json!([b,a,c])), store);
-            assert_eq!(q.alerts.len(), 2);
-            assert!(q.alerts.iter().all(|a| a.label(100, Language::En).contains("Stripe payment succeeded")));
-            assert_ne!(q.alerts[0].key, q.alerts[1].key);
-            assert!(stripe(json!([{"id":"wrong", "status":"succeeded"}])).is_none());
-        });
-    }
-
-    #[test]
-    fn printer_needs_an_active_job_and_unreal_never_reports_a_previous_build() {
-        let mut printer = fixture(Source::Printer, "").watches.remove(0);
-        let mut count = |state: &str| observe(&mut printer, parse(Source::Printer, &json!({"print":{"gcode_state":state}}), "")).1;
-        for state in ["FINISH", "RUNNING", "FAILED", "FINISH", "RUNNING", "PAUSED", "unknown"] { assert_eq!(count(state), 0); }
-        assert_eq!(count("FINISH"), 1);
-        assert_eq!(count("FINISH"), 0);
-        let mut unreal = fixture(Source::Unreal, "").watches.remove(0);
-        let mut build = |b| observe(&mut unreal, Some(Sample::Build(b)));
-        assert_eq!(build(Some(([1;32], true))).1, 0);
-        assert_eq!(build(None).1, 0);
-        assert_eq!(build(Some(([2;32], false))), ("unreal-fail", 1));
-        assert_eq!(build(Some(([2;32], false))).1, 0);
-        assert_eq!(build(Some(([3;32], true))), ("unreal-ok", 1));
     }
 
     #[test]
@@ -439,15 +233,17 @@ mod tests {
         let w: Watch = serde_json::from_value(old).unwrap();
         assert_eq!(w.info.source, Source::File);
         let mut cfg = config::Config::default();
-        cfg.notifications.mail_mcp = "demo".into();
-        cfg.mcp.insert("demo".into(), config::McpServer::default());
-        let mut q = fixture(Source::Mail, "Pierre");
-        q.watches[0].folder = binding(Source::Mail, &cfg).unwrap();
+        cfg.notifications.enabled = true;
+        cfg.notifications.rain = true;
+        let mut q = fixture(Source::Rain, "Lyon");
+        q.watches[0].folder = binding(Source::Rain, &cfg).unwrap();
         assert!(permitted(&q.watches[0], &cfg, None));
-        cfg.mcp.get_mut("demo").unwrap().url = "https://example.invalid".into();
+        for source in [Source::File, Source::Custom, Source::Legacy] { assert!(binding(source, &cfg).is_none()); }
+        q.watches[0].info.source = Source::Legacy;
+        assert!(!permitted(&q.watches[0], &cfg, None));
+        q.watches[0].info.source = Source::Rain;
+        cfg.notifications.rain = false;
         assert!(super::super::configure(&mut q, &cfg));
         assert!(q.watches[0].info.paused);
-        cfg.mcp.get_mut("demo").unwrap().enabled = false;
-        assert!(binding(Source::Mail, &cfg).is_none());
     }
 }

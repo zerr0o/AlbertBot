@@ -1,6 +1,6 @@
 //! Page « Modèle » : fournisseurs compatibles OpenAI, clé API, effort de raisonnement.
 use super::ui::{self, c, Kind};
-use super::{field, field_on, input, line, set, tokio, unique_name, Settings};
+use super::{field, field_on, input, line, set, unique_name, Settings};
 use crate::config::Provider;
 use crate::i18n::tr;
 use crate::secrets;
@@ -10,15 +10,34 @@ use gpui_component::input::{InputEvent, InputState};
 use serde_json::Value;
 
 /// Ajout rapide : nom, libellé FR, libellé EN, URL de base, variable d'environnement usuelle.
-const PRESETS: [(&str, &str, &str, &str, &str); 6] = [
+const PRESETS: [(&str, &str, &str, &str, &str); 7] = [
     // Abonnement ChatGPT : pas de clé, la connexion est celle de `codex login`.
     ("chatgpt", "ChatGPT · abonnement", "ChatGPT · subscription", crate::codex::BASE_URL, ""),
+    // Abonnement Claude : pas de clé, la connexion est celle de `claude auth login`.
+    ("claude", "Claude · abonnement", "Claude · subscription", crate::claude::BASE_URL, ""),
     ("basalt", "basalt", "basalt", "http://127.0.0.1:8080/v1", ""),
     ("ollama", "Ollama", "Ollama", "http://127.0.0.1:11434/v1", ""),
     ("openai", "OpenAI", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
     ("openrouter", "OpenRouter", "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     ("groq", "Groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
 ];
+
+/// Abonnement sans clé API, reconnu à son URL de base réservée.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Plan {
+    Codex,
+    Claude,
+}
+
+fn plan(base_url: &str) -> Option<Plan> {
+    if crate::codex::is_codex(base_url) {
+        Some(Plan::Codex)
+    } else if crate::claude::is_claude(base_url) {
+        Some(Plan::Claude)
+    } else {
+        None
+    }
+}
 
 /// `none` coupe le raisonnement (réponse vocale la plus rapide) sur les modèles
 /// qui l'acceptent ; il n'est jamais choisi d'office.
@@ -199,15 +218,18 @@ fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Contex
 fn list_models(s: &mut Settings, cx: &mut Context<Settings>) {
     let name = s.model.selected.clone();
     let Some(p) = s.cfg.providers.get(&name) else { return };
-    let subscription = crate::codex::is_codex(&p.base_url);
+    let subscription = plan(&p.base_url);
     let url = format!("{}/models", p.base_url.trim_end_matches('/'));
-    let key = if subscription { None } else { secrets::api_key(&name, &p.api_key_env) };
+    let key = if subscription.is_some() { None } else { secrets::api_key(&name, &p.api_key_env) };
     s.model.lookup_id += 1;
     let lookup_id = s.model.lookup_id;
     s.model.models = Lookup::Running;
-    let job = tokio().spawn(async move {
-        if subscription {
-            return crate::codex::models().await;
+    let job = crate::runtime().spawn(async move {
+        // Abonnements : la session de la CLI officielle, jamais de requête HTTP ici.
+        match subscription {
+            Some(Plan::Codex) => return crate::codex::models().await,
+            Some(Plan::Claude) => return crate::claude::models().await,
+            None => {}
         }
         let mut req = reqwest::Client::new().get(url).timeout(std::time::Duration::from_secs(20));
         if let Some(key) = key {
@@ -261,7 +283,8 @@ fn proof_of(model: &str, lookup: &Lookup) -> Proof {
 
 fn provider_proof(p: Option<&Provider>, lookup: &Lookup) -> Proof {
     let Some(p) = p else { return Proof::Missing };
-    if !reqwest::Url::parse(p.base_url.trim()).is_ok_and(|url|
+    // L'adresse réservée de Claude Code n'est pas HTTP : la CLI fait la connexion.
+    if !crate::claude::is_claude(&p.base_url) && !reqwest::Url::parse(p.base_url.trim()).is_ok_and(|url|
         matches!(url.scheme(), "http" | "https") && url.host().is_some() && url.fragment().is_none() && url.query().is_none()
     ) { return Proof::InvalidUrl; }
     proof_of(&p.model, lookup)
@@ -287,14 +310,18 @@ pub fn proof_text(p: Proof) -> (u32, &'static str) {
 }
 
 /// Action conseillée, toujours depuis la configuration existante.
-fn proof_hint(p: Proof, subscription: bool) -> &'static str {
+fn proof_hint(p: Proof, subscription: Option<Plan>) -> &'static str {
     match p {
         Proof::Missing => tr("Saisissez l'identifiant ou cliquez « Lister les modèles » pour le choisir.", "Type the ID or click \"List models\" to choose it."),
         Proof::InvalidUrl => tr("Saisissez une adresse HTTP ou HTTPS sans paramètres ni fragment.", "Enter an HTTP or HTTPS address without a query or fragment."),
         Proof::Unverified => tr("La liste est facultative. Appliquez les réglages, puis posez une question pour tester la réponse.", "Listing models is optional. Apply the settings, then ask a question to test the response."),
         Proof::Listed => tr("Le fournisseur répond et connaît ce modèle. La première réponse d'AlbertBot reste le vrai test.", "The provider answers and knows this model. AlbertBot's first answer is still the real test."),
         Proof::Absent => tr("Corrigez l'identifiant ou choisissez-le dans la liste, puis cliquez « Réessayer ».", "Fix the ID or choose it in the list, then click \"Retry\"."),
-        Proof::Failed if subscription => tr("Vérifiez la session Codex ou choisissez un autre fournisseur.", "Check your Codex session or choose a different provider."),
+        Proof::Failed if subscription == Some(Plan::Codex) => tr("Vérifiez la session Codex ou choisissez un autre fournisseur.", "Check your Codex session or choose a different provider."),
+        Proof::Failed if subscription == Some(Plan::Claude) => tr(
+            "Vérifiez que Claude Code est installé et connecté (claude auth login), ou choisissez un autre fournisseur.",
+            "Check that Claude Code is installed and signed in (claude auth login), or choose a different provider.",
+        ),
         Proof::Failed => tr("Vérifiez l'URL de base et la clé, puis cliquez « Réessayer ».", "Check the base URL and the key, then click \"Retry\"."),
     }
 }
@@ -393,7 +420,7 @@ pub fn render(s: &Settings, _window: &mut Window, cx: &mut Context<Settings>) ->
 fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let m = &s.model;
     let active = m.selected == s.cfg.brain.provider;
-    let subscription = s.cfg.providers.get(&m.selected).is_some_and(|p| crate::codex::is_codex(&p.base_url));
+    let subscription = s.cfg.providers.get(&m.selected).and_then(|p| plan(&p.base_url));
     let use_it = if active {
         ui::status(GREEN, tr("Fournisseur actif", "Active provider")).into_any_element()
     } else {
@@ -490,16 +517,13 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 .child(div().flex().flex_col().gap(px(4.)).child(ui::status(color, word)).child(ui::help(proof_hint(checked, subscription))))
                 .children(picker),
         )
-        .when(subscription, |d| d.child(ui::help(tr(
-            "Cet abonnement nécessite une session Codex déjà ouverte, pas de clé API. Sinon, choisissez un autre fournisseur et cliquez sur « Utiliser ce fournisseur ».",
-            "This subscription requires an existing Codex session, not an API key. Otherwise choose another provider and click “Use this provider”.",
-        ))))
+        .children(subscription.map(|p| ui::help(plan_help(p))))
         // Une ancienne clé ne sert pas à l’abonnement, mais reste effaçable.
-        .when(subscription && m.key_stored, |d| d.child(
+        .when(subscription.is_some() && m.key_stored, |d| d.child(
             ui::button("remove-unused-key", tr("Effacer la clé inutilisée", "Remove unused key"), Kind::Danger)
                 .on_click(cx.listener(|this, _, window, cx| store_key(this, true, window, cx))),
         ))
-        .when(!subscription, |d| d
+        .when(subscription.is_none(), |d| d
             .child(super::key_block(cx, &m.key, m.key_stored, "k", store_key))
             .child(
                 ui::block(tr("Variable d'environnement de repli", "Fallback environment variable"))
@@ -519,9 +543,23 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
         ))
 }
 
+/// Conditions d'un abonnement, sans promettre la disponibilité d'un modèle.
+fn plan_help(p: Plan) -> &'static str {
+    match p {
+        Plan::Codex => tr(
+            "Cet abonnement nécessite une session Codex déjà ouverte, pas de clé API. Sinon, choisissez un autre fournisseur et cliquez sur « Utiliser ce fournisseur ».",
+            "This subscription requires an existing Codex session, not an API key. Otherwise choose another provider and click “Use this provider”.",
+        ),
+        Plan::Claude => tr(
+            "Cet abonnement utilise la CLI officielle Claude Code, installée et connectée, pas de clé API. Connectez-vous hors d'AlbertBot avec « claude auth login ». Les réponses consomment le quota de votre abonnement Claude Code. sonnet, opus et haiku sont des alias : leur disponibilité n'est pas garantie. Gardez l'URL réservée claude-code://local.",
+            "This subscription uses the official Claude Code CLI, installed and signed in, not an API key. Sign in outside AlbertBot with “claude auth login”. Answers use your Claude Code subscription quota. sonnet, opus and haiku are aliases: their availability is not guaranteed. Keep the reserved URL claude-code://local.",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{filter, model_ids, proof_of, Lookup, Proof};
+    use super::{filter, model_ids, proof_of, Lookup, Plan, Proof};
 
     #[test]
     fn subscription_check_does_not_ask_for_a_key() {
@@ -532,9 +570,35 @@ mod tests {
         for (language, key) in [(Language::Fr, "clé"), (Language::En, "key")] {
             let cfg = Config { language, ..Default::default() };
             TEST_CONFIG.sync_scope(cfg.into(), || {
-                let hint = super::proof_hint(Proof::Failed, true);
+                let hint = super::proof_hint(Proof::Failed, Some(Plan::Codex));
                 assert!(hint.contains("Codex") && !hint.contains(key));
-                assert!(super::proof_hint(Proof::Failed, false).contains(key));
+                let hint = super::proof_hint(Proof::Failed, Some(Plan::Claude));
+                assert!(hint.contains("Claude Code") && hint.contains("claude auth login") && !hint.contains(key));
+                assert!(super::proof_hint(Proof::Failed, None).contains(key));
+            });
+        }
+    }
+
+    #[test]
+    fn claude_preset_uses_the_reserved_url_and_explains_the_plan() {
+        use super::{plan, plan_help, provider_proof, Provider, PRESETS};
+        use crate::config::{Config, TEST_CONFIG};
+        use crate::i18n::Language;
+        let url = crate::claude::BASE_URL;
+        assert!(PRESETS.iter().any(|&(base, _, en, u, env)| base == "claude" && en == "Claude · subscription" && u == url && env.is_empty()));
+        assert_eq!(plan(url), Some(Plan::Claude));
+        assert_eq!(plan(crate::codex::BASE_URL), Some(Plan::Codex));
+        assert_eq!(plan("https://api.anthropic.com/v1"), None);
+        let p = Provider { base_url: url.into(), model: "sonnet".into(), ..Default::default() };
+        assert_eq!(provider_proof(Some(&p), &Lookup::Idle), Proof::Unverified);
+        for (language, words) in [
+            (Language::Fr, ["claude auth login", "quota", "alias", "claude-code://local", "clé"]),
+            (Language::En, ["claude auth login", "quota", "aliases", "claude-code://local", "key"]),
+        ] {
+            let cfg = Config { language, ..Default::default() };
+            TEST_CONFIG.sync_scope(cfg.into(), || {
+                let help = plan_help(Plan::Claude);
+                assert!(words.iter().all(|w| help.contains(w)), "{help}");
             });
         }
     }

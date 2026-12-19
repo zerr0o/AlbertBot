@@ -44,7 +44,9 @@ pub(crate) fn origin(endpoint: &str) -> Option<String> {
 }
 
 impl Client {
-    pub(crate) fn destination(&self) -> Option<String> { origin(&self.url) }
+    pub(crate) fn destination(&self) -> Option<String> {
+        if crate::claude::is_claude(&self.url) { Some("Claude Code · Anthropic".into()) } else { origin(&self.url) }
+    }
 
     /// Client de l'agent principal.
     pub fn new(cfg: &Config) -> Result<Self> {
@@ -61,17 +63,18 @@ impl Client {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let codex = codex::is_codex(&p.base_url);
+        let claude = crate::claude::is_claude(&p.base_url);
         // Ne pas transférer la session de l'abonnement lors d'une redirection.
         let http = reqwest::Client::builder().read_timeout(std::time::Duration::from_secs(120));
         let http = http.redirect(reqwest::redirect::Policy::none());
         let endpoint = if codex { "responses" } else { "chat/completions" };
         Ok(Self {
             http: http.build()?,
-            url: format!("{}/{endpoint}", p.base_url.trim_end_matches('/')),
+            url: if claude { crate::claude::BASE_URL.to_owned() } else { format!("{}/{endpoint}", p.base_url.trim_end_matches('/')) },
             codex,
             model: p.model.clone(),
             effort: effort.to_string(),
-            api_key: if codex { None } else { crate::secrets::api_key(name, &p.api_key_env) },
+            api_key: if codex || claude { None } else { crate::secrets::api_key(name, &p.api_key_env) },
             session_id: format!("albertbot-{nanos}"),
         })
     }
@@ -92,6 +95,11 @@ impl Client {
     /// Envoie `messages` et lit la réponse en flux. `on_text` reçoit chaque
     /// fragment de texte dès son arrivée.
     pub async fn stream(&self, messages: &[Value], tools: &[Value], mut on_text: impl FnMut(&str)) -> Result<Reply> {
+        if crate::claude::is_claude(&self.url) {
+            let reply = crate::claude::ask(&self.model, messages, tools).await?;
+            if !reply.content.is_empty() { on_text(&reply.content); }
+            return Ok(reply);
+        }
         if self.codex {
             let body = codex::request_body(&self.model, &self.effort, &self.session_id, messages, tools);
             let send = |auth: codex::Auth| codex::headers(self.http.post(&self.url), &auth).json(&body).send();
@@ -352,6 +360,8 @@ pub(crate) fn failure_message(code: &str) -> (bool, &'static str) {
         "content_filter" => (false, crate::i18n::tr("Le modèle a refusé de répondre à cette demande.", "The model declined to answer this request.")),
         "quota" => (false, crate::i18n::tr("Le quota du service est épuisé.", "The service quota has been used up.")),
         "rate_limit" => (true, crate::i18n::tr("Le service est saturé de demandes, réessaie dans un instant.", "The service is busy. Please try again in a moment.")),
+        "claude_login" => (false, crate::i18n::tr("Installe Claude Code puis connecte ton abonnement dans le terminal avec claude auth login.", "Install Claude Code and sign in to your subscription in a terminal with claude auth login.")),
+        "claude_cli" => (false, crate::i18n::tr("Claude Code n’a pas pu répondre. Vérifie sa version, le modèle et ton quota.", "Claude Code could not answer. Check its version, the model and your quota.")),
         "not_configured" => (false, crate::i18n::tr("ChatGPT n’est pas connecté. Choisis un fournisseur dans Réglages, page Modèle.", "ChatGPT is not connected. Choose a provider in Settings, on the Model page.")),
         "auth" => (false, crate::i18n::tr("Accès au service impossible. Vérifie la connexion ou la clé dans Réglages, page Modèle.", "Cannot access the service. Check the connection or key in Settings, on the Model page.")),
         "timeout" => (true, crate::i18n::tr("Le service a mis trop de temps à répondre.", "The service took too long to respond.")),

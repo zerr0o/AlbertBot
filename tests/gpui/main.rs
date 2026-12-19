@@ -64,6 +64,11 @@ mod codex {
     pub const BASE_URL: &str = "https://chatgpt.invalid/mock/v1/codex";
     pub fn is_codex(url: &str) -> bool { url.trim_end_matches('/') == BASE_URL }
 }
+mod claude {
+    // Adresse réservée réelle : jamais résolue, la CLI n'est pas lancée ici.
+    pub const BASE_URL: &str = "claude-code://local";
+    pub fn is_claude(url: &str) -> bool { url.trim_end_matches('/') == BASE_URL }
+}
 
 pub struct Settings {
     voice: install::Preview, model: model::Model, note: String, cfg: Config, compact: bool, external: bool, changed: bool,
@@ -168,6 +173,35 @@ fn frame() -> Vec<(f32, f32, char)> {
     let mut frames = Window::take_test_frames();
     assert_eq!(frames.len(), 1, "expected one frame");
     frames.pop().unwrap()
+}
+
+type Texts = Vec<(String, Bounds<Pixels>)>;
+/// Une trame et ses textes. Terminer d'abord les rendus du clic ou du redimensionnement précédent.
+fn observe<V: 'static>(cx: &mut VisualTestContext, view: &Entity<V>) -> (Vec<(f32, f32, char)>, Texts) {
+    cx.run_until_parked();
+    begin_frame();
+    Window::test_text(true);
+    view.update_in(cx, |_, _, cx| cx.notify());
+    cx.run_until_parked();
+    let scene = frame();
+    (scene, Window::test_text(false))
+}
+
+fn click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Bloc unique, lisible sur une ligne, entier dans la fenêtre. `row` limite la recherche à une rangée.
+fn find(scene: &[(f32, f32, char)], texts: &Texts, text: &str, width: f32, row: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
+    let hits: Vec<_> = texts.iter().filter(|(t, b)| t == text
+        && row.is_none_or(|r| (b.center().y - r.center().y).abs() < px(ROW_H / 2.))).collect();
+    assert_eq!(hits.len(), 1, "expected one {text:?}");
+    let b = hits[0].1;
+    assert!(b.left() >= px(0.) && b.right() <= px(width) && painted(scene, b, text), "unreadable {text:?}: {b:?}");
+    b
 }
 
 include!("samples.rs");

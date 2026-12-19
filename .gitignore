@@ -6,6 +6,7 @@ models/
 # Profils, outils personnels et données de session
 /.prime/
 /skills/
+/MCP/
 albertbot.toml
 albertbot.toml.*
 .env

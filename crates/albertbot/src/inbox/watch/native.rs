@@ -1,14 +1,11 @@
-//! Lecteurs natifs : pluie dans l’heure (Open-Meteo) et fin de build Unreal (journal UBT local).
-//! Aucun texte de réponse ni chemin n’est journalisé ; toute anomalie donne None.
-use crate::storage;
-use sha2::{Digest, Sha256};
-use std::{fs, io::{Read, Seek, SeekFrom}, os::windows::fs::{MetadataExt, OpenOptionsExt}, path::{Component, Path, Prefix}, time::{Duration, SystemTime, UNIX_EPOCH}};
+//! Lecteur natif : pluie dans l’heure (Open-Meteo).
+//! Aucun texte de réponse n’est journalisé ; toute anomalie donne None.
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const GEO: &str = "https://geocoding-api.open-meteo.com/v1/search";
 const FORECAST: &str = "https://api.open-meteo.com/v1/forecast";
 const MAX_BODY: usize = 64 * 1024;
 const SLOT: i64 = 15 * 60;
-const TAIL: u64 = 64 * 1024;
 
 pub(super) fn valid_city(city: &str) -> bool {
     let n = city.chars().count();
@@ -86,42 +83,6 @@ pub(super) async fn rain(city: &str, coords: Option<[i32; 2]>, active: impl Fn()
     Some((coords, wet(&body, now)?))
 }
 
-pub(super) fn unreal() -> Option<Option<([u8; 32], bool)>> {
-    let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    read_log(&base.join("UnrealBuildTool").join("Log.txt"))
-}
-
-fn read_log(path: &Path) -> Option<Option<([u8; 32], bool)>> {
-    // Disque local uniquement : ni UNC ni \\?\UNC, ni lien ou jonction sur le chemin.
-    if !path.is_absolute() || !matches!(path.components().next(),
-        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) { return None; }
-    storage::check_erase_path(path).ok()?;
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let mut file = match fs::OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT).open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-    };
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 { return None; }
-    file.seek(SeekFrom::Start(meta.len().saturating_sub(TAIL))).ok()?;
-    let mut tail = Vec::new();
-    file.take(TAIL).read_to_end(&mut tail).ok()?;
-    Some(terminal(&tail))
-}
-
-/// Marqueur UBT : « Result: … » suivi en dernière ligne de « Total execution time: ».
-fn terminal(tail: &[u8]) -> Option<([u8; 32], bool)> {
-    let text = String::from_utf8_lossy(tail);
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).rev();
-    if !lines.next()?.contains("Total execution time:") { return None; }
-    let result = lines.take(20).find_map(|l| l.split_once("Result: ").map(|(_, r)| r))?;
-    let ok = if result.starts_with("Succeeded") { true }
-        else if result.starts_with("Failed") || result.starts_with("Cancelled") { false }
-        else { return None };
-    Some((Sha256::digest(tail).into(), ok))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,36 +116,5 @@ mod tests {
         let showers = br#"{"minutely_15":{"time":[900,1800,2700,3600],"rain":[0,0,0,0],"showers":[0,0,0,0.1]}}"#;
         assert_eq!(wet(showers, now), Some(true));
         assert_eq!(wet(br#"{"minutely_15":{"time":[900],"rain":[],"showers":[0]}}"#, now), None);
-    }
-
-    fn temp(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("albertbot-native-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn unreal_log_markers() {
-        let dir = temp("ubt");
-        let log = dir.join("Log.txt");
-        assert_eq!(read_log(&log), Some(None));
-        fs::write(&log, "Building Game...\r\n[1/3] Compile A.cpp\r\n").unwrap();
-        assert_eq!(read_log(&log), Some(None));
-        fs::write(&log, "Building Game...\nResult: Succeeded\nTotal execution time: 3.41 seconds\n\n").unwrap();
-        let ok = read_log(&log).unwrap().unwrap();
-        assert!(ok.1 && read_log(&log) == Some(Some(ok)));
-        fs::write(&log, "error C2065\nResult: Failed (OtherCompilationError)\nTotal execution time: 9.02 seconds\n").unwrap();
-        let ko = read_log(&log).unwrap().unwrap();
-        assert!(!ko.1 && ko.0 != ok.0);
-        fs::write(&log, "Result: Mystery\nTotal execution time: 1 seconds\n").unwrap();
-        assert_eq!(read_log(&log), Some(None));
-        let big = format!("{}Result: Succeeded\nTotal execution time: 1.00 seconds\n", "x\n".repeat(100_000));
-        fs::write(&log, big).unwrap();
-        assert!(read_log(&log).unwrap().unwrap().1);
-        assert_eq!(read_log(&dir), None);
-        assert_eq!(read_log(Path::new(r"\\server\share\Log.txt")), None);
-        assert_eq!(read_log(Path::new("Log.txt")), None);
-        fs::remove_dir_all(dir).unwrap();
     }
 }

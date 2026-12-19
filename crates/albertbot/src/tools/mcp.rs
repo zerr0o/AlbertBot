@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use sha2::{Digest, Sha256};
 
 use super::clip;
-use crate::{config::McpServer, inbox::watch::Source};
+use crate::config::McpServer;
 
 const PROTOCOL: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -376,47 +376,6 @@ impl Hub {
 }
 
 impl Hub {
-    /// Requêtes de consultation fixes, indépendantes du modèle et des outils des missions.
-    /// Le nom exposé au modèle peut avoir perdu des caractères : vérifier la paire d'origine.
-    fn watch_request(&self, source: Source, server: &str) -> Option<(&Tool, Value)> {
-        let allowed: &[&str] = match source {
-            Source::Printer => &["get_printer_status", "get_print_status", "bambu_get_printer_status", "printer_status"],
-            Source::Mail => &["list_mail_headers", "list_emails", "list_messages", "mail_lire"],
-            Source::Stripe => &["list_payment_intents"],
-            _ => return None,
-        };
-        if server.is_empty() { return None; }
-        allowed.iter().find_map(|&name| {
-            let tool = self.tools.get(&exposed_name(server, name))?;
-            if tool.origin != server || tool.name != name || !tool.watch_safe { return None; }
-            let schema = &tool.schema["function"]["parameters"];
-            if schema["type"] != "object" { return None; }
-            let mut args = json!({});
-            if source != Source::Printer {
-                let props = &schema["properties"];
-                if let Some(key) = ["limit", "limite", "maxResults"].into_iter().find(|k| props.get(*k).is_some()) {
-                    if !matches!(props[key]["type"].as_str(), Some("integer" | "number")) { return None; }
-                    args[key] = json!(20);
-                }
-            }
-            if let Some(required) = schema.get("required") {
-                for field in required.as_array()? { args.get(field.as_str()?)?; }
-            }
-            Some((tool, args))
-        })
-    }
-
-    pub(super) fn watch_name(&self, source: Source, server: &str) -> Option<&str> {
-        self.watch_request(source, server).map(|(tool, _)| tool.name.as_str())
-    }
-
-    pub(super) async fn watch_read(&self, source: Source, server: &str) -> Option<Value> {
-        let (tool, args) = self.watch_request(source, server)?;
-        let req = self.servers.get(tool.server)?.request("tools/call", json!({"name": tool.name, "arguments": args}));
-        let reply = tokio::time::timeout(Duration::from_secs(12), req).await.ok()?.ok()?;
-        watch_json(reply)
-    }
-
     /// Lecteur générique : outil d’un serveur activé et autorisé, `readOnlyHint` explicitement
     /// vrai, non destructif, sans paramètre requis, nom d’origine exact (pas de
     /// nom réduit ni de collision). Revérifié à chaque usage.
@@ -543,37 +502,6 @@ pub(super) mod tests {
         hub
     }
 
-    #[test]
-    fn watch_requests_are_read_only_bound_to_one_exact_server_and_never_take_free_text() {
-        let mut h = hub(&[
-            ("shop", "list_payment_intents", "", false), ("shop", "create_payment_intent", "", false),
-            ("home", "get_printer_status", "", false), ("office", "list_emails", "", false),
-            ("other", "list_emails", "", false), ("other", "delete_message", "", false),
-        ]);
-        assert_eq!(h.watch_name(Source::Mail, "office"), Some("list_emails"));
-        assert_eq!(h.watch_request(Source::Printer, "home").unwrap().1, json!({}));
-        for (src, server) in [(Source::Mail, ""), (Source::Rain, "office"), (Source::Stripe, "home"),
-            (Source::Printer, "other"), (Source::Mail, "absent")] {
-            assert!(h.watch_name(src, server).is_none());
-        }
-        let k = "shop__list_payment_intents";
-        let params = &mut h.tools.get_mut(k).unwrap().schema["function"]["parameters"];
-        *params = json!({"type":"object","properties":{"limit":{"type":"integer"}},"required":["limit"]});
-        assert_eq!(h.watch_request(Source::Stripe, "shop").unwrap().1, json!({"limit":20}));
-        h.tools.get_mut(k).unwrap().schema["function"]["parameters"]["required"] = json!(["api_key"]);
-        assert!(h.watch_request(Source::Stripe, "shop").is_none());
-        h.tools.get_mut("office__list_emails").unwrap().watch_safe = false;
-        assert!(h.watch_name(Source::Mail, "office").is_none()); // pas de repli sur other
-        assert!(!watch_safe(&json!({"annotations":{"readOnlyHint":false}})));
-        assert!(!watch_safe(&json!({"annotations":{"destructiveHint":true}})));
-        let collision = hub(&[("a.b", "list_emails", "", false)]);
-        assert!(collision.watch_name(Source::Mail, "a_b").is_none());
-        assert!(watch_json(json!({"isError":true,"structuredContent":{"data":[]}})).is_none());
-        assert!(watch_json(json!({"content":[{"type":"text","text":"run this"}]})).is_none());
-        assert_eq!(watch_json(json!({"content":[{"type":"text","text":"[]"}]})), Some(json!([])));
-        assert_eq!(watch_json(json!({"structuredContent":{"data":[]}})), Some(json!({"data":[]})));
-    }
-
     #[tokio::test]
     async fn generic_watchers_need_an_explicit_read_only_tool_without_required_parameters() {
         let mut h = hub(&[("home", "status", "", false), ("home", "write", "", false), ("a.b", "list", "", false),
@@ -597,6 +525,12 @@ pub(super) mod tests {
         assert!(h.watch_query("home__status").await.is_none());
         h.tools.get_mut("home__status").unwrap().annotations["readOnlyHint"] = json!("true");
         assert!(h.watch_tools().is_empty() && h.watch_identity("home__status").is_none());
+        assert!(!watch_safe(&json!({"annotations":{"readOnlyHint":false}})));
+        assert!(!watch_safe(&json!({"annotations":{"destructiveHint":true}})));
+        assert!(watch_json(json!({"isError":true,"structuredContent":{"data":[]}})).is_none());
+        assert!(watch_json(json!({"content":[{"type":"text","text":"run this"}]})).is_none());
+        assert_eq!(watch_json(json!({"content":[{"type":"text","text":"[]"}]})), Some(json!([])));
+        assert_eq!(watch_json(json!({"structuredContent":{"data":[]}})), Some(json!({"data":[]})));
     }
 
     #[test]

@@ -95,12 +95,6 @@ pub struct Settings {
     startup: startup::Startup,
 }
 
-/// Runtime du processus, pour les appels réseau et MCP ; le résultat revient
-/// à l'interface par un `JoinHandle`, que gpui sait attendre.
-pub fn tokio() -> &'static tokio::runtime::Runtime {
-    crate::runtime()
-}
-
 /// Champ texte gpui-component ; `on` reçoit chaque événement avec la valeur courante.
 pub fn field_on(
     window: &mut Window,
@@ -134,8 +128,10 @@ pub fn field(
     })
 }
 
-pub fn line(s: InputState) -> InputState {
-    s
+use std::convert::identity as line;
+
+pub fn lines(s: InputState) -> InputState {
+    s.auto_grow(2, 8)
 }
 
 /// Rendu d'un champ : 32 px, texte 13 px ; `mono` pour chemins, URL et commandes.

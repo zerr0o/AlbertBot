@@ -11,9 +11,12 @@ use sha2::{Digest, Sha256};
 use std::{fs, io, os::windows::fs::MetadataExt, path::{Path, PathBuf}, time::Duration};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Source { #[default] File, Rain, Unreal, Printer, Mail, Stripe,
+pub(crate) enum Source { #[default] File, Rain,
     /// Règle MCP générique ; `Info::file` contient sa règle JSON canonique validée.
-    Custom }
+    Custom,
+    /// Ancienne source spécifique retirée (Unreal, imprimante, e-mail, Stripe) : ignorée au chargement.
+    #[serde(other)]
+    Legacy }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Status { Pending, #[default] Active, Unavailable }
@@ -44,10 +47,7 @@ impl Info {
         match self.source {
             Source::File => format!("{name} · {}", if self.change { tr("modification", "change") } else { tr("arrivée", "arrival") }),
             Source::Rain => tr_fmt!("Pluie dans l’heure · {name}", "Rain in the next hour · {name}"),
-            Source::Unreal => tr("Fin de compilation Unreal", "Unreal build completion").into(),
-            Source::Printer => tr("Fin d’impression 3D", "3D print completion").into(),
-            Source::Mail => tr_fmt!("E-mail de {name}", "Email from {name}"),
-            Source::Stripe => tr("Paiement Stripe réussi", "Successful Stripe payment").into(),
+            Source::Legacy => tr("Source retirée", "Removed source").into(),
             Source::Custom => custom::Rule::from_target(name).map_or_else(
                 || tr("Règle MCP invalide", "Invalid MCP rule").into(),
                 |r| tr_fmt!("Règle MCP · {}", "MCP rule · {}", r.short())),
@@ -136,11 +136,6 @@ pub(super) fn reference(alert: &Alert, lang: Language) -> String {
     let event = match alert.key.split(':').nth(2) {
         Some("change") => tl(lang, "fichier modifié", "file changed"),
         Some("rain") => tl(lang, "pluie prévue dans l’heure", "rain expected in the next hour"),
-        Some("unreal-ok") => tl(lang, "compilation Unreal réussie", "Unreal build succeeded"),
-        Some("unreal-fail") => tl(lang, "compilation Unreal échouée ou annulée", "Unreal build failed or was cancelled"),
-        Some("print") => tl(lang, "impression 3D terminée", "3D print finished"),
-        Some("mail") => tl(lang, "nouvel e-mail", "new email"),
-        Some("paid") => tl(lang, "paiement Stripe réussi", "Stripe payment succeeded"),
         Some("custom") => tl(lang, "règle MCP déclenchée", "MCP rule triggered"),
         _ => tl(lang, "fichier arrivé", "file arrived"),
     };
@@ -156,6 +151,14 @@ fn commit(q: &mut Queue, next: Queue, store: &Path) -> bool {
     if storage::check_erase_path(store).is_err() || !save_to(&next, store) { return false; }
     *q = next;
     true
+}
+
+/// Anciennes surveillances spécifiques : règles et alertes retirées, rappels, historique et autres notifications intacts.
+pub(super) fn drop_legacy(q: &mut Queue) {
+    const OLD: [&str; 5] = ["unreal-ok", "unreal-fail", "print", "mail", "paid"];
+    q.alerts.retain(|a| !(a.key.starts_with("watch:") && a.key.split(':').nth(2).is_some_and(|k| OLD.contains(&k))));
+    q.heard.retain(|key| q.alerts.iter().any(|a| a.key == *key));
+    q.watches.retain(|w| w.info.source != Source::Legacy);
 }
 
 fn forget(alerts: &mut Vec<Alert>, heard: &mut Vec<String>, id: u64) {
@@ -203,8 +206,8 @@ fn update_with(q: &mut Queue, cmd: Command, dir: &Path, enabled: bool, store: &P
                      "Give a file name in the working folder, not a path.");
     let mut next = q.clone();
     let answer = match cmd {
-        Help => return tr("Je peux surveiller un fichier, la pluie dans une ville, Unreal, une impression 3D, un e-mail, Stripe ou un lecteur MCP autorisé. Choisis les sources dans Réglages, Notifications.",
-                          "I can watch a file, rain in a city, Unreal, a 3D print, email, Stripe or an allowed MCP reader. Choose sources in Settings, Notifications.").into(),
+        Help => return tr("Je peux surveiller un fichier, la pluie dans une ville ou un lecteur MCP autorisé. Active la pluie dans Réglages, Notifications ; autorise les lecteurs dans Serveurs MCP.",
+                          "I can watch a file, rain in a city or an allowed MCP reader. Enable rain in Settings, Notifications; allow readers in MCP servers.").into(),
         List => {
             if q.watches.is_empty() { return tr("Aucune surveillance.", "No watches.").into(); }
             return q.watches.iter().map(|w| w.info.summary()).collect::<Vec<_>>().join(" ");
@@ -431,6 +434,48 @@ mod tests {
             let q = load_queue(store);
             assert!(q.watches.is_empty() && q.alerts.is_empty());
             assert_eq!(fs::read(&target).unwrap(), b"next");
+        });
+    }
+
+    #[test]
+    fn legacy_specific_watches_are_dropped_without_losing_reminders_history_or_other_notifications() {
+        sandbox(|_, store| {
+            let watch = |id: u64, source: &str, file: &str| serde_json::json!({
+                "info":{"id":id,"file":file,"change":false,"paused":false,"source":source,"status":"Active"},
+                "folder":vec![0u8; 32],"seen":null,"event":2,
+                "cursor":{"ready":true,"raised":false,"coords":null,"recent":[vec![1u8; 32]],"older":[7],"tool":"old_reader"}});
+            let alert = |key: &str, kind: &str, read: Option<i64>| serde_json::json!({
+                "key":key,"kind":kind,"due":100,"expires":9_000_000_000i64,"shown":null,"read":read,"message":"m"});
+            let old = serde_json::json!({
+                "alerts":[alert("watch:1:arrival:1", "Reminder", None), alert("watch:2:unreal-ok:1", "Reminder", None),
+                    alert("watch:3:print:1", "Reminder", Some(150)), alert("watch:4:mail:2", "Reminder", None),
+                    alert("watch:5:paid:1", "Reminder", None), alert("watch:6:rain:1", "Reminder", None),
+                    alert("watch:9:unreal-fail:1", "Reminder", None), alert("local:500:ab", "Reminder", None),
+                    alert("s3:7", "Done", Some(160)), alert("release:0.0.0:v9", "Reminder", None)],
+                "watches":[watch(1, "File", "rapport.pdf"), watch(2, "Unreal", ""), watch(3, "Printer", ""),
+                    watch(4, "Mail", "Pierre"), watch(5, "Stripe", ""), watch(6, "Rain", "Lyon")],
+                "last_watch_id":9, "paused_until":0, "last_sound":42, "heard":["watch:3:print:1", "s3:7"]});
+            fs::write(store, old.to_string()).unwrap();
+            let mut q = load_queue(store);
+            assert!(!q.write_blocked);
+            let kept: Vec<_> = q.watches.iter().map(|w| (w.info.id, w.info.source)).collect();
+            assert_eq!(kept, [(1, Source::File), (6, Source::Rain)]);
+            let keys: Vec<_> = q.alerts.iter().map(|a| a.key.as_str()).collect();
+            assert_eq!(keys, ["watch:1:arrival:1", "watch:6:rain:1", "local:500:ab", "s3:7", "release:0.0.0:v9"]);
+            assert_eq!(q.heard, ["s3:7"]);
+            assert_eq!((q.last_watch_id, q.last_sound, q.alerts[3].read), (9, 42, Some(160)));
+            assert!(save_to(&q, store));
+            let raw = fs::read_to_string(store).unwrap();
+            for gone in ["Unreal", "Printer", "Stripe", "Pierre", "unreal", "print:", "mail:", "paid", "\"older\"", "\"recent\""] {
+                assert!(!raw.contains(gone), "{gone}");
+            }
+            assert_eq!(load_queue(store).alerts.len(), 5);
+            // Les numéros ne sont jamais réutilisés ; une source retirée n’est plus créable.
+            let dir = store.parent().unwrap();
+            let reply = update(&mut q, Track { source: Source::Legacy, target: String::new() }, dir, true, store);
+            assert!(q.watches.len() == 2 && !reply.contains("10"), "{reply}");
+            register(&mut q, dir, store, true);
+            assert_eq!(q.watches[2].info.id, 10);
         });
     }
 

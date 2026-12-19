@@ -2,7 +2,7 @@
 //! Missions simulées. Arrêt et reprise ne font que noter l'appel.
 //! Processus de fond simulés : texte fixe, aucun vrai processus ni disque.
 //! Pagination : missions terminées simulées en plus, navigation par 10.
-use super::{begin_frame, frame, painted, theme::*, tr, ui::{self, c, Kind}};
+use super::{click, find, observe, theme::*, tr, ui::{self, c, Kind}, Texts};
 use gpui::{prelude::*, *};
 use std::cell::{Cell, RefCell};
 
@@ -59,32 +59,6 @@ impl Render for Settings {
     }
 }
 
-type Texts = Vec<(String, Bounds<Pixels>)>;
-fn observe(cx: &mut VisualTestContext, view: &Entity<Settings>) -> (Vec<(f32, f32, char)>, Texts) {
-    begin_frame();
-    Window::test_text(true);
-    view.update_in(cx, |_, _, cx| cx.notify());
-    cx.run_until_parked();
-    let scene = frame();
-    (scene, Window::test_text(false))
-}
-
-/// Bloc unique, entier dans la fenêtre et lisible sur une ligne.
-fn find(scene: &[(f32, f32, char)], texts: &Texts, text: &str, width: f32) -> Bounds<Pixels> {
-    let hits: Vec<_> = texts.iter().filter(|(t, _)| t == text).collect();
-    assert_eq!(hits.len(), 1, "expected one {text:?}");
-    let b = hits[0].1;
-    assert!(b.left() >= px(0.) && b.right() <= px(width) && painted(scene, b, text), "unreadable {text:?}: {b:?}");
-    b
-}
-
-fn click(cx: &mut VisualTestContext, at: Point<Pixels>) {
-    cx.simulate_mouse_move(at, None, Modifiers::default());
-    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
-    cx.run_until_parked();
-}
-
 pub fn check(test: &mut TestAppContext) -> usize {
     let (view, cx) = test.add_window_view(|_, cx| {
         let mut list = Subagents { list: Vec::new(), open: None, page: 0, processes: Vec::new(), all_processes: false };
@@ -101,14 +75,14 @@ pub fn check(test: &mut TestAppContext) -> usize {
         CALLS.with(|c| c.borrow_mut().clear());
         let (scene, texts) = observe(cx, &view);
         // Plus récente en haut, décision visible repliée, bilan masqué.
-        let s2 = find(&scene, &texts, "s2", width);
-        let s1 = find(&scene, &texts, "s1", width);
+        let s2 = find(&scene, &texts, "s2", width, None);
+        let s1 = find(&scene, &texts, "s1", width, None);
         assert!(s2.top() < s1.top(), "newest mission must be first");
-        for t in [tr("interrompu", "interrupted"), tr("en cours", "running"), decide.as_str()] { find(&scene, &texts, t, width); }
+        for t in [tr("interrompu", "interrupted"), tr("en cours", "running"), decide.as_str()] { find(&scene, &texts, t, width, None); }
         assert!(!texts.iter().any(|(t, _)| t == tr("Bilan", "Outcome")), "outcome shown while folded");
         assert!(!texts.iter().any(|(t, _)| t == tr("Suivant", "Next")), "pager shown for two missions");
-        let stop_at = find(&scene, &texts, stop, width);
-        let resume_at = find(&scene, &texts, resume, width);
+        let stop_at = find(&scene, &texts, stop, width, None);
+        let resume_at = find(&scene, &texts, resume, width, None);
         // Chaque bouton n'agit que sur sa rangée et ne déplie pas la mission.
         assert!((stop_at.center().y - s1.center().y).abs() < px(ROW_H / 2.) && (resume_at.center().y - s2.center().y).abs() < px(ROW_H / 2.));
 
@@ -133,14 +107,14 @@ pub fn check(test: &mut TestAppContext) -> usize {
         clicks += 1;
         assert!(cx.update(|_, cx| view.read(cx).subagents.open.as_deref() == Some("s2")), "row did not expand");
         let (scene, texts) = observe(cx, &view);
-        let outcome = find(&scene, &texts, tr("Bilan", "Outcome"), width);
-        let first = find(&scene, &texts, "Deux fichiers modifiés.", width);
-        let second = find(&scene, &texts, "Tests verts.", width);
-        let decision = find(&scene, &texts, decide.as_str(), width);
-        let s1 = find(&scene, &texts, "s1", width);
+        let outcome = find(&scene, &texts, tr("Bilan", "Outcome"), width, None);
+        let first = find(&scene, &texts, "Deux fichiers modifiés.", width, None);
+        let second = find(&scene, &texts, "Tests verts.", width, None);
+        let decision = find(&scene, &texts, decide.as_str(), width, None);
+        let s1 = find(&scene, &texts, "s1", width, None);
         assert!(decision.bottom() <= outcome.top() && outcome.bottom() <= first.top() && first.bottom() <= second.top() && second.bottom() <= s1.top(), "outcome order");
-        find(&scene, &texts, tr("Aucune note pour l'instant.", "No notes yet."), width);
-        click(cx, find(&scene, &texts, "s2", width).center());
+        find(&scene, &texts, tr("Aucune note pour l'instant.", "No notes yet."), width, None);
+        click(cx, find(&scene, &texts, "s2", width, None).center());
         clicks += 1;
         assert!(cx.update(|_, cx| view.read(cx).subagents.open.is_none()), "row did not fold");
         assert_eq!(CALLS.with(|c| c.borrow().len()), 2, "row click must not stop or resume");
@@ -174,43 +148,43 @@ fn pages(cx: &mut VisualTestContext, view: &Entity<Settings>) -> usize {
 
         // Page 1 : s23 à s14, Précédent inactif.
         let (scene, texts) = observe(cx, view);
-        let count = find(&scene, &texts, &counter(1, 10, 23, 1, 3), width);
-        assert!(find(&scene, &texts, "s23", width).bottom() <= find(&scene, &texts, "s14", width).top(), "newest mission must be first");
-        assert!(find(&scene, &texts, "s14", width).bottom() <= count.top(), "pager must follow the rows");
+        let count = find(&scene, &texts, &counter(1, 10, 23, 1, 3), width, None);
+        assert!(find(&scene, &texts, "s23", width, None).bottom() <= find(&scene, &texts, "s14", width, None).top(), "newest mission must be first");
+        assert!(find(&scene, &texts, "s14", width, None).bottom() <= count.top(), "pager must follow the rows");
         assert_eq!((ids(&texts, 14..=23), ids(&texts, 1..=13)), (10, 0), "page 1 rows");
-        click(cx, find(&scene, &texts, prev, width).center());
+        click(cx, find(&scene, &texts, prev, width, None).center());
         clicks += 1;
         assert_eq!(page(cx), 0, "Previous active on the first page");
 
         // Pages 2 et 3 : s13 à s4, puis s3 à s1 avec leurs actions.
-        click(cx, find(&scene, &texts, next, width).center());
+        click(cx, find(&scene, &texts, next, width, None).center());
         clicks += 1;
         let (scene, texts) = observe(cx, view);
-        find(&scene, &texts, &counter(11, 20, 23, 2, 3), width);
+        find(&scene, &texts, &counter(11, 20, 23, 2, 3), width, None);
         assert_eq!((ids(&texts, 4..=13), ids(&texts, 1..=3) + ids(&texts, 14..=23)), (10, 0), "page 2 rows");
-        click(cx, find(&scene, &texts, next, width).center());
+        click(cx, find(&scene, &texts, next, width, None).center());
         clicks += 1;
         let (scene, texts) = observe(cx, view);
-        find(&scene, &texts, &counter(21, 23, 23, 3, 3), width);
+        find(&scene, &texts, &counter(21, 23, 23, 3, 3), width, None);
         assert_eq!((ids(&texts, 1..=3), ids(&texts, 4..=23)), (3, 0), "page 3 rows");
-        for t in [tr("Arrêter", "Stop"), tr("Reprendre", "Resume")] { find(&scene, &texts, t, width); }
-        click(cx, find(&scene, &texts, next, width).center());
+        for t in [tr("Arrêter", "Stop"), tr("Reprendre", "Resume")] { find(&scene, &texts, t, width, None); }
+        click(cx, find(&scene, &texts, next, width, None).center());
         clicks += 1;
         assert_eq!(page(cx), 2, "Next active on the last page");
 
         // Rafraîchissement : même page. Liste réduite à 12 : dernière page affichée.
         view.update_in(cx, |v, _, _| v.subagents.reload());
         let (scene, texts) = observe(cx, view);
-        find(&scene, &texts, &counter(21, 23, 23, 3, 3), width);
+        find(&scene, &texts, &counter(21, 23, 23, 3, 3), width, None);
         EXTRA.with(|e| e.set(10));
         view.update_in(cx, |v, _, _| v.subagents.reload());
         let (scene, texts) = observe(cx, view);
-        find(&scene, &texts, &counter(11, 12, 12, 2, 2), width);
+        find(&scene, &texts, &counter(11, 12, 12, 2, 2), width, None);
         assert_eq!((ids(&texts, 1..=2), ids(&texts, 3..=12)), (2, 0), "clamped page rows");
-        click(cx, find(&scene, &texts, prev, width).center());
+        click(cx, find(&scene, &texts, prev, width, None).center());
         clicks += 1;
         let (scene, texts) = observe(cx, view);
-        find(&scene, &texts, &counter(1, 10, 12, 1, 2), width);
+        find(&scene, &texts, &counter(1, 10, 12, 1, 2), width, None);
         assert_eq!((ids(&texts, 3..=12), ids(&texts, 1..=2)), (10, 0), "back to page 1");
 
         // Navigation seule : aucune mission arrêtée, reprise ou dépliée.
@@ -238,10 +212,10 @@ fn processes(cx: &mut VisualTestContext, view: &Entity<Settings>) -> usize {
             v.subagents.all_processes = false;
         });
         let (scene, texts) = observe(cx, view);
-        let mut top = find(&scene, &texts, "s1", width).bottom();
+        let mut top = find(&scene, &texts, "s1", width, None).bottom();
         for (name, state, _) in &rows[..5] {
-            let n = find(&scene, &texts, name, width);
-            let s = find(&scene, &texts, state, width);
+            let n = find(&scene, &texts, name, width, None);
+            let s = find(&scene, &texts, state, width, None);
             assert!(n.top() >= top && s.top() >= n.top() - px(1.), "process order: {name}");
             top = n.bottom();
         }
@@ -249,11 +223,11 @@ fn processes(cx: &mut VisualTestContext, view: &Entity<Settings>) -> usize {
         // Lecture seule : aucun bouton d'arrêt de plus que celui de la mission s1.
         assert_eq!(texts.iter().filter(|(t, _)| t == tr("Arrêter", "Stop")).count(), 1);
         let more = crate::tr_fmt!("Afficher les terminés (+{})", "Show finished (+{})", 2);
-        click(cx, find(&scene, &texts, &more, width).center());
+        click(cx, find(&scene, &texts, &more, width, None).center());
         clicks += 1;
         let (scene, texts) = observe(cx, view);
-        for (name, state, _) in &rows[5..] { find(&scene, &texts, name, width); find(&scene, &texts, state, width); }
-        click(cx, find(&scene, &texts, tr("Masquer les terminés", "Hide finished"), width).center());
+        for (name, state, _) in &rows[5..] { find(&scene, &texts, name, width, None); find(&scene, &texts, state, width, None); }
+        click(cx, find(&scene, &texts, tr("Masquer les terminés", "Hide finished"), width, None).center());
         clicks += 1;
         let (_, texts) = observe(cx, view);
         assert!(!texts.iter().any(|(t, _)| t == &rows[6].0), "finished process not folded again");

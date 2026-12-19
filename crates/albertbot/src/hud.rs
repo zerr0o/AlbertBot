@@ -79,7 +79,7 @@ impl State {
         match running {
             0 => tr("0 mission", "0 missions").to_string(),
             1 => "1 mission".to_string(),
-            n => crate::tr_fmt!("{n} missions", "{n} missions"),
+            n => format!("{n} missions"),
         }
     }
 
@@ -1082,6 +1082,9 @@ impl Render for Hud {
         }
         let live = (!self.live.is_empty() && live_room)
             .then(|| live_line(window, &self.live, window.viewport_size().width - px(36.)));
+        let counter = |label: String, color| {
+            div().flex_none().whitespace_nowrap().text_size(px(12.)).text_color(gpui::rgb(color)).child(label)
+        };
         // Surface, ligne et textes : jetons sombres de Prime Agent Studio.
         div()
             .size_full()
@@ -1106,16 +1109,8 @@ impl Render for Hud {
                     .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
                     .child(div().flex_1().min_w(px(0.)).truncate().child(self.state.label()))
                     // Zéro discret, sinon texte courant ; jamais tronqué.
-                    .child({
-                        let color = if self.running == 0 { theme::MUTED } else { theme::TEXT };
-                        div().flex_none().whitespace_nowrap().text_size(px(12.)).text_color(gpui::rgb(color))
-                            .child(self.state.missions(self.running))
-                    })
-                    .child({
-                        let color = if self.unread == 0 { theme::MUTED } else { theme::ACCENT };
-                        div().flex_none().whitespace_nowrap().text_size(px(12.)).text_color(gpui::rgb(color))
-                            .child(self.notifications())
-                    }),
+                    .child(counter(self.state.missions(self.running), if self.running == 0 { theme::MUTED } else { theme::TEXT }))
+                    .child(counter(self.notifications(), if self.unread == 0 { theme::MUTED } else { theme::ACCENT })),
             )
             .child(
                 div()

@@ -122,7 +122,8 @@ fn main() {
             let agent = loop {
                 hud.status(hud::State::Boot, albertbot::i18n::tr("préparation des outils", "preparing tools"));
                 let cfg = config::get();
-                match Agent::build(&cfg, desktop.clone(), voice.clone(), confirm.clone(), hud.clone(), lat.clone(), None).await {
+                let tools = Arc::new(albertbot::tools::Registry::local(&cfg, desktop.clone(), lat.path()));
+                match Agent::build(&cfg, tools, voice.clone(), confirm.clone(), hud.clone(), lat.clone(), None) {
                     Ok(agent) => break Arc::new(agent),
                     Err(_) => {
                         // Catégorie sans URL, configuration ni texte du fournisseur.

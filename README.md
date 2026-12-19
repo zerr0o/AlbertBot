@@ -45,6 +45,10 @@
 Toute API compatible OpenAI, locale ou distante : llama.cpp, Ollama, OpenRouter, OpenAI.
 Ou votre abonnement ChatGPT, par la connexion de Codex.
 
+**Claude · abonnement** : installez la [CLI native officielle Claude Code](https://code.claude.com/docs/en/setup) sous Windows, connectez votre compte dans un terminal (`claude auth login`), puis sélectionnez ce fournisseur et un modèle dans Réglages → Modèle. `sonnet`, `opus` et `haiku` sont des alias ; la disponibilité et les limites dépendent du compte. Les demandes, l’historique fourni et les images éventuelles passent par Claude Code et consomment votre quota. AlbertBot ne lit pas les jetons et n’utilise pas de clé API de secours. La réponse est remise à la fin de chaque appel. Les actions passent par AlbertBot, pas par les outils intégrés du client Claude Code.
+
+**Claude · subscription**: install the official native Windows Claude Code CLI, sign in with `claude auth login`, then select this provider and a model under Settings → Model. Model aliases and usage limits depend on your account. Requests, supplied history and any attached images go through Claude Code and count against your quota. No token access or fallback API key. Replies arrive at the end of each call; AlbertBot handles tool execution.
+
 ## Les touches
 
 | | |
@@ -256,47 +260,15 @@ Limits:
 
 **EN.** In **Settings → Updates**, choose **Check for updates**. Stable builds ignore prereleases. Starting with beta 5, **Install and restart** downloads the official Windows ZIP, checks its SHA-256 against GitHub and prepares files before quitting AlbertBot. Apply settings and finish missions first. Requires Windows PowerShell and a writable folder. To update manually, quit from the tray, back up your profile and replace only `albertbot.exe` and `espeak-ng-data`.
 
-### Pluie et anciennes sources / Rain and legacy sources
+### Connecteurs à la demande / On-demand connectors
 
-**FR.** La pluie reste disponible dans Notifications. Unreal, imprimante 3D, e-mails et Stripe ne s’affichent que pour les anciennes sources déjà configurées. Après désactivation et application, ces réglages disparaissent.
+**FR.** Au démarrage, AlbertBot crée `MCP` à côté de `albertbot.exe` si l’emplacement est accessible en écriture. Demandez-lui de développer un connecteur : par défaut, il utilise un sous-dossier dédié dans `MCP`. L’agent principal et ses missions respectent les autorisations ordinaires. Aucun script n’est activé par sa simple présence. Vérifiez la commande et les arguments dans **Réglages → Serveurs MCP**, testez le serveur et choisissez ses outils avant d’appliquer. Ne partagez pas ce dossier avec une distribution publique.
 
-| Source | Lecture | Période | Alerte |
-|---|---|---|---|
-| Pluie | Open-Meteo, ville dictée | 10 min | pluie ou averse prévue dans l’heure, une fois par épisode |
-| Unreal | fin de `%LOCALAPPDATA%\UnrealBuildTool\Log.txt` | 5 s | nouvelle compilation réussie, échouée ou annulée |
-| Imprimante 3D | MCP | 15 s | passage d’une impression en cours à terminée |
-| E-mails | MCP, messages récents | 1 min | nouveau message de l’expéditeur exact (nom ou adresse) |
-| Stripe | MCP, paiements récents | 1 min | chaque nouveau `payment_intent` en `succeeded` |
+Les anciennes surveillances spécifiques et leurs alertes sont retirées au chargement, puis effacées à la prochaine sauvegarde. Les serveurs configurés, rappels, règles MCP personnalisées et surveillances de fichiers restent disponibles. La pluie reste une option locale de la page Notifications : la ville demandée est transmise à Open-Meteo, vérification toutes les dix minutes environ.
 
-Outils MCP reconnus, sans paramètre obligatoire autre que `limit`, `limite` ou `maxResults`, et non annoncés en écriture :
+**EN.** At startup AlbertBot creates `MCP` next to `albertbot.exe` if the installation folder is writable. When asked to develop a connector, AlbertBot and its missions default to a dedicated subfolder there. Normal permissions still apply. Dropping a script there does not enable it. Review its command and arguments in **Settings → MCP servers**, test it and choose its tools before applying. Keep this folder out of public packages.
 
-- Imprimante : `get_printer_status`, `get_print_status`, `bambu_get_printer_status`, `printer_status`. JSON : `gcode_state`, `print_status`, `state` ou `status`, à la racine ou sous `print` ou `printer`.
-- E-mails : `list_mail_headers`, `list_emails`, `list_messages`, `mail_lire`. JSON : tableau, ou `messages`, `emails`, `mails`, `value` ou `data` ; chaque ligne a `id` ou `message_id`, et `from` ou `sender` (`"Nom <adresse>"`, `{name, address}` ou `{emailAddress: {...}}`).
-- Stripe : `list_payment_intents`. JSON : `data` ou `payment_intents` ; `id` en `pi_…` et `status`.
-
-Le serveur doit autoriser l’outil et fournir du JSON (`structuredContent` ou texte, 256 Kio maximum). Les éventuels corps et objets des messages sont ignorés. La cible dictée, les coordonnées de la ville et des empreintes d’identifiants sont conservées dans `logs/notifications.json`, pas la réponse brute.
-
-Limites :
-
-- Le premier relevé est silencieux : une impression déjà finie, une compilation passée ou des messages et paiements existants ne sont pas signalés. Exception : une pluie déjà prévue dans l’heure est annoncée.
-- Une réponse illisible ou absente affiche « source indisponible », sans alerte. Elle ne réarme pas une alerte déjà donnée.
-- Les périodes sont nominales : une nouvelle surveillance est relue sous 5 s, mais réseau, serveur ou verrouillage de session peuvent retarder la lecture. Plusieurs changements entre deux lectures peuvent donner une seule alerte.
-- Une imprimante en échec ou annulée ne donne pas d’alerte. Pour les mails et Stripe, la limite demandée est de 20 éléments quand elle est prise en charge. Des événements sortis de la liste peuvent être manqués.
-- Couper une source, ou changer de serveur ou de configuration MCP, met la surveillance en pause. Réactivez la source d’origine pour reprendre, ou recréez la surveillance pour une autre source.
-- Ces sources ont été vérifiées sur des données fictives seulement, pas sur de vrais serveurs, comptes ou appareils.
-
-**EN.** Rain remains available in Notifications. Unreal, 3D printer, email and Stripe settings appear only for previously configured sources. Turning them off and applying hides those controls.
-
-Periods: rain 10 min, Unreal 5 s, printer 15 s, email and Stripe 1 min. Rain uses Open-Meteo with the spoken city. Unreal reads the end of the local UnrealBuildTool log. Email matches the exact sender name or address. Stripe reports each new succeeded `payment_intent`. MCP tools and JSON formats are listed in the French part above.
-
-Limits:
-
-- The first check is silent: an already finished print, a past build, or existing emails and payments are not reported. Exception: rain already expected within the hour is announced.
-- An unreadable or missing reply shows “source unavailable”, without an alert.
-- Periods are nominal. A new watch is checked within 5 s, but network, server or session lock can delay it. Several changes between two checks can give one alert.
-- A failed or cancelled print gives no alert. Email and Stripe request up to 20 items where supported. Older events outside the returned list may be missed. The spoken target, city coordinates and hashed IDs are kept in `logs/notifications.json`, not raw responses.
-- Turning a source off, or changing its MCP server or settings, pauses the watch. Restore the original source to resume, or create a new watch for another source.
-- These sources were checked with test data only, not with real servers, accounts or devices.
+Old source-specific watches and their alerts are discarded on load and removed at the next save. Configured servers, reminders, custom MCP rules and file watches remain available. Optional rain checks use Open-Meteo with the requested city, about every ten minutes.
 
 ## Mains libres en français / French hands-free mode · 1.0-dev
 
@@ -331,9 +303,9 @@ Pin `albertbot.exe` from its final folder. If AlbertBot is already in the notifi
 
 ## Valeurs initiales / Initial values · 1.0
 
-**FR.** Un profil vierge (premier lancement sans fichier de réglages) active : mains libres (français uniquement), contrôle du PC, conservation de l’historique et des captures, accès des outils de fichiers hors des dossiers autorisés sans accord, PowerShell sans accord, phrasé naturel, sons d’appui, sourdine du PC pendant la parole, notifications, missions, bip, bip aussi la nuit et lecture de l’agenda. Pluie et compilations Unreal restent désactivées. Aucun serveur MCP, appareil ou dossier personnel n’est prédéfini. Une configuration existante garde ses valeurs enregistrées. Un réglage absent d’une ancienne configuration garde son ancienne valeur : mains libres, contrôle du PC, captures, phrasé naturel, agenda et bip de nuit désactivés, confirmation hors des dossiers activée. Ces valeurs initiales exposent davantage : toute voix audible en français peut lancer une demande, le modèle reçoit des captures d’écran, les captures sont enregistrées sans chiffrement et les outils de fichiers peuvent modifier ou supprimer hors des dossiers autorisés. Avant la première demande, désactivez ce qui ne vous convient pas, puis cliquez sur **Appliquer**. Les droits propres à chaque outil, serveur MCP et confirmation restent nécessaires.
+**FR.** Un profil vierge (premier lancement sans fichier de réglages) active : mains libres (français uniquement), contrôle du PC, conservation de l’historique et des captures, accès des outils de fichiers hors des dossiers autorisés sans accord, PowerShell sans accord, phrasé naturel, sons d’appui, sourdine du PC pendant la parole, notifications, missions, bip, bip aussi la nuit et lecture de l’agenda. La pluie reste désactivée. Aucun serveur MCP, appareil ou dossier personnel n’est prédéfini. Une configuration existante garde ses valeurs enregistrées. Un réglage absent d’une ancienne configuration garde son ancienne valeur : mains libres, contrôle du PC, captures, phrasé naturel, agenda et bip de nuit désactivés, confirmation hors des dossiers activée. Ces valeurs initiales exposent davantage : toute voix audible en français peut lancer une demande, le modèle reçoit des captures d’écran, les captures sont enregistrées sans chiffrement et les outils de fichiers peuvent modifier ou supprimer hors des dossiers autorisés. Avant la première demande, désactivez ce qui ne vous convient pas, puis cliquez sur **Appliquer**. Les droits propres à chaque outil, serveur MCP et confirmation restent nécessaires.
 
-**EN.** A blank profile (first launch without a settings file) turns on: French-only hands-free mode, computer use, history and screenshot retention, file tool access outside allowed folders without approval, PowerShell without approval, natural phrasing, press sounds, PC mute while speaking, notifications, missions, beeps, night beeps and calendar reading. Rain and Unreal builds stay off. No MCP server, device or personal folder is preset. Existing configurations keep their saved values. A setting missing from an older configuration keeps its former value: hands-free, computer use, screenshots, natural phrasing, calendar and night beeps off, confirmation outside allowed folders on. These initial values increase exposure: any audible French voice can trigger a request, the model receives screenshots, screenshots are stored unencrypted and file tools can change or delete files outside allowed folders. Before your first request, turn off what you do not want, then click **Apply**. Each tool, MCP server and confirmation still needs its own permission.
+**EN.** A blank profile (first launch without a settings file) turns on: French-only hands-free mode, computer use, history and screenshot retention, file tool access outside allowed folders without approval, PowerShell without approval, natural phrasing, press sounds, PC mute while speaking, notifications, missions, beeps, night beeps and calendar reading. Rain stays off. No MCP server, device or personal folder is preset. Existing configurations keep their saved values. A setting missing from an older configuration keeps its former value: hands-free, computer use, screenshots, natural phrasing, calendar and night beeps off, confirmation outside allowed folders on. These initial values increase exposure: any audible French voice can trigger a request, the model receives screenshots, screenshots are stored unencrypted and file tools can change or delete files outside allowed folders. Before your first request, turn off what you do not want, then click **Apply**. Each tool, MCP server and confirmation still needs its own permission.
 
 ## Mémoire et confidentialité / Memory and privacy
 

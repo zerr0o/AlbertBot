@@ -3,11 +3,11 @@
 mod download;
 mod install;
 use super::ui::{self, c, Kind};
-use super::{tokio, Settings};
+use super::Settings;
 use crate::i18n::tr;
 use crate::theme::*;
 use gpui::{prelude::*, *};
-use std::cmp::Ordering;
+use semver::Version;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Atomic};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -136,56 +136,8 @@ fn notes(body: &str) -> String {
 }
 
 /// SemVer 2.0 sans métadonnées de build : `[v]X.Y.Z[-pré.version]`.
-#[derive(Debug, PartialEq)]
-struct Version {
-    core: [u64; 3],
-    pre: Vec<String>,
-}
-
-fn number(s: &str) -> Option<u64> {
-    let ok = !s.is_empty() && s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
-    if ok { s.parse().ok() } else { None }
-}
-
 fn parse(text: &str) -> Option<Version> {
-    let text = text.strip_prefix('v').unwrap_or(text);
-    let (core, pre) = match text.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (text, None),
-    };
-    let mut parts = core.split('.').map(number);
-    let core = [parts.next()??, parts.next()??, parts.next()??];
-    if parts.next().is_some() {
-        return None;
-    }
-    let pre = match pre {
-        None => Vec::new(),
-        Some(pre) => pre.split('.').map(|id| {
-            let alnum = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-            let digits = id.bytes().all(|b| b.is_ascii_digit());
-            (alnum && (!digits || number(id).is_some())).then(|| id.to_string())
-        }).collect::<Option<_>>()?,
-    };
-    Some(Version { core, pre })
-}
-
-/// Priorité SemVer : une version stable passe avant ses préversions,
-/// identifiants numériques comparés en nombres et avant les alphanumériques.
-fn compare(a: &Version, b: &Version) -> Ordering {
-    a.core.cmp(&b.core).then_with(|| match (a.pre.is_empty(), b.pre.is_empty()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        _ => a.pre.iter().zip(&b.pre)
-            .map(|(x, y)| match (number(x), number(y)) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                _ => x.cmp(y),
-            })
-            .find(|o| o.is_ne())
-            .unwrap_or_else(|| a.pre.len().cmp(&b.pre.len())),
-    })
+    Version::parse(text.strip_prefix('v').unwrap_or(text)).ok().filter(|v| v.build.is_empty())
 }
 
 /// Version publiée la plus récente, strictement plus récente que `current`.
@@ -200,8 +152,8 @@ fn pick(current: &str, releases: &[Release]) -> Result<Option<Update>, Failure> 
             let beta = r.prerelease || !v.pre.is_empty();
             (on_beta || !beta).then_some((v, beta, r))
         })
-        .filter(|(v, ..)| compare(v, &now).is_gt())
-        .max_by(|a, b| compare(&a.0, &b.0))
+        .filter(|(v, ..)| v > &now)
+        .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, beta, r)| Update {
             tag: r.tag_name.clone(),
             beta,
@@ -240,7 +192,7 @@ fn publish(result: Result<Option<Update>, Failure>) -> Option<String> {
 /// de l'archive. Appelée seulement si l'option est activée.
 pub(super) fn startup() {
     if STARTED.swap(true, Atomic::SeqCst) { return; }
-    tokio().spawn(async {
+    crate::runtime().spawn(async {
         tokio::time::sleep(STARTUP_DELAY).await;
         let result = fetch().await.and_then(|list| pick(CURRENT, &list));
         if let Some(tag) = publish(result) {
@@ -306,7 +258,7 @@ async fn fetch() -> Result<Vec<Release>, Failure> {
 fn check(s: &mut Settings, cx: &mut Context<Settings>) {
     if matches!(s.updates, Check::Running | Check::Installing(..)) { return; }
     s.updates = Check::Running;
-    let job = tokio().spawn(fetch());
+    let job = crate::runtime().spawn(fetch());
     cx.spawn(async move |this, cx| {
         let result = job.await.unwrap_or(Err(NETWORK)).and_then(|list| pick(CURRENT, &list));
         let _ = this.update(cx, |s, cx| {
@@ -339,7 +291,7 @@ fn install(s: &mut Settings, cx: &mut Context<Settings>) {
     let done = Arc::new(AtomicU64::new(0));
     s.updates = Check::Installing(done.clone(), asset.size());
     cx.notify();
-    let job = tokio().spawn(install::prepare(asset, done));
+    let job = crate::runtime().spawn(install::prepare(asset, done));
     cx.spawn(async move |this, cx| {
         let result = job.await.unwrap_or(Err(install::FAILED));
         let _ = this.update(cx, |s, cx| {
@@ -449,7 +401,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{compare, decode, notes, parse, pick, progress, publish, published, Check, Ordering, Release, CURRENT, INVALID, MAX_BODY, MAX_NOTES, MAX_NOTE_LINES, NETWORK, UNKNOWN};
+    use super::{decode, notes, parse, pick, progress, publish, published, Check, Release, CURRENT, INVALID, MAX_BODY, MAX_NOTES, MAX_NOTE_LINES, NETWORK, UNKNOWN};
 
     fn rel(tag: &str, draft: bool, prerelease: bool) -> Release {
         Release { tag_name: tag.into(), draft, prerelease, assets: serde_json::Value::Null, body: None }
@@ -463,9 +415,9 @@ mod tests {
     fn semver_order_follows_the_specification() {
         let chain = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.10.0", "v2.0.0"];
         for w in chain.windows(2) {
-            assert_eq!(compare(&parse(w[0]).unwrap(), &parse(w[1]).unwrap()), Ordering::Less, "{} < {}", w[0], w[1]);
+            assert!(parse(w[0]).unwrap() < parse(w[1]).unwrap(), "{} < {}", w[0], w[1]);
         }
-        assert_eq!(compare(&parse("v1.0.0-beta.2").unwrap(), &parse("1.0.0-beta.2").unwrap()), Ordering::Equal);
+        assert_eq!(parse("v1.0.0-beta.2").unwrap(), parse("1.0.0-beta.2").unwrap());
     }
 
     #[test]

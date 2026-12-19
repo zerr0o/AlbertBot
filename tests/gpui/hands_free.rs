@@ -1,6 +1,6 @@
 //! Vraie option « Mains libres » de la page Touches (mot « Albert » seul puis une demande), sur un brouillon factice.
 //! Ni configuration, ni micro, ni reconnaissance : seuls l'interrupteur et la liste des expressions de fin du brouillon changent.
-use super::{begin_frame, frame, painted, theme::*, tr, ui, Language};
+use super::{click, observe, painted, theme::*, tr, ui, Language};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use std::cell::Cell;
@@ -52,12 +52,7 @@ fn check_phrases(test: &mut TestAppContext) -> usize {
             view.update_in(cx, |v, window, cx| v.field.update(cx, |s, cx| s.set_value(text, window, cx)));
             cx.run_until_parked();
             assert!(cx.update(|_, cx| view.read(cx).list == expected), "wrong end phrases for {text:?}");
-            begin_frame();
-            Window::test_text(true);
-            view.update_in(cx, |_, _, cx| cx.notify());
-            cx.run_until_parked();
-            let scene = frame();
-            let texts = Window::test_text(false);
+            let (scene, texts) = observe(cx, &view);
             let (help, field) = PHRASES.get().unwrap();
             assert!(field.left() >= px(0.) && field.right() <= px(width) && field.size.height >= px(CONTROL_H), "field outside window: {field:?}");
             let about = tr("Une par ligne ou séparées par « ; »", "One per line or separated by “;”");
@@ -74,16 +69,6 @@ fn check_phrases(test: &mut TestAppContext) -> usize {
     edits
 }
 
-type Texts = Vec<(String, Bounds<Pixels>)>;
-fn observe(cx: &mut VisualTestContext, view: &Entity<Settings>) -> (Vec<(f32, f32, char)>, Texts) {
-    begin_frame();
-    Window::test_text(true);
-    view.update_in(cx, |_, _, cx| cx.notify());
-    cx.run_until_parked();
-    let scene = frame();
-    (scene, Window::test_text(false))
-}
-
 /// Aide sur plusieurs lignes : tous les signes, dans l'ordre, sans débordement.
 fn readable(scene: &[(f32, f32, char)], b: Bounds<Pixels>, text: &str, right: Pixels) {
     assert!(b.size.width > px(0.) && b.left() >= px(0.) && b.right() <= right, "overflow {text:?}: {b:?}");
@@ -93,12 +78,8 @@ fn readable(scene: &[(f32, f32, char)], b: Bounds<Pixels>, text: &str, right: Pi
 }
 
 /// Clic au centre du contrôle préaffiché ; rend l'état du brouillon.
-fn click(cx: &mut VisualTestContext, view: &Entity<Settings>) -> bool {
-    let at = ROW.get().unwrap().1.center();
-    cx.simulate_mouse_move(at, None, Modifiers::default());
-    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
-    cx.run_until_parked();
+fn toggle(cx: &mut VisualTestContext, view: &Entity<Settings>) -> bool {
+    click(cx, ROW.get().unwrap().1.center());
     let on = cx.update(|_, cx| view.read(cx).cfg.audio.hands_free);
     observe(cx, view);
     on
@@ -148,14 +129,14 @@ pub fn check(test: &mut TestAppContext) -> usize {
                     assert!(!about.contains(old), "help keeps obsolete {old:?}");
                 }
                 // Français : activer puis désactiver le brouillon.
-                assert!(click(cx, &view) && !click(cx, &view), "French switch must follow clicks");
+                assert!(toggle(cx, &view) && !toggle(cx, &view), "French switch must follow clicks");
             } else {
                 assert!(about.contains(tr("anglais", "English")), "help lacks the English limit");
                 // Anglais : jamais activer, toujours pouvoir désactiver.
-                assert!(!click(cx, &view), "English switch must stay off");
+                assert!(!toggle(cx, &view), "English switch must stay off");
                 view.update_in(cx, |v, _, _| v.cfg.audio.hands_free = true);
                 observe(cx, &view);
-                assert!(!click(cx, &view) && !click(cx, &view), "English switch must only turn off");
+                assert!(!toggle(cx, &view) && !toggle(cx, &view), "English switch must only turn off");
             }
             clicks += 3 - (lang == Language::Fr) as usize;
         }

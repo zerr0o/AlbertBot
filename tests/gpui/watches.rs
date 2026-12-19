@@ -1,14 +1,16 @@
 //! Vraies sections « Surveillances » et « Surveillances personnalisées » : rangées de plusieurs
-//! sources, règle expliquée localement, Pause, Reprendre, Supprimer, et vrais réglages des sources
-//! (météo, anciennes sources visibles seulement si configurées, choix d'un serveur MCP du brouillon).
-//! Surveillances et serveurs simulés en mémoire. Ni configuration, ni dossier, ni MCP, ni réseau.
-use super::{begin_frame, frame, painted, wrapped, theme::*, tr, i18n::{language, Language}, ui::{self, c, Kind}};
+//! sources, règle expliquée localement, Pause, Reprendre, Supprimer, et vrai interrupteur « Pluie ».
+//! Les anciennes sources dédiées (Unreal, imprimante, e-mail, Stripe) n'apparaissent jamais.
+//! Surveillances simulées en mémoire. Ni configuration, ni dossier, ni MCP, ni réseau.
+use super::{click, find, observe, painted, wrapped, Texts, theme::*, tr, i18n::{language, Language}, ui::{self, c, Kind}};
 use gpui::{prelude::*, *};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     static LIST: RefCell<Vec<inbox::watch::Info>> = RefCell::new(Vec::new());
     static CALLS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    /// Texte et interrupteur de la ligne « Pluie », relevés au préaffichage.
+    static RAIN: Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>> = Cell::new(None);
 }
 
 mod inbox {
@@ -20,7 +22,7 @@ mod inbox {
             Pause(u64), Resume(u64), Remove(u64), List, Help,
         }
         #[derive(Debug, Clone, Copy, Default, PartialEq)]
-        pub enum Source { #[default] File, Rain, Unreal, Printer, Mail, Stripe, Custom }
+        pub enum Source { #[default] File, Rain, Custom }
         #[derive(Debug, Clone, Copy, PartialEq)]
         pub enum Status { Pending, Active, Unavailable }
         #[derive(Clone, PartialEq)]
@@ -32,9 +34,7 @@ mod inbox {
                 match self.source {
                     Source::File => format!("{f} · {}", if self.change { tr("modification", "change") } else { tr("arrivée", "arrival") }),
                     Source::Rain => crate::tr_fmt!("Pluie dans l’heure · {f}", "Rain in the next hour · {f}"),
-                    Source::Mail => crate::tr_fmt!("E-mail de {f}", "Email from {f}"),
                     Source::Custom => crate::tr_fmt!("Personnalisée · {f}", "Custom · {f}"),
-                    other => format!("{other:?} · {f}"),
                 }
             }
             // Règle fictive : la vue l'affiche telle quelle, sans modèle.
@@ -70,38 +70,25 @@ mod inbox {
 use inbox::watch::{Info, Source, Status};
 
 #[derive(Clone, Default)]
-pub struct Notifications { pub enabled: bool, pub rain: bool, pub unreal: bool, pub printer_mcp: String, pub mail_mcp: String, pub stripe_mcp: String }
-pub struct McpServer { pub enabled: bool }
-pub struct Cfg { pub notifications: Notifications, pub mcp: BTreeMap<String, McpServer> }
-/// `applied` simule les réglages appliqués : une ancienne source y reste visible pour être coupée.
-pub struct Settings { note: String, cfg: Cfg, applied: Notifications, sources: bool }
+pub struct Notifications { pub enabled: bool, pub rain: bool }
+pub struct Cfg { pub notifications: Notifications }
+pub struct Settings { note: String, cfg: Cfg, sources: bool }
 include!("watches_view.rs");
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.sources { let kept = legacy(&self.applied, &self.cfg.notifications); div().size_full().child(sources(self, cx, kept)) } else { div().size_full().child(watches(cx)) }
+        if self.sources {
+            div().size_full().child(rain(self, cx).on_children_prepainted(|b, _, _| RAIN.set(Some((b[0], b[1])))))
+        } else {
+            div().size_full().child(watches(cx))
+        }
     }
 }
 
-type Texts = Vec<(String, Bounds<Pixels>)>;
-fn observe(cx: &mut VisualTestContext, view: &Entity<Settings>) -> (Vec<(f32, f32, char)>, Texts) {
-    // Terminer les rendus du clic ou du redimensionnement précédent avant la mesure.
-    cx.run_until_parked();
-    begin_frame();
-    Window::test_text(true);
-    view.update_in(cx, |_, _, cx| cx.notify());
-    cx.run_until_parked();
-    let scene = frame();
-    (scene, Window::test_text(false))
-}
-
-/// Bloc lisible sur une ligne, entier dans la fenêtre. `row` limite la recherche à une rangée.
-fn find(scene: &[(f32, f32, char)], texts: &Texts, text: &str, width: f32, row: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
-    let hits: Vec<_> = texts.iter().filter(|(t, b)| t == text
-        && row.is_none_or(|r| (b.center().y - r.center().y).abs() < px(ROW_H / 2.))).collect();
-    assert_eq!(hits.len(), 1, "expected one {text:?}");
-    let b = hits[0].1;
-    assert!(b.left() >= px(0.) && b.right() <= px(width) && painted(scene, b, text), "unreadable {text:?}: {b:?}");
-    b
+/// Libellés des anciennes sources dédiées : plus aucun ne doit être rendu.
+fn assert_no_legacy(texts: &Texts) {
+    for gone in ["Unreal", "Stripe", tr("Imprimante", "printer"), tr("E-mail", "Email"), tr("Anciennes sources", "Older sources")] {
+        assert!(!texts.iter().any(|(t, _)| t.contains(gone)), "legacy source shown: {gone}");
+    }
 }
 
 /// Option lisible entre deux titres de réglage (`below` exclu si absent : fin de page).
@@ -124,99 +111,48 @@ fn find_line(scene: &[(f32, f32, char)], texts: &Texts, text: &str, width: f32) 
     b
 }
 
-fn click(cx: &mut VisualTestContext, at: Point<Pixels>) {
-    cx.simulate_mouse_move(at, None, Modifiers::default());
-    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
-    cx.run_until_parked();
-}
-
 fn draft(cx: &mut VisualTestContext, view: &Entity<Settings>) -> Notifications {
     cx.update(|_, cx| view.read(cx).cfg.notifications.clone())
 }
 
-/// Réglages par source : météo toujours, anciennes sources seulement si configurées (appliquées
-/// ou dans le brouillon), seuls les serveurs activés du brouillon, plus une sélection devenue invalide.
-fn check_sources(cx: &mut VisualTestContext, view: &Entity<Settings>, width: f32) -> usize {
-    let (unreal, printer_t, mail_t) = (tr("Compilations Unreal", "Unreal builds"), tr("Imprimante 3D", "3D printer"), tr("E-mails", "Email"));
-    let older = tr("Anciennes sources", "Older sources");
-    // Rien de configuré : la météo seule, aucune ancienne source proposée.
+/// Clic sur l'interrupteur « Pluie » ; rend l'état du brouillon.
+fn toggle_rain(cx: &mut VisualTestContext, view: &Entity<Settings>) -> bool {
+    click(cx, RAIN.get().unwrap().1.center());
+    let on = draft(cx, view).rain;
+    observe(cx, view);
+    on
+}
+
+/// Seul réglage de source : la pluie, figée sans notifications. Aucune ancienne source.
+fn check_rain(cx: &mut VisualTestContext, view: &Entity<Settings>, width: f32) -> usize {
     view.update_in(cx, |v, _, _| {
         v.sources = true;
-        v.cfg.mcp = [("bambu", true)].iter().map(|&(n, enabled)| (n.to_string(), McpServer { enabled })).collect();
-        v.applied = Notifications::default();
         v.cfg.notifications = Notifications { enabled: true, ..Default::default() };
     });
     let (scene, texts) = observe(cx, view);
-    find(&scene, &texts, tr("Pluie", "Rain"), width, None);
-    for gone in [unreal, printer_t, mail_t, "Stripe", "bambu"] {
-        assert!(!texts.iter().any(|(t, _)| t == gone), "unconfigured source shown: {gone}");
-    }
-    assert!(!texts.iter().any(|(t, _)| t.starts_with(older)), "older sources note without older sources");
-
-    let servers = [("bambu", true), ("gmail", true), ("ancien", false)];
-    view.update_in(cx, |v, _, _| {
-        v.cfg.mcp = servers.iter().map(|&(n, enabled)| (n.to_string(), McpServer { enabled })).collect();
-        // Imprimante et Stripe appliqués, e-mail seulement dans le brouillon.
-        v.applied = Notifications { enabled: true, unreal: true, printer_mcp: "bambu".into(), stripe_mcp: "gmail".into(), ..Default::default() };
-        v.cfg.notifications = Notifications { enabled: true, mail_mcp: "fantome".into(), ..Default::default() };
-    });
-    let off = tr("Désactivé", "Off");
-    let stale = crate::tr_fmt!("fantome · indisponible", "fantome · unavailable");
-    let (scene, texts) = observe(cx, view);
-    let rain = find(&scene, &texts, tr("Pluie", "Rain"), width, None);
-    let note = texts.iter().filter(|(t, _)| t.starts_with(older)).map(|(_, b)| *b).collect::<Vec<_>>();
-    assert_eq!(note.len(), 1, "older sources note");
-    let unreal_b = find(&scene, &texts, unreal, width, None);
-    let printer = find(&scene, &texts, printer_t, width, None);
-    let mail = find(&scene, &texts, mail_t, width, None);
-    let stripe = find(&scene, &texts, "Stripe", width, None);
-    assert!(rain.bottom() <= note[0].top() && note[0].bottom() <= unreal_b.top(), "weather first, then the note");
-    assert!(unreal_b.bottom() <= printer.top() && printer.bottom() <= mail.top() && mail.bottom() <= stripe.top(), "source order");
-    assert!(!texts.iter().any(|(t, _)| t.contains("ancien") && !t.starts_with(older)), "disabled server shown");
-    assert!(!texts.iter().any(|(t, _)| t.contains("fantome") && *t != stale), "stale name outside its setting");
-    option(&scene, &texts, &stale, width, mail, Some(stripe));
-    for (above, below) in [(printer, Some(mail)), (mail, Some(stripe)), (stripe, None)] {
-        option(&scene, &texts, off, width, above, below);
-        option(&scene, &texts, "bambu", width, above, below);
-        option(&scene, &texts, "gmail", width, above, below);
-    }
-
-    // Choisir un serveur ne modifie que le brouillon de ce réglage.
-    click(cx, option(&scene, &texts, "bambu", width, printer, Some(mail)).center());
-    let n = draft(cx, view);
-    assert_eq!((n.printer_mcp.as_str(), n.mail_mcp.as_str(), n.stripe_mcp.as_str()), ("bambu", "fantome", ""));
-    // « Désactivé » efface la sélection invalide ; l'e-mail, absent des réglages appliqués, disparaît.
-    let (scene, texts) = observe(cx, view);
-    click(cx, option(&scene, &texts, off, width, mail, Some(stripe)).center());
-    assert_eq!(draft(cx, view).mail_mcp, "");
-    let (scene, texts) = observe(cx, view);
-    assert!(!texts.iter().any(|(t, _)| t.contains("fantome")), "cleared stale server still shown");
-    assert!(!texts.iter().any(|(t, _)| t == mail_t), "turned-off draft-only source still shown");
-    // Stripe appliqué : désactivé dans le brouillon, il reste visible jusqu'à « Appliquer ».
-    let stripe = find(&scene, &texts, "Stripe", width, None);
-    click(cx, option(&scene, &texts, off, width, stripe, None).center());
-    assert_eq!(draft(cx, view).stripe_mcp, "");
-    let (scene, texts) = observe(cx, view);
-    let stripe = find(&scene, &texts, "Stripe", width, None);
-    // Notifications désactivées : choix figés.
+    let title = find(&scene, &texts, tr("Pluie", "Rain"), width, None);
+    let (text, control) = RAIN.get().unwrap();
+    assert!(text.contains(&title.center()), "rain title outside its row");
+    assert!(control.left() >= text.right() && control.right() <= px(width), "switch outside row: {control:?}");
+    assert_no_legacy(&texts);
+    assert!(toggle_rain(cx, view) && !toggle_rain(cx, view), "rain switch must follow clicks");
+    // Notifications désactivées : interrupteur figé.
     view.update_in(cx, |v, _, _| v.cfg.notifications.enabled = false);
-    let (scene, texts) = observe(cx, view);
-    click(cx, option(&scene, &texts, "gmail", width, stripe, None).center());
-    assert_eq!(draft(cx, view).stripe_mcp, "");
+    observe(cx, view);
+    assert!(!toggle_rain(cx, view), "rain switch must stay off without notifications");
     view.update_in(cx, |v, _, _| v.sources = false);
-    4
+    3
 }
 
 pub fn check(test: &mut TestAppContext) -> usize {
-    let cfg = Cfg { notifications: Notifications::default(), mcp: BTreeMap::new() };
-    let (view, cx) = test.add_window_view(|_, _| Settings { note: String::new(), cfg, applied: Notifications::default(), sources: false });
+    let cfg = Cfg { notifications: Notifications::default() };
+    let (view, cx) = test.add_window_view(|_, _| Settings { note: String::new(), cfg, sources: false });
     let info = |id, file: &str, change, paused, source, status| Info { id, file: file.into(), change, paused, source, status };
     let line = |id, what: String, state: &str| crate::tr_fmt!("N° {} · {}", "No. {} · {}", id, what) + state;
     let (arrival, change) = (tr("arrivée", "arrival"), tr("modification", "change"));
     let (paused, first, unavailable) = (tr(" · en pause", " · paused"), tr(" · première vérification", " · first check"), tr(" · source indisponible", " · source unavailable"));
     let rain = crate::tr_fmt!("Pluie dans l’heure · {}", "Rain in the next hour · {}", "Lyon");
-    let mail = crate::tr_fmt!("E-mail de {}", "Email from {}", "Pierre");
+    let paris = crate::tr_fmt!("Pluie dans l’heure · {}", "Rain in the next hour · {}", "Paris");
     let (pause, resume, remove) = (tr("Pause", "Pause"), tr("Reprendre", "Resume"), tr("Supprimer", "Remove"));
     let custom = |f: &str| crate::tr_fmt!("Personnalisée · {}", "Custom · {}", f);
     let rule = |f: &str| crate::tr_fmt!("Règle locale : {}, lecture seule, toutes les 60 s.", "Local rule: {}, read-only, every 60 s.", f);
@@ -226,12 +162,12 @@ pub fn check(test: &mut TestAppContext) -> usize {
     let mut clicks = 0;
     for width in [760., 480.] {
         cx.simulate_resize(size(px(width), px(900.)));
-        clicks += check_sources(cx, &view, width);
+        clicks += check_rain(cx, &view, width);
         LIST.with(|l| *l.borrow_mut() = vec![
             info(1, "rapport.pdf", false, false, Source::File, Status::Active),
             info(2, "notes.txt", true, true, Source::File, Status::Unavailable),
             info(3, "Lyon", false, false, Source::Rain, Status::Pending),
-            info(4, "Pierre", false, false, Source::Mail, Status::Unavailable),
+            info(4, "Paris", false, false, Source::Rain, Status::Unavailable),
             info(5, "boutique", false, false, Source::Custom, Status::Active),
             info(6, "stock", false, true, Source::Custom, Status::Unavailable),
         ]);
@@ -243,7 +179,8 @@ pub fn check(test: &mut TestAppContext) -> usize {
         // La pause prime sur l'état de la source.
         let two = find_line(&scene, &texts, &line(2, format!("notes.txt · {change}"), paused), width);
         let three = find_line(&scene, &texts, &line(3, rain.clone(), first), width);
-        let four = find_line(&scene, &texts, &line(4, mail.clone(), unavailable), width);
+        let four = find_line(&scene, &texts, &line(4, paris.clone(), unavailable), width);
+        assert_no_legacy(&texts);
         find(&scene, &texts, pause, width, Some(four));
         assert!(one.bottom() <= two.top() && two.bottom() <= three.top() && three.bottom() <= four.top(), "watch order");
         find(&scene, &texts, resume, width, Some(two));
@@ -313,7 +250,7 @@ pub fn check(test: &mut TestAppContext) -> usize {
         assert_eq!(cx.update(|_, cx| view.read(cx).note.clone()), "ok remove 1");
         let (_, texts) = observe(cx, &view);
         assert!(!texts.iter().any(|(t, _)| t.starts_with(&line(1, String::new(), ""))), "removed watch still shown");
-        for text in [line(2, format!("notes.txt · {change}"), paused), line(3, rain.clone(), paused), line(4, mail.clone(), unavailable)] {
+        for text in [line(2, format!("notes.txt · {change}"), paused), line(3, rain.clone(), paused), line(4, paris.clone(), unavailable)] {
             let (scene, texts) = observe(cx, &view);
             let row = find_line(&scene, &texts, &text, width);
             click(cx, find(&scene, &texts, remove, width, Some(row)).center());

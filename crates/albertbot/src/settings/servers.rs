@@ -1,7 +1,7 @@
 //! Page « Serveurs MCP » : serveurs stdio ou HTTP, test de connexion et liste
 //! blanche d'outils.
 use super::ui::{self, c, Kind};
-use super::{field, field_on, input, line, set, tokio, unique_name, Settings};
+use super::{field, field_on, input, line, lines, set, unique_name, Settings};
 use crate::config::McpServer;
 use crate::i18n::tr;
 use crate::theme::*;
@@ -33,10 +33,6 @@ pub struct Servers {
 
 fn current(s: &mut Settings) -> Option<&mut McpServer> {
     s.cfg.mcp.get_mut(&s.servers.selected)
-}
-
-fn lines(s: InputState) -> InputState {
-    s.auto_grow(2, 8)
 }
 
 /// Placeholders traduits : nom, arguments, variables, URL.
@@ -215,7 +211,7 @@ fn enabled(mcp: &BTreeMap<String, McpServer>) -> Vec<String> {
 fn test(s: &mut Settings, name: String, cx: &mut Context<Settings>) {
     let Some(cfg) = s.cfg.mcp.get(&name).cloned() else { return };
     s.servers.probes.insert(name.clone(), Probe::Running);
-    let job = tokio().spawn(async move {
+    let job = crate::runtime().spawn(async move {
         match mcp::probe(&cfg).await {
             // Le serveur est arrêté ici, dans le runtime, à la fin du bloc.
             Ok((_server, tools)) => Ok(tools.into_iter().map(|(n, d, _, _)| (n, d)).collect()),
@@ -286,6 +282,8 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
     div()
         .child(ui::page_title(tr("Serveurs MCP", "MCP servers"), tr("Les outils activés s’exécutent sans confirmation, y compris en écriture.", "Enabled tools run without confirmation, including writes.")))
+        .child(ui::help(crate::tr_fmt!("Connecteurs créés sur demande : {}. Activation manuelle uniquement.",
+            "Connectors built on request: {}. Manual activation only.", crate::config::mcp_dir().display())))
         .child(
             div()
                 .flex()

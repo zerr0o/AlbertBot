@@ -1,5 +1,5 @@
 //! Vraie fiche « Méthodes » de la page Skills. Fiche simulée : aucun dossier lu.
-use super::{begin_frame, frame, painted, theme::*, tr, ui::{self, c}, wrapped};
+use super::{observe, painted, theme::*, tr, ui::{self, c}, wrapped};
 use gpui::{prelude::*, *};
 
 mod skills {
@@ -38,12 +38,8 @@ pub fn check(test: &mut TestAppContext) -> usize {
     let mut checks = 0;
     for width in [760., 480.] {
         cx.simulate_resize(size(px(width), px(400.)));
-        begin_frame();
-        Window::test_text(true);
-        view.update_in(cx, |v, _, cx| { v.1 = width; cx.notify(); });
-        cx.run_until_parked();
-        let scene = frame();
-        let texts = Window::test_text(false);
+        view.update_in(cx, |v, _, _| v.1 = width);
+        let (scene, texts) = observe(cx, &view);
         let name = find(&texts, "revue code", width);
         let id = find(&texts, "method-revue-code", width);
         let about = find(&texts, description, width);

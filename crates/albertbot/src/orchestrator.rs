@@ -357,6 +357,7 @@ struct Orchestrator {
     dictating: Option<i64>,
     /// Réglages à appliquer quand le tour en cours sera fini.
     pending_reload: Option<Config>,
+    connecting: Option<oneshot::Receiver<(Arc<crate::tools::Registry>, usize)>>,
     // Un échec de rechargement ne doit jamais envoyer un nouveau tour à l’ancien fournisseur.
     agent_ready: bool,
     /// La réponse reste attachée à la question affichée lors de l'appui.
@@ -408,6 +409,7 @@ impl Orchestrator {
             dictating: None,
             dictation_stop: Arc::new(AtomicBool::new(false)),
             pending_reload: None,
+            connecting: None,
             agent_ready: true,
             answering: None,
             interrupted: false,
@@ -778,6 +780,7 @@ impl Orchestrator {
     }
 
     fn tick(&mut self) {
+        self.finish_mcp();
         if self.audio_lost() { return; }
         self.follow_transcription();
         if let Some(live) = &mut self.ptt_live {
@@ -1052,18 +1055,55 @@ impl Orchestrator {
 
     /// Applique de nouveaux réglages : reconstruit l'agent (modèle, outils,
     /// serveurs MCP) en gardant la conversation.
-    /// ponytail: la boucle attend la connexion des serveurs MCP (20 s au pire) ;
-    /// passer la reconstruction en tâche de fond si cela gêne.
+    // Fermer le récepteur annule aussi les connexions devenues obsolètes.
+    fn connect_mcp(&mut self, cfg: Arc<Config>) {
+        self.connecting = None;
+        if !cfg.mcp.values().any(|server| server.enabled) { return; }
+        let desktop = self.deps.desktop.clone();
+        let path = self.deps.lat.path();
+        let (mut tx, rx) = oneshot::channel();
+        self.connecting = Some(rx);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => (),
+                (tools, errors) = crate::tools::Registry::new(&cfg, desktop, path) => {
+                    let _ = tx.send((Arc::new(tools), errors.len()));
+                }
+            }
+        });
+    }
+
+    fn finish_mcp(&mut self) {
+        if self.connecting.is_none() || !self.idle() { return; }
+        let result = self.connecting.as_mut().unwrap().try_recv();
+        if matches!(result, Err(oneshot::error::TryRecvError::Empty)) { return; }
+        self.connecting = None;
+        let Ok((tools, errors)) = result else {
+            self.deps.lat.event("mcp_error", json!({}));
+            return;
+        };
+        for _ in 0..errors { self.deps.lat.event("mcp_error", json!({})); }
+        let agent = Arc::make_mut(&mut self.deps.agent);
+        agent.tools = tools;
+        agent.relanguage(&config::get());
+        crate::inbox::set_readers(Some(&agent.tools));
+        self.start_agenda();
+    }
+
     fn defer_for_mission(&self, cfg: &Config) -> bool {
         self.deps.confirm.mission_pending() && !config::get().interrupts_missions(cfg)
     }
 
-    async fn reload(&mut self, cfg: Config) {
+    fn reload(&mut self, cfg: Config, refresh: bool) {
+        let previous = config::get();
+        let reconnect = refresh || !self.agent_ready || previous.mcp != cfg.mcp
+            || previous.files != cfg.files || previous.agent.computer_use != cfg.agent.computer_use;
+        if reconnect { self.connecting = None; }
         self.escape(None);
         self.error_until = None;
         self.agent_ready = false;
         if let Some(job) = self.agenda.take() { job.abort(); }
-        let previous = config::get();
         if previous.agent.keep_history != cfg.agent.keep_history || previous.agent.keep_images != cfg.agent.keep_images {
             crate::journal::invalidate();
         }
@@ -1083,21 +1123,24 @@ impl Orchestrator {
         let voice_error = self.deps.voice.configure(&cfg.voice);
         stt::prepare(crate::models::transcription_pack(&cfg.audio.transcription).ok());
         let d = &self.deps;
+        let tools = if reconnect {
+            Arc::new(crate::tools::Registry::local(&cfg, d.desktop.clone(), d.lat.path()))
+        } else { d.agent.tools.clone() };
         let built = Agent::build(
             &cfg,
-            d.desktop.clone(),
+            tools,
             d.voice.clone(),
             d.confirm.clone(),
             d.hud.clone(),
             d.lat.clone(),
             Some(d.agent.conversation.clone()),
-        )
-        .await;
+        );
         match built {
             Ok(agent) => {
                 self.deps.agent = Arc::new(agent);
                 crate::inbox::set_readers(Some(&self.deps.agent.tools));
                 self.agent_ready = true;
+                if reconnect { self.connect_mcp(cfg.clone()); }
                 self.start_agenda();
                 match voice_error {
                     Some(e) => self.deps.hud.status(hud::State::Error, &e),
@@ -1106,6 +1149,7 @@ impl Orchestrator {
                 self.state = State::Ready;
             }
             Err(e) => {
+                self.connecting = None;
                 self.state = State::Ready;
                 self.deps.lat.event("reload_error", json!({}));
                 self.deps.hud.status(hud::State::Error, &crate::tr_fmt!("réglages : {e:#}", "settings: {e:#}"));
@@ -1183,9 +1227,11 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
 
     let dictation = spawn_dictation_worker(deps.desktop.clone(), deps.lat.clone());
     let mut orch = Orchestrator::new(deps, dictation);
+    orch.connect_mcp(config::get());
     orch.start_agenda();
     let mut downloads = false;
     let mut deferred_apply: Option<Config> = None;
+    let mut deferred_refresh = false;
     stt::prepare(crate::models::transcription_pack(&config::get().audio.transcription).ok());
     if !orch.audio_lost() {
         orch.set_ready(&ready_hint(&config::get()));
@@ -1229,23 +1275,25 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
                     APPLY_WAITING.store(true, Ordering::Release);
                 }
                 Reload::Refresh if orch.deps.confirm.mission_pending() => {
+                    deferred_refresh = true;
                     deferred_apply.get_or_insert_with(|| (*config::get()).clone());
                     APPLY_WAITING.store(true, Ordering::Release);
                 }
                 Reload::AfterTurn if deferred_apply.is_some() => (),
-                Reload::Refresh => orch.reload((*config::get()).clone()).await,
+                Reload::Refresh => orch.reload((*config::get()).clone(), true),
                 Reload::AfterTurn if !cfg.same_protected_settings(&config::get()) => (),
                 Reload::AfterTurn if !orch.idle() => orch.pending_reload = Some(cfg),
                 _ => {
                     // Appliquer réarme aussi une écoute suspendue à la voix.
                     if matches!(mode, Reload::Now) {
                         deferred_apply = None;
+                        deferred_refresh = false;
                         APPLY_WAITING.store(false, Ordering::Release);
                         orch.free_paused = false;
                     }
                     orch.pending_reload = None;
                     downloads = false;
-                    orch.reload(cfg).await;
+                    orch.reload(cfg, matches!(mode, Reload::AfterTurn));
                 }
             },
         }
@@ -1253,11 +1301,11 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
         if orch.idle() {
             if let Some(cfg) = deferred_apply.take() {
                 orch.free_paused = false;
-                downloads = false;
-                orch.reload(cfg).await;
+                orch.reload(cfg, deferred_refresh);
+                deferred_refresh = false;
                 APPLY_WAITING.store(false, Ordering::Release);
             } else if let Some(cfg) = orch.pending_reload.take() {
-                if cfg.same_protected_settings(&config::get()) { orch.reload(cfg).await; }
+                if cfg.same_protected_settings(&config::get()) { orch.reload(cfg, true); }
             } else if downloads {
                 orch.use_downloads();
             }
@@ -1536,6 +1584,22 @@ mod tests {
         input.faults.on_error(audio::Stream::Output, cpal::StreamError::DeviceNotAvailable);
         assert!(!input.submit(Input::Resume("s1".into())));
         assert!(rx.is_empty() && !input.tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn pending_mcp_keeps_local_tools_and_stale_results_cannot_replace_them() {
+        Deps::simulated(async |deps, _, _| {
+            let mut orch = Orchestrator::new(deps, mpsc::unbounded_channel().0);
+            let local = orch.deps.agent.tools.clone();
+            let (stale, rx) = oneshot::channel();
+            orch.connecting = Some(rx);
+            orch.finish_mcp();
+            assert!(orch.idle() && orch.agent_ready && orch.connecting.is_some());
+            orch.connect_mcp(Arc::new(Config::default()));
+            assert!(stale.send((local.clone(), 0)).is_err());
+            assert!(orch.connecting.is_none());
+            assert!(Arc::ptr_eq(&orch.deps.agent.tools, &local));
+        }).await;
     }
 
     #[tokio::test]
