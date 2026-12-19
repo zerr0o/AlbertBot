@@ -68,6 +68,8 @@ mod claude {
     // Adresse réservée réelle : jamais résolue, la CLI n'est pas lancée ici.
     pub const BASE_URL: &str = "claude-code://local";
     pub fn is_claude(url: &str) -> bool { url.trim_end_matches('/') == BASE_URL }
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ModelInfo { pub id: String, pub label: String }
 }
 
 pub struct Settings {
@@ -114,6 +116,11 @@ mod model {
             let b = crate::INPUTS.with(|i| i.borrow()[&m.search.entity_id()]);
             assert!(close(b.left(), column.left()) && close(b.right(), column.right()));
             assert!(super::painted(scene, b, hints()[4]), "missing search field: {b:?}");
+            let bounds = m.results_scroll.bounds();
+            let mut glyphs: Vec<_> = scene.iter().filter(|(x, y, _)| bounds.contains(&point(px(*x), px(*y)))).collect();
+            glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let row: String = glyphs.iter().map(|g| g.2).collect();
+            assert!(row.contains("Test Model 4.5") && row.contains("test-model"), "missing model version or id: {row:?}");
         }
         let page = s.page_scroll.bounds();
         crate::WORDS.with(|words| {
@@ -366,7 +373,9 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
         });
         cx.run_until_parked();
         use model::Lookup::*;
-        let results = [Running, Failed("auth", Some(401)), Done(vec![]), Done(vec!["test-model".into()])];
+        // Libellé versionné distinct de l'identifiant transmis : les deux sont affichés.
+        let listed = claude::ModelInfo { id: "test-model".into(), label: "Test Model 4.5".into() };
+        let results = [Running, Failed("auth", Some(401)), Done(vec![]), Done(vec![listed])];
         for (i, lookup) in results.into_iter().enumerate() {
             let column = COLUMN.get().unwrap();
             begin_frame();

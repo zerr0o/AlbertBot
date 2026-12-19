@@ -407,9 +407,9 @@ pub const PACKS: &[Pack] = &[
         required: true,
         transcription: true,
         files: &[
-            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/37d4d29d83df16abf009c99a940e649ee9116828/encoder-model.int8.onnx", path: "parakeet-int8/encoder-model.int8.onnx", size: 652183999, sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09" },
-            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/37d4d29d83df16abf009c99a940e649ee9116828/decoder_joint-model.int8.onnx", path: "parakeet-int8/decoder_joint-model.int8.onnx", size: 18202004, sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70" },
-            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/37d4d29d83df16abf009c99a940e649ee9116828/vocab.txt", path: "parakeet-int8/vocab.txt", size: 93939, sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d" },
+            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273/encoder-model.int8.onnx", path: "parakeet-int8/encoder-model.int8.onnx", size: 652183999, sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09" },
+            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273/decoder_joint-model.int8.onnx", path: "parakeet-int8/decoder_joint-model.int8.onnx", size: 18202004, sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70" },
+            File { url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273/vocab.txt", path: "parakeet-int8/vocab.txt", size: 93939, sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d" },
         ],
     },
     Pack {

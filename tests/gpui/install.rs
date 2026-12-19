@@ -86,7 +86,8 @@ pub fn check(cx: &mut VisualTestContext, view: &Entity<Settings>) {
                 s.page = Page::Install;
                 s.focus.focus(w);
                 s.cfg.brain.provider = "chatgpt".into();
-                brain::simulate(s, brain::Lookup::Done(vec!["different-model".into()]));
+                let other = crate::claude::ModelInfo { id: "different-model".into(), label: "Other model 1.0".into() };
+                brain::simulate(s, brain::Lookup::Done(vec![other]));
                 s.load_error = partial.then(|| tr("Fichier incorrect à la ligne 12", "Invalid file on line 12").into());
                 s.note = if partial { super::failure().1.into() } else { String::new() };
                 s.page_scroll.set_offset(Point::default());

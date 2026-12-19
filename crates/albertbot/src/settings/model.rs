@@ -1,6 +1,7 @@
 //! Page « Modèle » : fournisseurs compatibles OpenAI, clé API, effort de raisonnement.
 use super::ui::{self, c, Kind};
 use super::{field, field_on, input, line, set, unique_name, Settings};
+use crate::claude::ModelInfo;
 use crate::config::Provider;
 use crate::i18n::tr;
 use crate::secrets;
@@ -52,7 +53,8 @@ pub fn effort_text(text: &'static str) -> &'static str {
 pub enum Lookup {
     Idle,
     Running,
-    Done(Vec<String>),
+    /// `id` est transmis au fournisseur ; `label` n'est que l'affichage.
+    Done(Vec<ModelInfo>),
     Failed(&'static str, Option<u16>),
 }
 
@@ -227,7 +229,7 @@ fn list_models(s: &mut Settings, cx: &mut Context<Settings>) {
     let job = crate::runtime().spawn(async move {
         // Abonnements : la session de la CLI officielle, jamais de requête HTTP ici.
         match subscription {
-            Some(Plan::Codex) => return crate::codex::models().await,
+            Some(Plan::Codex) => return crate::codex::models().await.map(listed),
             Some(Plan::Claude) => return crate::claude::models().await,
             None => {}
         }
@@ -236,7 +238,7 @@ fn list_models(s: &mut Settings, cx: &mut Context<Settings>) {
             req = req.bearer_auth(key);
         }
         let body: Value = req.send().await?.error_for_status()?.json().await?;
-        Ok(model_ids(&body))
+        Ok(listed(model_ids(&body)))
     });
     cx.spawn(async move |this, cx| {
         let result = job.await.unwrap_or_else(|e| Err(e.into()));
@@ -244,7 +246,7 @@ fn list_models(s: &mut Settings, cx: &mut Context<Settings>) {
             // Le fournisseur, l’adresse ou la clé peuvent avoir changé entre-temps.
             if s.model.lookup_id == lookup_id && matches!(s.model.models, Lookup::Running) {
                 s.model.models = match result {
-                    Ok(ids) => Lookup::Done(ids),
+                    Ok(models) => Lookup::Done(models),
                     Err(e) => {
                         let failure = crate::llm::failure(&e);
                         Lookup::Failed(failure.code, failure.status)
@@ -274,7 +276,7 @@ fn proof_of(model: &str, lookup: &Lookup) -> Proof {
     match lookup {
         _ if model.is_empty() => Proof::Missing,
         Lookup::Done(ids) if ids.is_empty() => Proof::Unverified,
-        Lookup::Done(ids) if ids.iter().any(|id| id == model) => Proof::Listed,
+        Lookup::Done(ids) if ids.iter().any(|m| m.id == model) => Proof::Listed,
         Lookup::Done(_) => Proof::Absent,
         Lookup::Failed(..) => Proof::Failed,
         _ => Proof::Unverified,
@@ -318,18 +320,24 @@ fn proof_hint(p: Proof, subscription: Option<Plan>) -> &'static str {
         Proof::Listed => tr("Le fournisseur répond et connaît ce modèle. La première réponse d'AlbertBot reste le vrai test.", "The provider answers and knows this model. AlbertBot's first answer is still the real test."),
         Proof::Absent => tr("Corrigez l'identifiant ou choisissez-le dans la liste, puis cliquez « Réessayer ».", "Fix the ID or choose it in the list, then click \"Retry\"."),
         Proof::Failed if subscription == Some(Plan::Codex) => tr("Vérifiez la session Codex ou choisissez un autre fournisseur.", "Check your Codex session or choose a different provider."),
+        // La cause précise est déjà affichée par `llm::failure_message` : ne pas la répéter.
         Proof::Failed if subscription == Some(Plan::Claude) => tr(
-            "Vérifiez que Claude Code est installé et connecté (claude auth login), ou choisissez un autre fournisseur.",
-            "Check that Claude Code is installed and signed in (claude auth login), or choose a different provider.",
+            "Suivez l'indication ci-dessus, puis cliquez « Réessayer », ou choisissez un autre fournisseur.",
+            "Follow the message above, then click \"Retry\", or choose a different provider.",
         ),
         Proof::Failed => tr("Vérifiez l'URL de base et la clé, puis cliquez « Réessayer ».", "Check the base URL and the key, then click \"Retry\"."),
     }
 }
 
-/// Identifiants qui contiennent `query`, sans tenir compte de la casse.
-fn filter<'a>(ids: &'a [String], query: &str) -> Vec<&'a String> {
+/// Modèles dont l'identifiant ou le libellé contient `query`, sans tenir compte de la casse.
+fn filter<'a>(models: &'a [ModelInfo], query: &str) -> Vec<&'a ModelInfo> {
     let q = query.trim().to_lowercase();
-    ids.iter().filter(|id| id.to_lowercase().contains(&q)).collect()
+    models.iter().filter(|m| m.id.to_lowercase().contains(&q) || m.label.to_lowercase().contains(&q)).collect()
+}
+
+/// Liste sans libellé propre : l'identifiant sert de libellé.
+fn listed(ids: Vec<String>) -> Vec<ModelInfo> {
+    ids.into_iter().map(|id| ModelInfo { label: id.clone(), id }).collect()
 }
 
 /// Identifiants triés de `data[].id`.
@@ -464,12 +472,19 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     )))
                     .child(
                         ui::scroll("models", &m.results_scroll,
-                            div().p(px(4.)).pr(px(12.)).children(shown.into_iter().map(|id| {
-                                let pick = id.clone();
-                                ui::list_row(SharedString::from(format!("m-{id}")), *id == current_model)
-                                    .h(px(28.))
+                            div().p(px(4.)).pr(px(12.)).children(shown.into_iter().map(|m| {
+                                let pick = m.id.clone();
+                                // Libellé et identifiant entiers : la version ne doit jamais être coupée.
+                                ui::list_row(SharedString::from(format!("m-{}", m.id)), m.id == current_model)
+                                    .h_auto()
+                                    .min_h(px(28.))
+                                    .py(px(4.))
                                     .flex_none()
-                                    .child(ui::mono(id.clone()).truncate())
+                                    .child(
+                                        div().flex_1().min_w(px(0.)).flex().flex_wrap().gap_x(px(8.))
+                                            .child(m.label.clone())
+                                            .when(m.label != m.id, |d| d.child(ui::mono(m.id.clone()).text_color(c(FAINT)))),
+                                    )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         set(&this.model.model, pick.clone(), window, cx)
                                     }))
@@ -551,15 +566,15 @@ fn plan_help(p: Plan) -> &'static str {
             "This subscription requires an existing Codex session, not an API key. Otherwise choose another provider and click “Use this provider”.",
         ),
         Plan::Claude => tr(
-            "Cet abonnement utilise la CLI officielle Claude Code, installée et connectée, pas de clé API. Connectez-vous hors d'AlbertBot avec « claude auth login ». Les réponses consomment le quota de votre abonnement Claude Code. sonnet, opus et haiku sont des alias : leur disponibilité n'est pas garantie. Gardez l'URL réservée claude-code://local.",
-            "This subscription uses the official Claude Code CLI, installed and signed in, not an API key. Sign in outside AlbertBot with “claude auth login”. Answers use your Claude Code subscription quota. sonnet, opus and haiku are aliases: their availability is not guaranteed. Keep the reserved URL claude-code://local.",
+            "Cet abonnement passe par la commande Claude Code (CLI), pas par l'application Claude Desktop ni par une clé API. Si la CLI est déjà connectée, rien à installer. Sinon, connectez-vous hors d'AlbertBot avec « claude auth login ». Les réponses consomment le quota de votre abonnement Claude. La liste montre les versions et alias fournis par la CLI. Gardez l'URL réservée claude-code://local.",
+            "This subscription uses the Claude Code command (CLI), not the Claude Desktop app or an API key. If the CLI is already signed in, there is nothing to install. Otherwise, sign in outside AlbertBot with “claude auth login”. Answers use your Claude subscription quota. The list shows the versions and aliases given by the CLI. Keep the reserved URL claude-code://local.",
         ),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{filter, model_ids, proof_of, Lookup, Plan, Proof};
+    use super::{filter, listed, model_ids, proof_of, Lookup, ModelInfo, Plan, Proof};
 
     #[test]
     fn subscription_check_does_not_ask_for_a_key() {
@@ -572,8 +587,9 @@ mod tests {
             TEST_CONFIG.sync_scope(cfg.into(), || {
                 let hint = super::proof_hint(Proof::Failed, Some(Plan::Codex));
                 assert!(hint.contains("Codex") && !hint.contains(key));
+                // La cause vient de `llm::failure_message` : l'indice ne la répète pas.
                 let hint = super::proof_hint(Proof::Failed, Some(Plan::Claude));
-                assert!(hint.contains("Claude Code") && hint.contains("claude auth login") && !hint.contains(key));
+                assert!(!hint.contains("claude auth") && !hint.contains("install") && !hint.contains(key), "{hint}");
                 assert!(super::proof_hint(Proof::Failed, None).contains(key));
             });
         }
@@ -592,8 +608,8 @@ mod tests {
         let p = Provider { base_url: url.into(), model: "sonnet".into(), ..Default::default() };
         assert_eq!(provider_proof(Some(&p), &Lookup::Idle), Proof::Unverified);
         for (language, words) in [
-            (Language::Fr, ["claude auth login", "quota", "alias", "claude-code://local", "clé"]),
-            (Language::En, ["claude auth login", "quota", "aliases", "claude-code://local", "key"]),
+            (Language::Fr, ["claude auth login", "Claude Desktop", "rien à installer", "quota", "alias", "claude-code://local", "clé"]),
+            (Language::En, ["claude auth login", "Claude Desktop", "nothing to install", "quota", "aliases", "claude-code://local", "key"]),
         ] {
             let cfg = Config { language, ..Default::default() };
             TEST_CONFIG.sync_scope(cfg.into(), || {
@@ -622,7 +638,7 @@ mod tests {
 
     #[test]
     fn a_named_model_is_not_a_tested_one() {
-        let ids = |v: &[&str]| Lookup::Done(v.iter().map(|s| s.to_string()).collect());
+        let ids = |v: &[&str]| Lookup::Done(listed(v.iter().map(|s| s.to_string()).collect()));
         assert_eq!(proof_of(" ", &ids(&["gpt"])), Proof::Missing);
         assert_eq!(proof_of("gpt", &Lookup::Idle), Proof::Unverified);
         assert_eq!(proof_of("gpt", &Lookup::Running), Proof::Unverified);
@@ -630,13 +646,28 @@ mod tests {
         assert_eq!(proof_of("gpt", &ids(&[])), Proof::Unverified);
         assert_eq!(proof_of("gpt", &ids(&["llama"])), Proof::Absent);
         assert_eq!(proof_of("gpt", &Lookup::Failed("auth", Some(401))), Proof::Failed);
+        // Seul l'identifiant transmis compte, jamais le libellé affiché.
+        let labeled = |id: &str, label: &str| Lookup::Done(vec![ModelInfo { id: id.into(), label: label.into() }]);
+        assert_eq!(proof_of("claude-x-1", &labeled("claude-x-1", "Claude X 1.5")), Proof::Listed);
+        assert_eq!(proof_of("Claude X 1.5", &labeled("claude-x-1", "Claude X 1.5")), Proof::Absent);
+        assert_eq!(proof_of("sonnet", &labeled("sonnet", "sonnet")), Proof::Listed);
     }
 
     #[test]
-    fn filter_ignores_case_and_matches_substrings() {
-        let ids = ["GPT-4o".to_string(), "llama-3".to_string(), "gpt-5".to_string()];
+    fn filter_ignores_case_and_matches_ids_and_labels() {
+        let ids = listed(vec!["GPT-4o".into(), "llama-3".into(), "gpt-5".into()]);
+        assert_eq!(ids[0], ModelInfo { id: "GPT-4o".into(), label: "GPT-4o".into() });
         assert_eq!(filter(&ids, " gpt"), [&ids[0], &ids[2]]);
         assert_eq!(filter(&ids, "").len(), 3);
+        // Libellé fourni (avec sa version) et alias restent trouvables et intacts.
+        let claude = vec![
+            ModelInfo { id: "claude-x-1".into(), label: "Claude X 1.5".into() },
+            ModelInfo { id: "opus".into(), label: "opus".into() },
+        ];
+        assert_eq!(filter(&claude, "x 1.5"), [&claude[0]]);
+        assert_eq!(filter(&claude, "CLAUDE-X"), [&claude[0]]);
+        assert_eq!(filter(&claude, "opus"), [&claude[1]]);
+        assert_eq!(filter(&claude, "1.5")[0].label, "Claude X 1.5");
     }
 
     #[test]
