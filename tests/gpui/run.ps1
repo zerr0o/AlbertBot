@@ -69,6 +69,7 @@ function Prepare-Hud {
         (Slice $hud 'pub fn unread_label(' '/// Copie `text`') +
         (Slice $hud 'struct Hud {' '// ------------------------------------------------------------------- app')
     $parts = Replace-One $parts '.size_full()' '.size_full().on_children_prepainted(|b,_,_| BOXES.set(Some((b[0], b[1]))))'
+    $parts = Replace-One $parts '.child(marker)' '.on_children_prepainted(|b,_,_| MARKER.set(Some(b[0]))).child(marker)'
     Save-Probe 'hud_view.rs' $parts
     Save-Probe 'hud.rs' (Read-Source (Join-Path $PSScriptRoot 'hud.rs'))
 }

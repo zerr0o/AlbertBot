@@ -26,6 +26,7 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY};
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors,
     GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -96,10 +97,14 @@ impl State {
     }
 }
 
+/// Présentation indépendante de l’état audio. Une destination reste un panneau intégral.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Face { #[default] Panel, Standby, Strip }
+
 /// Messages destinés au HUD (producteurs : orchestrateur, agent, zone de notification).
 #[derive(Debug, Clone)]
 pub enum AppMsg {
-    Status { state: State, detail: String, presented: Option<Arc<AtomicBool>> },
+    Status { state: State, face: Face, detail: String, presented: Option<Arc<AtomicBool>> },
     /// Transcription provisoire de l’écoute affichée, jamais transmise au modèle.
     Live { text: String, presented: Option<Arc<AtomicBool>> },
     /// Les réglages ont changé : replacer le HUD (coin, écran).
@@ -165,23 +170,34 @@ impl Handle {
             text.pop();
             text.push('…');
         }
-        self.send(state, text, None);
+        let face = if matches!(state, State::Listening | State::Ready) && text.chars().count() <= 50 {
+            Face::Strip
+        } else { Face::Panel };
+        self.send(state, face, text, None);
     }
 
     /// Question ou destination : texte intégral, accusé propre à cette présentation.
     pub(crate) fn present(&self, state: State, detail: &str) -> Arc<AtomicBool> {
+        self.present_as(state, Face::Panel, detail)
+    }
+
+    pub(crate) fn listen(&self, face: Face, detail: &str) -> Arc<AtomicBool> {
+        self.present_as(State::Listening, face, detail)
+    }
+
+    fn present_as(&self, state: State, face: Face, detail: &str) -> Arc<AtomicBool> {
         let presented = Arc::new(AtomicBool::new(false));
-        self.send(state, detail.to_owned(), Some(presented.clone()));
+        self.send(state, face, detail.to_owned(), Some(presented.clone()));
         presented
     }
 
-    fn send(&self, state: State, detail: String, presented: Option<Arc<AtomicBool>>) {
+    fn send(&self, state: State, face: Face, detail: String, presented: Option<Arc<AtomicBool>>) {
         let mut last = self.last.lock().expect("hud");
         // Les retours de dictée et de parole peuvent arriver depuis un autre
         // thread. Seule la clôture de la question peut remplacer son libellé.
         if last.state == State::Confirm { return; }
         *last = Shown { state, presented: presented.clone() };
-        let _ = self.tx.send(AppMsg::Status { state, detail, presented });
+        let _ = self.tx.send(AppMsg::Status { state, face, detail, presented });
     }
 
     /// Texte provisoire sous l’écoute en cours. `shown` : témoin de l’invite
@@ -197,7 +213,7 @@ impl Handle {
         let mut last = self.last.lock().expect("hud");
         if last.state != State::Confirm { return; }
         *last = Shown { state: State::Thinking, presented: None };
-        let _ = self.tx.send(AppMsg::Status { state: State::Thinking, detail: String::new(), presented: None });
+        let _ = self.tx.send(AppMsg::Status { state: State::Thinking, face: Face::Panel, detail: String::new(), presented: None });
     }
 
     /// Replace le HUD selon les réglages courants (coin, écran).
@@ -345,23 +361,29 @@ fn place(hwnd: HWND) -> bool {
 fn opacity_for_distance(px: f64) -> f32 {
     const NEAR: f64 = 30.0;
     const FAR: f64 = 180.0;
-    (((px - NEAR) / (FAR - NEAR)).clamp(0.0, 1.0) * 0.92 + 0.08) as f32
+    ((px - NEAR) / (FAR - NEAR)).clamp(0.0, 1.0) as f32
 }
 
-/// Distance du curseur au rectangle du HUD, en pixels physiques (0 = dessus).
-fn cursor_distance() -> Option<f64> {
+/// Distance logique à la surface peinte, sans la partie transparente de la fenêtre.
+fn cursor_distance(hud: &Hud) -> Option<f64> {
     let raw = HUD_HWND.load(Ordering::Relaxed);
-    if raw == 0 {
-        return None;
-    }
+    if raw == 0 { return None; }
+    let hwnd = HWND(raw as *mut std::ffi::c_void);
     let (mut r, mut p) = (RECT::default(), POINT::default());
-    unsafe {
-        GetWindowRect(HWND(raw as *mut std::ffi::c_void), &mut r).ok()?;
+    let scale = unsafe {
+        GetWindowRect(hwnd, &mut r).ok()?;
         GetCursorPos(&mut p).ok()?;
+        GetDpiForWindow(hwnd).max(96) as f64 / 96.
+    };
+    if hud.compact.face != Face::Panel {
+        let (w, h) = hud.compact_size();
+        let (w, h) = ((w as f64 * scale).round() as i32, (h as f64 * scale).round() as i32);
+        if hud.compact.left { r.right = r.left + w; } else { r.left = r.right - w; }
+        if hud.compact.bottom { r.top = r.bottom - h; } else { r.bottom = r.top + h; }
     }
     let dx = (r.left - p.x).max(p.x - r.right).max(0) as f64;
     let dy = (r.top - p.y).max(p.y - r.bottom).max(0) as f64;
-    Some(dx.hypot(dy))
+    Some(dx.hypot(dy) / scale)
 }
 
 // TRANSPARENT seul influe sur la peinture. Pour le hit-test, y compris au-dessus
@@ -384,6 +406,10 @@ fn configure_hud(hwnd: HWND) -> windows::core::Result<bool> {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, hud_ex_style(before) as isize);
         // Alpha global neutre : GPUI conserve le fondu, les questions restent opaques.
         SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+        // Le cadre Windows peut projeter une ombre même quand GPUI n’affiche plus rien.
+        let policy = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY,
+            &policy as *const _ as _, std::mem::size_of_val(&policy) as u32);
         SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, HUD_POSITION | SWP_NOSIZE | SWP_FRAMECHANGED)?;
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
         let (mut alpha, mut flags, mut affinity) = (0, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default(), 0);
@@ -487,6 +513,7 @@ fn pin_audio_fault(h: &mut Hud, faults: &crate::audio::StreamFaults, resize: &mu
     h.live = SharedString::default();
     *resize = h.state.resize_for(State::Error).or(*resize);
     h.state = State::Error;
+    h.compact.show(Face::Panel);
     h.detail = detail.into();
     true
 }
@@ -503,7 +530,6 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                 if raw != 0 {
                     guard.poll(&[HWND(raw as *mut std::ffi::c_void)]);
                 }
-                let opacity = cursor_distance().map_or(1.0, opacity_for_distance);
                 // Compteur atomique (0 si masqué ou vide) : redessin seulement au changement.
                 let unread = crate::inbox::visible_count();
                 let msgs: Vec<AppMsg> = rx.try_iter().collect();
@@ -515,10 +541,11 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                         match m {
                             AppMsg::Place => reposition = true,
                             AppMsg::OpenSettings => crate::settings::open(app),
-                            AppMsg::Status { state, detail, presented } => hud.update(app, |h, cx| {
+                            AppMsg::Status { state, face, detail, presented } => hud.update(app, |h, cx| {
                                 // Le dernier passage en/hors confirmation fixe la taille du lot.
                                 resize = h.state.resize_for(state).or(resize);
                                 h.state = state;
+                                h.compact.show(face);
                                 h.detail = detail.into();
                                 h.presented = presented;
                                 h.live = SharedString::default();
@@ -535,12 +562,18 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                     hud.update(app, |h, cx| {
                         let mut dirty = pin_audio_fault(h, &faults, &mut resize);
                         dirty |= h.tick(crate::subagents::running());
-                        if (h.opacity - opacity).abs() > 0.01 {
-                            h.opacity = opacity;
-                            dirty = true;
-                        }
                         if h.unread != unread {
                             h.unread = unread;
+                            dirty = true;
+                        }
+                        if reposition || raw == 0 {
+                            h.compact.corner(&crate::config::get().hud.corner);
+                            dirty = true;
+                        }
+                        dirty |= h.compact.advance();
+                        let opacity = cursor_distance(h).map_or(1., opacity_for_distance);
+                        if h.opacity != opacity {
+                            h.opacity = opacity;
                             dirty = true;
                         }
                         if HUD_RELABEL.swap(false, Ordering::Relaxed) {
@@ -970,12 +1003,81 @@ struct Hud {
     /// Première trame occultée : attendre le retour de visibilité avant de redessiner.
     retry_prompt: bool,
     opacity: f32,
+    compact: Compact,
     /// Notifications non lues visibles (compteur seul, jamais de contenu).
     unread: usize,
     running: usize,
 }
 
+// Surface peinte dans la fenêtre transparente : une seule géométrie pour le dessin et la souris.
+#[derive(Default)]
+struct Compact {
+    face: Face,
+    left: bool,
+    bottom: bool,
+    fold: u8,
+}
+
+impl Compact {
+    fn show(&mut self, face: Face) {
+        if self.face != face {
+            self.fold = if face == Face::Standby { 5 } else { 0 };
+            self.face = face;
+        }
+    }
+
+    fn corner(&mut self, corner: &str) {
+        self.left = matches!(corner, "tl" | "bl");
+        self.bottom = matches!(corner, "bl" | "br");
+    }
+
+    // Cinq passages du pont (~165 ms), sans minuteur ni redessin en veille stable.
+    fn advance(&mut self) -> bool {
+        if self.fold == 0 { return false; }
+        self.fold -= 1;
+        true
+    }
+}
+
 impl Hud {
+    fn total(&self) -> usize { self.unread.saturating_add(self.running) }
+
+    fn compact_size(&self) -> (f32, f32) {
+        if self.compact.face == Face::Strip {
+            return (HUD_WIDTH, if self.live.is_empty() { 32. } else { 54. });
+        }
+        // Des multiples de 4 restent carrés à 100 %, 125 % et 150 % de mise à l’échelle.
+        let d = match self.total() { 0 => 12., 1..=9 => 24., 10..=99 => 28., _ => 32. };
+        let t = (self.compact.fold as f32 / 5.).powi(3);
+        (d + (HUD_WIDTH - d) * t, d + (HUD_HEIGHT - d) * t)
+    }
+
+    fn compact_view(&self, window: &Window) -> gpui::Div {
+        let (w, h) = self.compact_size();
+        let count = self.total();
+        let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+        let marker = div().w(px(w)).h(px(h)).flex_none().flex().items_center().justify_center()
+            .font_family(theme::FONT_UI).text_size(px(12.)).line_height(px(17.));
+        let marker = if self.compact.face == Face::Standby {
+            marker.rounded_full().bg(gpui::rgb(theme::GREEN)).border_1().border_color(gpui::rgba(0x15332699))
+                .opacity(if count == 0 { 0.62 } else { 0.88 })
+                .text_color(gpui::rgb(theme::BG)).when(count > 0, |d| d.child(label))
+        } else {
+            marker.rounded(px(15.)).bg(gpui::rgba(theme::SURFACE_RAISED << 8 | 0xe8))
+                .text_color(gpui::rgb(theme::TEXT)).px(px(12.)).flex_col().gap(px(3.))
+                .child(div().w_full().flex().items_center().gap(px(8.))
+                    .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(self.detail.clone()))
+                    .when(count > 0, |d| d.child(div().flex_none().text_color(gpui::rgb(theme::GREEN)).child(label))))
+                .when(!self.live.is_empty(), |d| d.child(div().w_full().truncate()
+                    .child(live_line(window, &self.live, px(w - 26.)))))
+        };
+        div().w_full().h_full().flex().flex_col().opacity(self.opacity)
+            .when(!self.compact.left, |d| d.items_end())
+            .when(self.compact.bottom, |d| d.justify_end())
+            .child(marker)
+    }
+
     /// Même écoute : le témoin présenté, toujours valide, ou aucun des deux (PTT).
     fn same(shown: Option<&Arc<AtomicBool>>, presented: Option<&Arc<AtomicBool>>) -> bool {
         match (shown, presented) {
@@ -1080,6 +1182,9 @@ impl Render for Hud {
                 });
             }
         }
+        // Les témoins de parole gardent l’acquittement du cadre, même pendant le fondu.
+        // Questions et destinations utilisent toujours le panneau intégral opaque.
+        if self.compact.face != Face::Panel { return self.compact_view(window); }
         let live = (!self.live.is_empty() && live_room)
             .then(|| live_line(window, &self.live, window.viewport_size().width - px(36.)));
         let counter = |label: String, color| {
@@ -1176,6 +1281,7 @@ pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>)
                     live: SharedString::default(),
                     retry_prompt: false,
                     opacity: 1.0,
+                    compact: Compact::default(),
                     unread: crate::inbox::visible_count(),
                     running: crate::subagents::running(),
                 });
@@ -1332,7 +1438,7 @@ mod tests {
         let shown = Arc::new(AtomicBool::new(true));
         let mut h = Hud {
             state: State::Confirm, detail: "?".into(), presented: Some(shown.clone()), live: "x".into(),
-            retry_prompt: false, opacity: 1., unread: 2, running: 0,
+            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 2, running: 0,
         };
         let mut resize = None;
         assert!(!pin_audio_fault(&mut h, &faults, &mut resize));
@@ -1347,11 +1453,35 @@ mod tests {
         }
         assert_eq!(resize, Some(HUD_HEIGHT));
         assert!(!shown.load(Ordering::Acquire) && h.presented.is_none());
-        h.state = State::Ready;
+        h.state = State::Listening;
+        h.compact.show(Face::Standby);
         h.detail = "PTT".into();
         assert!(pin_audio_fault(&mut h, &faults, &mut None));
         assert_eq!(h.state, State::Error);
+        assert_eq!(h.compact.face, Face::Panel);
         assert_eq!(h.unread, 2);
+    }
+
+    #[test]
+    fn hover_fades_to_zero_and_speech_uses_a_separate_presentation() {
+        assert_eq!(opacity_for_distance(0.), 0.);
+        assert_eq!(opacity_for_distance(30.), 0.);
+        assert_eq!(opacity_for_distance(105.), 0.5);
+        assert_eq!(opacity_for_distance(180.), 1.);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hud = Handle::new(tx);
+        let standby = hud.listen(Face::Standby, "Albert");
+        let speaking = hud.listen(Face::Strip, "Parlez");
+        let target = hud.present(State::Listening, "Contexte");
+        for (face, flag) in [(Face::Standby, standby), (Face::Strip, speaking), (Face::Panel, target)] {
+            let AppMsg::Status { state: State::Listening, face: actual, presented: Some(p), .. } = rx.try_recv().unwrap() else { panic!() };
+            assert_eq!(face, actual);
+            assert!(Arc::ptr_eq(&flag, &p) && !p.load(Ordering::Acquire));
+        }
+        hud.status(State::Listening, "PTT");
+        assert!(matches!(rx.try_recv(), Ok(AppMsg::Status { face: Face::Strip, .. })));
+        hud.status(State::Dictation, "Dictée");
+        assert!(matches!(rx.try_recv(), Ok(AppMsg::Status { face: Face::Panel, .. })));
     }
 
     #[test]
@@ -1425,7 +1555,7 @@ mod tests {
         let shown = Arc::new(AtomicBool::new(true));
         let mut h = Hud {
             state: State::Listening, detail: "dest".into(), presented: Some(shown.clone()), live: "".into(),
-            retry_prompt: false, opacity: 1., unread: 0, running: 0,
+            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 0, running: 0,
         };
         assert!(!h.live_text("x".into(), None));
         assert!(!h.live_text("x".into(), Some(&Arc::new(AtomicBool::new(true)))));
@@ -1480,7 +1610,7 @@ mod tests {
                                   State::Boot, State::Error, State::Confirm, State::Dictation, State::Tool] {
                         let mut view = Hud {
                             state, detail: "PTT".into(), presented: None, live: "".into(),
-                            retry_prompt: false, opacity: 1., unread: 0, running: 0,
+                            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 0, running: 0,
                         };
                         assert!(view.notifications().starts_with(if state == State::Confirm { "N : 0" } else { "0 notification" }));
                         for presented in [false, true] {

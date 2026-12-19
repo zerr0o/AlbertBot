@@ -66,11 +66,20 @@ pub struct Playback {
     pub(crate) timing: SpeechTiming,
     // Y compris bips et aperçus, même s'ils tiennent entre deux ticks.
     pub(crate) last_output: Option<Instant>,
+    // Garder le segment en tête pendant la marge de sortie : playing(), wake_pending()
+    // et l’aperçu voient la fin réelle, même si le dernier échantillon a déjà été copié.
+    tail_frames: usize,
+    remaining: usize,
 }
 
 pub type PlaybackQueue = Arc<Mutex<Playback>>;
 
 impl Playback {
+    pub(crate) fn at_rate(rate: u32) -> Self {
+        // 200 ms en trames mono ou stéréo, sans temporisation sur le thread audio.
+        Self { tail_frames: (rate as usize).div_ceil(5), ..Self::default() }
+    }
+
     pub(crate) fn push(&mut self, id: u64, samples: VecDeque<f32>) {
         if self.faults.failed() || samples.is_empty() { return; }
         if !matches!(id, CUE | PREVIEW | WAKE_CUE | THINKING) {
@@ -83,11 +92,13 @@ impl Playback {
     /// Exclure les bips, les aperçus et les silences en tête de phrase.
     pub(crate) fn render(&mut self, data: &mut [f32], channels: usize) {
         if self.faults.failed() { data.fill(0.); return; }
-        if self.chunks.iter().any(|(id, _)| *id != WAKE_CUE) { self.last_output = Some(Instant::now()); }
+        let mut output = false;
         for frame in data.chunks_mut(channels) {
             let sample = loop {
                 let Some((id, samples)) = self.chunks.front_mut() else { break 0.0 };
                 if let Some(value) = samples.pop_front() {
+                    output |= *id != WAKE_CUE;
+                    if samples.is_empty() { self.remaining = self.tail_frames; }
                     if self.timing.callback.is_none() && !matches!(*id, CUE | PREVIEW | WAKE_CUE | THINKING)
                         && value.is_finite() && value.abs() >= 0.001
                     {
@@ -95,10 +106,21 @@ impl Playback {
                     }
                     break value;
                 }
+                let id = *id;
+                // Les blocs PCM successifs d’une même synthèse restent contigus, même
+                // quand le bloc suivant arrive pendant les 200 ms. Chaque bip est distinct.
+                let more = !matches!(id, CUE | WAKE_CUE) && self.chunks.get(1).is_some_and(|(next, _)| *next == id);
+                if !more && self.remaining > 0 {
+                    self.remaining -= 1;
+                    if self.remaining == 0 { self.chunks.pop_front(); }
+                    break 0.;
+                }
                 self.chunks.pop_front();
             };
             frame.fill(sample);
         }
+        // La protection anti-écho court dès la fin du son, pas après le silence ajouté.
+        if output { self.last_output = Some(Instant::now()); }
     }
 }
 
@@ -180,7 +202,7 @@ pub fn start() -> Result<Audio> {
     let device_rate = out_cfg.sample_rate().0;
 
     let state = Arc::new(Mutex::new(AudioState::default()));
-    let queue = PlaybackQueue::default();
+    let queue = Arc::new(Mutex::new(Playback::at_rate(device_rate)));
     let faults = queue.lock().expect("audio").faults.clone();
     let native_rate = input::start(&state, faults.clone())?;
     state.lock().expect("audio").preroll_cap = (crate::config::get().audio.preroll_s * native_rate as f64) as usize;
@@ -258,6 +280,37 @@ mod tests {
         q.chunks.clear();
         q.render(&mut [0.; 4], 1);
         assert!(q.timing.callback.is_none());
+    }
+
+    #[test]
+    fn final_200_ms_separate_outputs_but_not_streamed_speech() {
+        for rate in [16_000, 44_100, 48_000] {
+            for id in [CUE, WAKE_CUE, THINKING, PREVIEW, 3] {
+                let mut q = Playback::at_rate(rate);
+                q.push(id, vec![0.4, 0.6].into());
+                q.push(7, vec![0.9].into());
+                let mut stereo = vec![1.; (2 + rate as usize / 5) * 2];
+                q.render(&mut stereo[..6], 2);
+                let heard = q.last_output;
+                q.render(&mut stereo[6..], 2);
+                assert_eq!(&stereo[..4], &[0.4, 0.4, 0.6, 0.6]);
+                assert!(stereo[4..].iter().all(|v| *v == 0.));
+                assert_eq!(q.last_output, heard);
+                assert_eq!(q.timing.callback.is_some(), id == 3);
+                q.render(&mut stereo[..2], 2);
+                assert_eq!(stereo[..2], [0.9, 0.9]);
+                q.render(&mut stereo[4..], 2);
+                assert!(q.chunks.is_empty());
+            }
+        }
+        let mut q = Playback::at_rate(48_000);
+        for value in [0.2, 0.3] { q.push(THINKING, vec![value].into()); }
+        let mut data = [1.; 3];
+        q.render(&mut data, 1);
+        assert_eq!(data, [0.2, 0.3, 0.]);
+        q.push(THINKING, vec![0.4].into());
+        q.render(&mut data, 1);
+        assert_eq!(data, [0.4, 0., 0.]);
     }
 
     #[test]

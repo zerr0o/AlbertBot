@@ -236,7 +236,7 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
     div()
         .child(ui::page_title(tr("Comportement", "Behavior"), tr("HUD · actions sur le bureau · audio · diagnostic", "HUD · desktop actions · audio · diagnostics")))
         .child(ui::section(tr("Écran du HUD", "HUD display"), Some(help)).child(monitor))
-        .child(ui::section(tr("Coin du HUD", "HUD corner"), Some(tr("Position de la petite fenêtre d'état.", "Position of the small status window."))).child(corner))
+        .child(ui::section(tr("Coin du HUD", "HUD corner"), Some(tr("En veille, le point vert indique le total des missions actives et notifications non lues. Il s’efface près du pointeur.", "In standby, the green dot shows the total of active missions and unread notifications. It fades near the pointer."))).child(corner))
         .child(ui::setting_row(
             tr("Contrôle du PC", "Computer use"),
             tr(

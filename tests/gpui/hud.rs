@@ -6,6 +6,7 @@ use std::{cell::Cell, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 thread_local! {
     static CLEAR: Cell<bool> = Cell::new(false);
     static BOXES: Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>> = Cell::new(None);
+    static MARKER: Cell<Option<Bounds<Pixels>>> = Cell::new(None);
 }
 fn visible() -> bool { CLEAR.get() }
 include!("hud_view.rs");
@@ -13,7 +14,7 @@ include!("hud_view.rs");
 pub fn check(test: &mut TestAppContext) {
     let (view, cx) = test.add_window_view(|_, _| Hud {
         state: State::Ready, detail: tr("Essai", "Test").into(), presented: None, live: "".into(),
-        retry_prompt: false, opacity: 1., unread: 123, running: 1,
+        retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 123, running: 1,
     });
     let resize = |cx: &mut VisualTestContext, height| {
         cx.simulate_resize(size(px(HUD_WIDTH), px(height)));
@@ -126,6 +127,71 @@ pub fn check(test: &mut TestAppContext) {
     live(&view, cx, &destinations);
     resize(cx, HUD_HEIGHT);
     missions(&view, cx);
+    compact(&view, cx);
+}
+
+fn compact(view: &Entity<Hud>, cx: &mut VisualTestContext) {
+    CLEAR.set(true);
+    for corner in ["tl", "tr", "bl", "br"] {
+        for (running, unread, expected) in [(0, 0, ""), (0, 1, "1"), (2, 0, "2"), (4, 8, "12"), (1, 99, "99+")] {
+            let flag = Arc::new(AtomicBool::new(false));
+            super::begin_frame();
+            MARKER.set(None);
+            BOXES.set(None);
+            view.update_in(cx, |v, _, cx| {
+                v.state = State::Listening;
+                v.detail = "Albert".into();
+                v.compact.corner(corner);
+                v.compact.show(Face::Standby);
+                v.presented = Some(flag.clone());
+                v.opacity = 1.;
+                v.unread = unread;
+                v.tick(running);
+                while v.compact.advance() {}
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let scene = super::frame();
+            assert!(BOXES.get().is_none());
+            let b = MARKER.get().expect("missing standby dot");
+            let d = px(match expected { "" => 12., "99+" => 32., "12" => 28., _ => 24. });
+            assert_eq!(b.size, size(d, d), "{corner} total {expected}: {b:?}");
+            assert_eq!(b.left(), if corner.ends_with('l') { px(0.) } else { px(HUD_WIDTH) - d });
+            assert_eq!(b.top(), if corner.starts_with('t') { px(0.) } else { px(HUD_HEIGHT) - d });
+            assert!(super::painted(&scene, b, expected), "{corner} total {expected}");
+            assert_eq!(scene.len(), expected.len());
+            assert!(!flag.load(Ordering::Acquire));
+            cx.update(|w, cx| w.test_next_frame(cx));
+            assert!(flag.load(Ordering::Acquire));
+        }
+    }
+    // Le fondu du témoin n’est pas une perte de fenêtre, contrairement à une occultation.
+    view.update_in(cx, |v, _, cx| { v.opacity = 0.; cx.notify(); });
+    cx.run_until_parked();
+    view.update_in(cx, |v, _, _| {
+        let flag = v.presented.clone().unwrap();
+        v.tick(0);
+        assert!(flag.load(Ordering::Acquire));
+        CLEAR.set(false);
+        v.tick(0);
+        assert!(!flag.load(Ordering::Acquire));
+    });
+    CLEAR.set(true);
+    super::begin_frame();
+    MARKER.set(None);
+    view.update_in(cx, |v, _, cx| {
+        v.compact.show(Face::Strip);
+        v.opacity = 1.;
+        v.detail = "Parlez".into();
+        v.live = "bonjour".into();
+        v.unread = 0;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let scene = super::frame();
+    let b = MARKER.get().unwrap();
+    assert!(b.size.height < px(HUD_HEIGHT));
+    wrapped(&scene, b, "Parlezbonjour");
 }
 
 // Compteur compact lu sur la ligne de titre, zéro compris, sans couper le titre

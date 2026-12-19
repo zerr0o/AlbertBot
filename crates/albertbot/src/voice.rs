@@ -529,6 +529,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speech_and_wake_cue_keep_their_tail_but_can_be_cancelled_immediately() {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(crate::audio::Playback::at_rate(48_000)));
+        let voice = super::Voice::new(queue.clone(), 48_000, tokio::runtime::Handle::current());
+        queue.lock().unwrap().push(3, vec![0.4].into());
+        queue.lock().unwrap().render(&mut [0.; 9600], 1);
+        assert!(voice.playing());
+        queue.lock().unwrap().render(&mut [0.], 1);
+        assert!(!voice.playing());
+        voice.wake_cue();
+        let len = queue.lock().unwrap().chunks[0].1.len();
+        queue.lock().unwrap().render(&mut vec![0.; len + 200], 1);
+        assert!(voice.wake_pending());
+        voice.stop_wake_cue();
+        assert!(!voice.wake_pending());
+        voice.notification_chime();
+        let len = queue.lock().unwrap().chunks[0].1.len();
+        queue.lock().unwrap().render(&mut vec![0.; len + 400], 1);
+        assert!(!queue.lock().unwrap().chunks.is_empty());
+        voice.silence();
+        assert!(queue.lock().unwrap().chunks.is_empty());
+    }
+
+    #[tokio::test]
     async fn alert_uses_the_voice_output_but_does_not_count_as_speech() {
         for rate in [16_000, 44_100, 48_000] {
             let queue = crate::audio::PlaybackQueue::default();

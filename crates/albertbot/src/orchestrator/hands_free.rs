@@ -73,9 +73,13 @@ fn command(text: &str, follow_up: bool, end_phrases: &[String]) -> Action {
 
 impl Session {
     fn new(hud: &hud::Handle, now: Instant, follow_up: bool) -> Self {
-        let (phase, prompt) = if follow_up { (Phase::Cue, SPEAK) } else { (Phase::Wake, LISTEN) };
+        let (phase, shown) = if follow_up {
+            (Phase::Cue, hud.listen(hud::Face::Strip, SPEAK))
+        } else {
+            (Phase::Wake, hud.listen(hud::Face::Standby, LISTEN))
+        };
         Self {
-            phase, follow_up, shown: hud.present(hud::State::Listening, prompt), issued: now,
+            phase, follow_up, shown, issued: now,
             listening: None, last_audio: now, utterance: Utterance::default(),
             decoding: None, live: LiveText::default(), samples: Vec::new(), mute: Default::default(),
         }
@@ -120,7 +124,7 @@ impl Session {
         if self.shown.load(Ordering::Acquire) { self.arm(d, now); } else {
             d.audio_state.lock().expect("audio").hands_free = None;
             self.listening = None;
-            self.shown = d.hud.present(hud::State::Listening, LISTEN);
+            self.shown = d.hud.listen(hud::Face::Standby, LISTEN);
         }
         Action::Wait
     }
@@ -140,7 +144,7 @@ impl Session {
         match self.phase {
             Phase::Wake if words(text) == "albert" => {
                 self.phase = Phase::Cue;
-                self.shown = hud.present(hud::State::Listening, SPEAK);
+                self.shown = hud.listen(hud::Face::Strip, SPEAK);
                 self.issued = now;
                 Action::Wait
             }
@@ -600,7 +604,7 @@ mod tests {
                 assert_eq!(s.tick(&d, t), Action::Wait);
                 assert!(late.is_none_or(|tx| tx.is_closed()) && s.decoding.is_none() && !s.utterance.active());
                 let sent: Vec<_> = messages.try_iter().collect();
-                let [hud::AppMsg::Status { state: hud::State::Listening, presented: Some(p), .. }] = &sent[..] else { panic!() };
+                let [hud::AppMsg::Status { state: hud::State::Listening, face: hud::Face::Standby, presented: Some(p), .. }] = &sent[..] else { panic!() };
                 assert!(Arc::ptr_eq(p, &s.shown) && !Arc::ptr_eq(p, &old));
                 for i in 1..=100 {
                     assert_eq!(s.tick(&d, t + Duration::from_millis(50 * i)), Action::Wait);
@@ -1372,7 +1376,7 @@ mod tests {
                 assert!(!s.awake() && !s.follow_up && orch.error_until.is_none());
                 assert_eq!(orch.deps.hud.state(), hud::State::Listening);
                 let sent: Vec<_> = messages.try_iter().collect();
-                let [hud::AppMsg::Status { state: hud::State::Listening, presented: Some(p), .. }] = &sent[..] else { panic!() };
+                let [hud::AppMsg::Status { state: hud::State::Listening, face: hud::Face::Standby, presented: Some(p), .. }] = &sent[..] else { panic!() };
                 assert!(Arc::ptr_eq(p, &s.shown));
                 s.shown.store(true, Ordering::Release);
                 orch.listen_at(failed + hold);

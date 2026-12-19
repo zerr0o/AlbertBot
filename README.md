@@ -293,6 +293,10 @@ Old source-specific watches and their alerts are discarded on load and removed a
 
 ## Écran du HUD et instance unique / HUD display and single instance · 1.0-dev
 
+**FR.** En veille « Albert », le bandeau se réduit à un point vert semi-transparent dans le coin choisi. Son chiffre additionne les missions actives et les notifications non lues (vide à zéro, `99+` au-delà de 99). Le point et les états ordinaires s’effacent à l’approche du pointeur sans suspendre l’écoute. Une demande en cours garde une ligne courte et la transcription provisoire. Les confirmations et les destinations à lire avant envoi restent visibles. Une marge de 200 ms termine les sons et les réponses vocales, sans pause imposée entre fragments d’une même synthèse.
+
+**EN.** During wake-word standby, the HUD shrinks to a translucent green dot in the selected corner. It shows the combined count of active missions and unread notifications (blank at zero, `99+` above 99). Moving the pointer close fades ordinary states out without pausing listening. Active speech input keeps a compact prompt and live preview. Confirmation prompts and capture destinations stay visible. A 200 ms audio tail follows sounds and spoken replies without forcing gaps between chunks of the same utterance.
+
 **FR.** Le HUD mémorise l’écran choisi par son identifiant Windows, plus par son rang dans la liste. Après une ancienne version, ouvrez **Réglages → Comportement → Écran du HUD**, choisissez l’écran et cliquez une fois sur **Appliquer** pour confirmer. **Écran principal** suit toujours l’écran principal. Si l’écran enregistré est absent, le HUD s’affiche sur le principal et le choix reste enregistré. Windows fournit l’identifiant : il peut changer avec le port ou le pilote.
 
 Épinglez `albertbot.exe` depuis son dossier définitif. Si AlbertBot tourne déjà dans la zone de notification, un nouveau clic ouvre ou ramène les réglages de l’instance active, sans second assistant dans la même session Windows. AlbertBot ne modifie pas l’épinglage. Windows peut masquer l’icône de notification.
