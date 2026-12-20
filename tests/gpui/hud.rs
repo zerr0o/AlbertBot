@@ -133,9 +133,18 @@ pub fn check(test: &mut TestAppContext) {
 fn compact(view: &Entity<Hud>, cx: &mut VisualTestContext) {
     CLEAR.set(true);
     for corner in ["tl", "tr", "bl", "br"] {
-        for (running, unread, expected) in [(0, 0, ""), (0, 1, "1"), (2, 0, "2"), (4, 8, "12"), (1, 99, "99+")] {
-            let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(AtomicBool::new(false));
+        for (running, unread, expected) in [
+            (0, 0, ""),
+            (0, 1, tr("0 mission | 1 notification", "0 missions | 1 notification")),
+            (1, 0, tr("1 mission | 0 notification", "1 mission | 0 notifications")),
+            (1, 1, "1 mission | 1 notification"),
+            (4, 8, "4 missions | 8 notifications"),
+            (123, 123, "123 missions | 99+ notifications"),
+            (0, 0, ""),
+        ] {
             super::begin_frame();
+            let already_shown = flag.load(Ordering::Acquire);
             MARKER.set(None);
             BOXES.set(None);
             view.update_in(cx, |v, _, cx| {
@@ -153,14 +162,14 @@ fn compact(view: &Entity<Hud>, cx: &mut VisualTestContext) {
             cx.run_until_parked();
             let scene = super::frame();
             assert!(BOXES.get().is_none());
-            let b = MARKER.get().expect("missing standby dot");
-            let d = px(match expected { "" => 12., "99+" => 32., "12" => 28., _ => 24. });
-            assert_eq!(b.size, size(d, d), "{corner} total {expected}: {b:?}");
-            assert_eq!(b.left(), if corner.ends_with('l') { px(0.) } else { px(HUD_WIDTH) - d });
-            assert_eq!(b.top(), if corner.starts_with('t') { px(0.) } else { px(HUD_HEIGHT) - d });
-            assert!(super::painted(&scene, b, expected), "{corner} total {expected}");
+            let b = MARKER.get().expect("missing standby indicator");
+            let (w, h) = if expected.is_empty() { (px(12.), px(12.)) } else { (px(256.), px(28.)) };
+            assert_eq!(b.size, size(w, h), "{corner} {expected}: {b:?}");
+            assert_eq!(b.left(), if corner.ends_with('l') { px(0.) } else { px(HUD_WIDTH) - w });
+            assert_eq!(b.top(), if corner.starts_with('t') { px(0.) } else { px(HUD_HEIGHT) - h });
+            assert!(super::painted(&scene, b, expected), "{corner} {expected}");
             assert_eq!(scene.len(), expected.len());
-            assert!(!flag.load(Ordering::Acquire));
+            assert_eq!(flag.load(Ordering::Acquire), already_shown);
             cx.update(|w, cx| w.test_next_frame(cx));
             assert!(flag.load(Ordering::Acquire));
         }
@@ -184,14 +193,15 @@ fn compact(view: &Entity<Hud>, cx: &mut VisualTestContext) {
         v.opacity = 1.;
         v.detail = "Parlez".into();
         v.live = "bonjour".into();
-        v.unread = 0;
+        v.unread = 3;
+        v.tick(2);
         cx.notify();
     });
     cx.run_until_parked();
     let scene = super::frame();
     let b = MARKER.get().unwrap();
     assert!(b.size.height < px(HUD_HEIGHT));
-    wrapped(&scene, b, "Parlezbonjour");
+    wrapped(&scene, b, "ParlezM : 2 | N : 3bonjour");
 }
 
 // Compteur compact lu sur la ligne de titre, zéro compris, sans couper le titre

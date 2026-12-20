@@ -420,8 +420,8 @@ fn configure_hud(hwnd: HWND) -> windows::core::Result<bool> {
     }
 }
 
-// Le pont continue de traiter les messages pendant les reprises. Pas de
-// boucle permanente si le pilote refuse les protections de la fenêtre.
+// Les essais rapides couvrent les démarrages ordinaires. Un écran ou un pilote
+// tardif ne doit jamais exiger de rouvrir les réglages pour sortir de l’échec.
 #[derive(Default)]
 struct HudRetry {
     failures: usize,
@@ -429,18 +429,27 @@ struct HudRetry {
 }
 
 impl HudRetry {
-    fn due(&mut self, now: Instant, reposition: bool) -> bool {
-        // Un écran rebranché ou Appliquer permet de sortir de l’échec définitif.
-        if reposition && self.next.is_none() { *self = Self::default(); }
-        self.failures == 0 || self.next.is_some_and(|at| now >= at)
+    fn due(&self, now: Instant, reposition: bool) -> bool {
+        reposition || self.next.is_none_or(|at| now >= at)
     }
 
-    /// Vrai une seule fois à l’épuisement des reprises.
+    /// Vrai une seule fois par panne, au passage en reprise lente.
     fn failed(&mut self, now: Instant) -> bool {
         let delays = [250, 750, 1500, 3000];
-        self.next = delays.get(self.failures).map(|&ms| now + Duration::from_millis(ms));
-        self.failures += 1;
+        let ms = delays.get(self.failures).copied().unwrap_or(15_000);
+        self.next = Some(now + Duration::from_millis(ms));
+        self.failures = self.failures.saturating_add(1);
         self.failures == delays.len() + 1
+    }
+}
+
+// Le fondu est interne à GPUI. Une fenêtre qui recouvre le bandeau relève de
+// TopmostGuard, pas d’une panne : ne jamais relancer sur !visible() seul.
+fn on_screen(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    unsafe {
+        IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+            && !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid()
     }
 }
 
@@ -451,7 +460,7 @@ fn show_hud(hwnd: HWND, height: f32) -> Result<(), crate::latency::Note> {
     if !place(hwnd) { return Err(Note::HudPlace); }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !on_screen(hwnd) {
             let _ = ShowWindow(hwnd, SW_HIDE);
             return Err(Note::HudShow);
         }
@@ -463,16 +472,15 @@ fn show_hud(hwnd: HWND, height: f32) -> Result<(), crate::latency::Note> {
 fn warn_hud() {
     crate::note!(HudPassive);
     tray_notice(tr(
-        "Bandeau indisponible. Confirmations refusées. Quittez puis relancez AlbertBot.",
-        "Status overlay unavailable. Approvals denied. Quit and restart AlbertBot.",
+        "Bandeau indisponible. Nouvel essai automatique toutes les 15 secondes. Confirmations refusées en attendant.",
+        "Overlay unavailable. Retrying automatically every 15 seconds. Approvals are denied until it returns.",
     ));
 }
 
 pub(crate) fn visible() -> bool {
     let raw = HUD_HWND.load(Ordering::Acquire);
     let hwnd = HWND(raw as *mut std::ffi::c_void);
-    raw != 0 && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
-        && crate::desktop::overlay::unobscured(hwnd)
+    raw != 0 && on_screen(hwnd) && crate::desktop::overlay::unobscured(hwnd)
 }
 
 fn client_size(height: f32, dpi: u32) -> (i32, i32) {
@@ -518,9 +526,11 @@ fn pin_audio_fault(h: &mut Hud, faults: &crate::audio::StreamFaults, resize: &mu
     true
 }
 
-fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receiver<AppMsg>, faults: crate::audio::StreamFaults) {
-    window
-        .spawn(cx, async move |cx| {
+fn spawn_bridge(cx: &mut App, hud: Entity<Hud>, rx: Receiver<AppMsg>, faults: crate::audio::StreamFaults) {
+    cx
+        .spawn(async move |cx| {
+            let mut window = None;
+            let mut next_check = Instant::now();
             let mut retry = HudRetry::default();
             let mut guard = crate::desktop::overlay::TopmostGuard::new();
             let mut height = HUD_HEIGHT;
@@ -536,7 +546,7 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                 let quit = msgs.iter().any(|m| matches!(m, AppMsg::Quit));
                 let mut resize = None;
                 let mut reposition = false;
-                let _ = cx.update(|_, app| {
+                let updated = cx.update(|app| {
                     for m in msgs {
                         match m {
                             AppMsg::Place => reposition = true,
@@ -566,7 +576,7 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                             h.unread = unread;
                             dirty = true;
                         }
-                        if reposition || raw == 0 {
+                        if reposition || (raw == 0 && retry.due(Instant::now(), false)) {
                             h.compact.corner(&crate::config::get().hud.corner);
                             dirty = true;
                         }
@@ -587,40 +597,50 @@ fn spawn_bridge(window: &mut Window, cx: &mut App, hud: Entity<Hud>, rx: Receive
                         app.quit();
                     }
                 });
-                if quit { break; }
+                if quit || updated.is_err() { break; }
                 if let Some(size) = resize { height = size; }
+                let now = Instant::now();
                 let result = if raw == 0 {
-                    if !retry.due(Instant::now(), reposition) { continue; }
+                    if !retry.due(now, reposition) { continue; }
+                    if window.is_none() { window = open_hud(cx, &hud); }
                     // Ne manipuler la fenêtre native qu’en dehors de la mise à jour GPUI.
-                    let Ok(handle) = cx.update(|window, _| hwnd_from_window(window)) else { break };
-                    handle.ok_or(crate::latency::Note::HudHwnd).and_then(|hwnd| show_hud(hwnd, height))
-                } else if resize.is_some() || reposition {
+                    let hwnd = window.and_then(|win| match win.update(cx, |_, w, _| hwnd_from_window(w)) {
+                        Ok(handle) => handle,
+                        Err(_) => { window = None; None }
+                    });
+                    hwnd.ok_or(crate::latency::Note::HudHwnd).and_then(|hwnd| show_hud(hwnd, height))
+                } else {
                     let hwnd = HWND(raw as *mut std::ffi::c_void);
-                    if resize.is_some() && !resize_hud(hwnd, height) { Err(crate::latency::Note::HudSize) }
-                    else if !place(hwnd) { Err(crate::latency::Note::HudPlace) }
-                    else { continue; }
-                } else { continue; };
+                    if now >= next_check || reposition || resize.is_some() {
+                        next_check = now + Duration::from_secs(2);
+                        if !on_screen(hwnd) { Err(crate::latency::Note::HudShow) }
+                        else if resize.is_some() && !resize_hud(hwnd, height) { Err(crate::latency::Note::HudSize) }
+                        else if (resize.is_some() || reposition) && !place(hwnd) { Err(crate::latency::Note::HudPlace) }
+                        else { continue; }
+                    } else { continue; }
+                };
                 if let Err(reason) = result {
                     // Invalider les accords avant de masquer la fenêtre. Une reprise
                     // ne doit jamais pouvoir acquitter une ancienne question.
                     HUD_HWND.store(0, Ordering::Release);
                     if raw != 0 { unsafe { let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE); } }
-                    let _ = cx.update(|_, app| hud.update(app, |h, _| {
+                    let _ = cx.update(|app| hud.update(app, |h, _| {
                         if h.state == State::Confirm {
                             if let Some(flag) = h.presented.take() { flag.store(false, Ordering::Release); }
                         }
                     }));
                     crate::latency::note(reason);
                     if retry.failed(Instant::now()) { warn_hud(); }
-                } else {
+                } else if let Some(win) = window {
                     retry = HudRetry::default();
+                    next_check = now + Duration::from_secs(2);
                     guard.wake();
-                    let _ = cx.update(|window, app| hud.update(app, |_, cx| {
+                    let _ = win.update(cx, |_, window, cx| {
                         cx.notify();
                         cx.on_next_frame(window, |_, _, _| {
                             if visible() { crate::note!(HudShown); } else { crate::note!(HudCovered); }
                         });
-                    }));
+                    });
                 }
             }
         })
@@ -1040,35 +1060,40 @@ impl Compact {
 }
 
 impl Hud {
-    fn total(&self) -> usize { self.unread.saturating_add(self.running) }
+    fn has_activity(&self) -> bool { self.running != 0 || self.unread != 0 }
 
     fn compact_size(&self) -> (f32, f32) {
         if self.compact.face == Face::Strip {
             return (HUD_WIDTH, if self.live.is_empty() { 32. } else { 54. });
         }
-        // Des multiples de 4 restent carrés à 100 %, 125 % et 150 % de mise à l’échelle.
-        let d = match self.total() { 0 => 12., 1..=9 => 24., 10..=99 => 28., _ => 32. };
+        // Même ancrage et même zone de fondu que le point, quel que soit le DPI.
+        let (w, h) = if self.has_activity() { (256., 28.) } else { (12., 12.) };
         let t = (self.compact.fold as f32 / 5.).powi(3);
-        (d + (HUD_WIDTH - d) * t, d + (HUD_HEIGHT - d) * t)
+        (w + (HUD_WIDTH - w) * t, h + (HUD_HEIGHT - h) * t)
     }
 
     fn compact_view(&self, window: &Window) -> gpui::Div {
         let (w, h) = self.compact_size();
-        let count = self.total();
-        let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
         let marker = div().w(px(w)).h(px(h)).flex_none().flex().items_center().justify_center()
             .font_family(theme::FONT_UI).text_size(px(12.)).line_height(px(17.));
+        let dot = div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color()));
+        let surface = gpui::rgba(theme::SURFACE_RAISED << 8 | 0xe8);
         let marker = if self.compact.face == Face::Standby {
-            marker.rounded_full().bg(gpui::rgb(theme::GREEN)).border_1().border_color(gpui::rgba(0x15332699))
-                .opacity(if count == 0 { 0.62 } else { 0.88 })
-                .text_color(gpui::rgb(theme::BG)).when(count > 0, |d| d.child(label))
+            if self.has_activity() {
+                marker.rounded_full().bg(surface).gap(px(8.)).text_color(gpui::rgb(theme::TEXT))
+                    .child(dot).child(format!("{} | {}", self.state.missions(self.running), self.notifications()))
+            } else {
+                marker.rounded_full().bg(gpui::rgb(theme::GREEN)).border_1()
+                    .border_color(gpui::rgba(0x15332699)).opacity(0.62)
+            }
         } else {
-            marker.rounded(px(15.)).bg(gpui::rgba(theme::SURFACE_RAISED << 8 | 0xe8))
+            marker.rounded(px(15.)).bg(surface)
                 .text_color(gpui::rgb(theme::TEXT)).px(px(12.)).flex_col().gap(px(3.))
                 .child(div().w_full().flex().items_center().gap(px(8.))
-                    .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
+                    .child(dot)
                     .child(div().flex_1().min_w(px(0.)).truncate().child(self.detail.clone()))
-                    .when(count > 0, |d| d.child(div().flex_none().text_color(gpui::rgb(theme::GREEN)).child(label))))
+                    .when(self.has_activity(), |d| d.child(div().flex_none().text_color(gpui::rgb(theme::GREEN))
+                        .child(format!("M : {} | N : {}", self.running, self.unread)))))
                 .when(!self.live.is_empty(), |d| d.child(div().w_full().truncate()
                     .child(live_line(window, &self.live, px(w - 26.)))))
         };
@@ -1241,61 +1266,48 @@ impl Render for Hud {
 
 // ------------------------------------------------------------------- app
 
+// Le récepteur et l’état du HUD vivent dans l’application, pas dans la fenêtre :
+// un échec d’ouverture ne perd ni les réglages, ni Quitter, ni les statuts.
+fn open_hud(cx: &gpui::AsyncApp, hud: &Entity<Hud>) -> Option<gpui::WindowHandle<Hud>> {
+    let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(px(HUD_WIDTH), px(HUD_HEIGHT)) };
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            window_background: WindowBackgroundAppearance::Transparent,
+            focus: false,
+            show: false, // afficher sans activation, après vérification des styles
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        },
+        |window, cx| {
+            // Fermer la dernière fenêtre ferait quitter GPUI sous Windows.
+            window.on_window_should_close(cx, |_, _| false);
+            hud.clone()
+        },
+    ).ok()
+}
+
 /// Bloque le thread appelant jusqu'à « Quitter » (tray). À appeler depuis main().
 pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>) {
-    // Receiver non-Clone : transmis au callback open_window via Arc<Mutex<Option<..>>>.
-    let app_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(app_rx)));
-    let hud_w = px(HUD_WIDTH);
-    let hud_h = px(HUD_HEIGHT);
-
     Application::new().run(move |cx: &mut App| {
         crate::settings::init(cx, voice.clone());
-        // Position provisoire : `place` met le HUD au bon coin du bon écran.
-        let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(hud_w, hud_h) };
-
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: None,
-                window_background: WindowBackgroundAppearance::Transparent,
-                focus: false,
-                show: false, // afficher sans activation, après vérification des styles
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let hud = cx.new(|_| Hud {
-                    state: State::Boot,
-                    detail: tr("chargement", "loading").into(),
-                    presented: None,
-                    live: SharedString::default(),
-                    retry_prompt: false,
-                    opacity: 1.0,
-                    compact: Compact::default(),
-                    unread: crate::inbox::visible_count(),
-                    running: crate::subagents::running(),
-                });
-                let rx = app_rx
-                    .lock()
-                    .expect("app_rx mutex")
-                    .take()
-                    .expect("app_rx déjà pris");
-                spawn_bridge(window, cx, hud.clone(), rx, voice.faults.clone());
-                hud
-            },
-        )
-        .expect("ouverture de la fenêtre HUD");
-            });
+        let hud = cx.new(|_| Hud {
+            state: State::Boot,
+            detail: tr("chargement", "loading").into(),
+            presented: None,
+            live: SharedString::default(),
+            retry_prompt: false,
+            opacity: 1.0,
+            compact: Compact::default(),
+            unread: crate::inbox::visible_count(),
+            running: crate::subagents::running(),
+        });
+        spawn_bridge(cx, hud, app_rx, voice.faults.clone());
+    });
 
     HUD_HWND.store(0, Ordering::Release);
     // gpui terminé : éteindre le tray proprement.
@@ -1391,23 +1403,18 @@ mod tests {
     }
 
     #[test]
-    fn hud_retries_without_spinning_and_a_display_change_reopens_the_budget() {
+    fn hud_keeps_retrying_without_apply_and_warns_only_once() {
         let mut retry = HudRetry::default();
         let mut now = Instant::now();
-        for ms in [250, 750, 1500, 3000] {
+        for (i, ms) in [250, 750, 1500, 3000, 15_000, 15_000, 15_000, 15_000].into_iter().enumerate() {
             assert!(retry.due(now, false));
-            assert!(!retry.failed(now));
+            assert_eq!(retry.failed(now), i == 4);
+            assert!(!retry.due(now, false));
+            assert!(retry.due(now, true), "screen change / Apply should not wait");
             now += Duration::from_millis(ms);
             assert!(!retry.due(now - Duration::from_millis(1), false));
         }
         assert!(retry.due(now, false));
-        assert!(retry.failed(now));
-        now += Duration::from_secs(60);
-        assert!(!retry.due(now, false));
-        assert!(retry.due(now, true));
-        assert!(!retry.failed(now));
-        assert!(!retry.due(now, false));
-        assert!(retry.due(now + Duration::from_millis(250), false));
     }
 
     #[test]
