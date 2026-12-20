@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "albertbot"
-version = "1.0.0-beta.21"
+version = "1.0.0-beta.22"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

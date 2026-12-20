@@ -15,30 +15,18 @@ use crate::subagents::State;
 /// Les clés et valeurs JSON restent identiques dans les deux langues.
 pub(crate) fn instructions(lang: Language) -> &'static str {
     match lang {
-        Language::Fr => "Fin : quand la mission s'arrête, réponds une seule fois, sans appel d'outil, par un unique objet JSON, sans texte autour :\n\
-{\"status\":\"done|blocked|failed\",\"headline\":\"…\",\"summary\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"notification\":\"silent|direct|summarize\",\"report\":\"…\"}\n\
-- status : done seulement si l'objectif est atteint et vérifié ; blocked si un obstacle réel empêche de finir ; failed si une erreur empêche le travail. N'invente aucun résultat : ce qui n'est pas fait ou pas vérifié est dit comme tel.\n\
-- headline : une phrase courte en français, lisible à voix haute, qui donne le résultat.\n\
-- summary : une ou deux phrases simples : ce qui est fait et ce qui reste.\n\
-- blocker : la cause précise du blocage ou de l'échec ; vide si done.\n\
-- next_action : l'action utile suivante et qui peut la faire ; vide si rien.\n\
-- requires : main_agent si l'assistant principal peut continuer (par exemple une action à l'écran : tu n'as ni écran ni réglages) ; user si une décision ou une autorisation de l'utilisateur est nécessaire ; external si un service ou une personne extérieure doit agir ; none sinon.\n\
-- Si le travail est terminé et vérifié mais que la suite revient à l’utilisateur, indique done + user, next_action (action précise) et handoff_reason (pourquoi lui seul peut la faire). Si une étape indispensable manque, indique blocked.\n\
-- notification : silent seulement pour un succès que la mission demande explicitement de ne pas annoncer ; direct si la conclusion est claire en deux ou trois phrases ; summarize si elle est complexe.\n\
-- headline, summary, blocker et next_action : phrases simples, sans chemin, commande, identifiant, secret ni markdown.\n\
-- report : le compte rendu complet : ce qui est fait, fichiers créés ou modifiés, vérifications et méthode, résultats, ce qui reste ou n'a pas pu être vérifié. Les détails techniques vont ici.",
-        Language::En => "End: when the mission stops, reply once, without any tool call, with a single JSON object and no text around it:\n\
-{\"status\":\"done|blocked|failed\",\"headline\":\"…\",\"summary\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"notification\":\"silent|direct|summarize\",\"report\":\"…\"}\n\
-- status: done only if the goal is reached and verified; blocked if a real obstacle prevents finishing; failed if an error prevents the work. Never invent a result: say plainly what is not done or not verified.\n\
-- headline: one short sentence in English, easy to read aloud, that gives the result.\n\
-- summary: one or two simple sentences: what is done and what remains.\n\
-- blocker: the precise cause of the blocker or failure; empty if done.\n\
-- next_action: the next useful action and who can do it; empty if nothing.\n\
-- requires: main_agent if the main assistant can continue (for example an on-screen action: you have no screen and no settings); user if a decision or permission from the user is needed; external if an outside service or person must act; none otherwise.\n\
-- For verified completion followed by a user handoff, set done + user, next_action (specific action) and handoff_reason (why the user is needed). If a required step is missing, set blocked.\n\
-- notification: silent only for a success that the mission explicitly asks not to announce; direct if the conclusion is clear in two or three sentences; summarize if it is complex.\n\
-- headline, summary, blocker and next_action: simple sentences, with no path, command, identifier, secret or markdown.\n\
-- report: the full report: what is done, files created or modified, checks and method, results, what remains or could not be verified. Technical details go here.",
+        Language::Fr => "À chaque pause ou fin, renvoie uniquement un objet JSON sans outil :\n\
+{\"status\":\"done|waiting|blocked|failed\",\"result\":\"…\",\"question\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"report\":\"…\"}\n\
+- done : objectif atteint. result est l’unique résultat public en français (200 caractères max), sans préambule ni répétition. N’invente jamais un changement. Si un relais est utile, next_action et handoff_reason expliquent quoi et pourquoi.\n\
+- Consulte ask_main pour un obstacle que le principal peut résoudre. Si seul l’utilisateur peut trancher, waiting + question : une question autonome et précise, contexte et choix utiles, 200 caractères max. Pas un échec. Attends la réponse, sans tell_user ni demande de secret ou de permission.\n\
+- blocked si un obstacle réel empêche de poursuivre, failed en cas d’échec : cause dans blocker et suite utile dans next_action. requires indique qui peut agir.\n\
+- Champs inutiles vides. Aucun chemin, secret, commande ni code dans les champs publics. Détails et vérifications dans report uniquement. notification=silent uniquement si demandé pour une réussite.",
+        Language::En => "When pausing or finishing, output one JSON object without tools:\n\
+{\"status\":\"done|waiting|blocked|failed\",\"result\":\"…\",\"question\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"report\":\"…\"}\n\
+- done: goal reached. result is the sole public outcome in English (200 characters max), no preamble or repetition. Never invent a change. For a useful handoff provide next_action and handoff_reason explaining what and why.\n\
+- Consult ask_main for obstacles the main agent can solve. If only the user can decide, use waiting + question: one specific, self-contained question with context and useful choices, 200 characters max. Not a failure. Wait for the answer, no tell_user, no secrets or permission requests.\n\
+- blocked for an actual obstacle, failed on failure: give the cause in blocker and a useful next_action. requires names who can act.\n\
+- Leave unused fields empty. No paths, secrets, commands or code in public fields. Details and checks in report only. notification=silent only for explicitly requested silence on success.",
     }
 }
 
@@ -280,8 +268,14 @@ pub(super) fn complete_handoff(original: &str, fix: &str) -> Option<String> {
     Some(Value::Object(map).to_string())
 }
 
-/// Repli pour les anciennes délégations qui n’indiquaient pas reply_only.
-pub(super) fn reply_only(task: &str) -> bool {
+/// Une attente est un événement intermédiaire, pas un bilan terminal.
+pub(super) fn question(raw: &str) -> Option<String> {
+    let map = parse_json(raw)?;
+    (field(&map, "status") == "waiting").then(|| field(&map, "question"))
+}
+
+/// Compatibilité des seuls journaux antérieurs à la bêta 22.
+pub(super) fn legacy_text(task: &str) -> bool {
     let t = norm(task);
     has_any(&t, &["sans outil", "sans utiliser d'outil", "aucun outil", "sans fichier", "uniquement en réponse",
         "without tools", "without using tools", "no tools", "without files", "reply only"])
@@ -289,19 +283,20 @@ pub(super) fn reply_only(task: &str) -> bool {
 }
 
 /// Seuls les champs publics peuvent livrer le texte. Jamais le rapport privé.
-pub(super) fn requested_reply(task: &str, raw: &str) -> Option<String> {
+pub(super) fn legacy_answer(task: &str, raw: &str) -> Option<String> {
     let map = parse_json(raw)?;
     if field(&map, "status") != "done" || field(&map, "requires") != "none"
         || !field(&map, "blocker").is_empty() || !field(&map, "next_action").is_empty() { return None; }
-    let answer = ["summary", "headline"].iter().find_map(|k| map.get(*k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))?;
-    if safe_line(answer, FIELD) != answer { return None; }
+    let public = ["summary", "headline"].iter().filter_map(|k| map.get(*k)?.as_str().map(str::trim))
+        .filter(|s| !s.is_empty() && safe_line(s, FIELD) == *s);
     for (open, close) in [('«', '»'), ('“', '”'), ('"', '"')] {
         if let Some((_, rest)) = task.split_once(open) {
             if let Some((literal, _)) = rest.split_once(close) {
-                return (literal.trim() == answer).then(|| answer.to_string());
+                return public.clone().find(|s| *s == literal.trim()).map(str::to_owned);
             }
         }
     }
+    let answer = public.into_iter().next()?;
     if matches!(norm(answer).trim_end_matches(['.', '!', ' ']),
         "ok" | "terminé" | "fait" | "c'est fait" | "mission terminée" | "done" | "completed" | "mission complete") { return None; }
     Some(answer.to_string())
@@ -356,8 +351,11 @@ fn field(map: &Map<String, Value>, key: &str) -> String {
 }
 
 fn from_json(map: &Map<String, Value>, task: &str, raw: &str, lang: Language) -> (State, String, Brief) {
-    let headline = field(map, "headline");
-    let summary = field(map, "summary");
+    // Un seul résultat public ; les anciens champs ne servent qu’en l’absence de result.
+    let result = field(map, "result");
+    let (headline, summary) = if result.is_empty() {
+        (field(map, "headline"), field(map, "summary"))
+    } else { (result, String::new()) };
     let blocker = field(map, "blocker");
     let next_action = field(map, "next_action");
     let report = field(map, "report");
@@ -780,10 +778,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_literal_can_come_from_either_public_field_but_not_report() {
+        let task = "Reply with « Echo » without tools.";
+        for (headline, summary, expected) in [("Echo", "Description", Some("Echo")),
+            ("Description", "Echo", Some("Echo")), ("Other", "Description", None)] {
+            let raw = serde_json::json!({"status":"done", "requires":"none", "headline":headline,
+                "summary":summary, "report":"Echo"}).to_string();
+            assert_eq!(legacy_answer(task, &raw).as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn conclusions_follow_the_given_language() {
         for lang in [Language::Fr, Language::En] {
             let fr = lang == Language::Fr;
-            assert!(instructions(lang).contains("\"status\":\"done|blocked|failed\""));
+            assert!(instructions(lang).contains("\"status\":\"done|waiting|blocked|failed\""));
+            assert!(instructions(lang).contains("\"question\"") && instructions(lang).contains("\"result\""));
             assert_eq!(instructions(lang).contains("en français"), fr);
             // Blocage à l'écran : la cause et la suite suivent la langue, le rapport reste intact.
             let (state, report, brief) = decode_in(Ok(OLD_BLOCKED.into()), "t", lang);

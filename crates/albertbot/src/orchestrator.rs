@@ -47,6 +47,21 @@ fn plain_request(text: &str) -> String {
     request.strip_suffix(" s il te plaît").or_else(||request.strip_suffix(" s il te plait")).unwrap_or(request).to_string()
 }
 
+/// Le choix ne porte que sur la dernière question entendue jusqu’au bout.
+/// Une autre demande reste une commande normale, jamais une réponse implicite.
+fn question_answer(text: &str) -> Option<&str> {
+    let (word, answer) = text.trim().split_once(|c: char| c.is_whitespace() || matches!(c, ':' | ','))?;
+    matches!(word.to_lowercase().as_str(), "réponse" | "reponse" | "answer")
+        .then(|| answer.trim_start_matches([' ', ':', ',']))
+}
+
+fn choose_question(mut list: Vec<crate::subagents::Question>, previous: Option<&crate::subagents::Question>, next: bool) -> Option<crate::subagents::Question> {
+    if list.is_empty() { return None; }
+    let index = previous.and_then(|q| list.iter().position(|v| v == q))
+        .map_or(0, |i| (i + usize::from(next)) % list.len());
+    Some(list.swap_remove(index))
+}
+
 fn asks_for_notifications(text: &str) -> bool {
     matches!(plain_request(text).as_str(), "notifications" | "mes notifications" | "lis mes notifications" | "lis les notifications" |
         "lis moi les notifications" | "lis moi mes notifications" | "quelles sont mes notifications" |
@@ -368,6 +383,7 @@ struct Orchestrator {
     mute: crate::sysaudio::CaptureMute,
     audio_stopped: bool,
     listener: Option<hands_free::Session>,
+    question: Option<crate::subagents::Question>,
     follow_up_until: Option<Instant>,
     /// Erreur affichée à la fin d’un tour : la veille la remplace à cette échéance.
     error_until: Option<Instant>,
@@ -418,6 +434,7 @@ impl Orchestrator {
             mute: Default::default(),
             audio_stopped: false,
             listener: None,
+            question: None,
             follow_up_until: None,
             error_until: None,
             free_paused: false,
@@ -542,7 +559,7 @@ impl Orchestrator {
             // raccourci dépend uniquement de l'appui et ne lance jamais Whisper.
             self.deps.audio_state.lock().expect("audio").capture.clear();
             self.deps.lat.event("ptt_up", json!({"ms":held.as_millis(), "tap":true}));
-            if !self.interrupted && crate::inbox::visible_count() > 0 {
+            if !self.interrupted && (crate::inbox::visible_count() > 0 || crate::subagents::waiting() > 0) {
                 self.start_turn(Input::Notifications);
             } else {
                 self.set_ready(&ready_hint(&config::get()));
@@ -646,6 +663,7 @@ impl Orchestrator {
         let turn_cancel = cancel.clone();
         let reading = Arc::new(Mutex::new(None));
         let receipt = reading.clone();
+        let focus = self.question.take();
         let (replied, reply) = tokio::sync::oneshot::channel();
         let reply = (matches!(input, Input::HandsFree(_) | Input::Speech(..))
             && !self.free_paused && hands_free::enabled(&config::get())).then_some(reply);
@@ -683,6 +701,33 @@ impl Orchestrator {
                 }
             };
             if voice.faults.failed() || turn_cancel.load(Ordering::Acquire) { return; }
+            let request = plain_request(&text);
+            let next = matches!(request.as_str(), "question suivante" | "next question");
+            let ask = next || matches!(request.as_str(), "questions" | "mes questions" | "lis les questions" | "lis mes questions" | "my questions" | "read questions" | "read my questions");
+            if ask || (tap && crate::inbox::visible_count() == 0) {
+                let mut receipt = receipt.lock().expect("question");
+                if turn_cancel.load(Ordering::Acquire) || !hud::session_unlocked() { return; }
+                if let Some(q) = choose_question(crate::subagents::questions(), focus.as_ref(), next) {
+                    let prompt = crate::inbox::Reading::question(q);
+                    hud.status(hud::State::Thinking, tr("question de mission", "mission question"));
+                    voice.say_reading(&prompt.text);
+                    *receipt = Some(prompt);
+                } else if ask { voice.say(tr("Aucune question en attente.", "No pending questions.")); }
+                return;
+            }
+            if let Some(answer) = question_answer(&text).filter(|_| focus.is_some() || crate::subagents::waiting() > 0) {
+                let _order = receipt.lock().expect("question");
+                if turn_cancel.load(Ordering::Acquire) || !hud::session_unlocked() { return; }
+                let response = match focus {
+                    Some(q) => match crate::subagents::answer(&q, answer, agent.tools.clone()) {
+                        Ok(()) => crate::tr_fmt!("Mission {} reprise.", "Mission {} resumed.", q.id),
+                        Err(e) => e.to_string(),
+                    },
+                    None => tr("Dites d’abord « Questions » pour choisir la mission.", "First say “Questions” to select a mission.").into(),
+                };
+                if !turn_cancel.load(Ordering::Acquire) { voice.say(&response); }
+                return;
+            }
             if tap || asks_for_notifications(&text) {
                 let batch = crate::inbox::read();
                 // Ce verrou ordonne la mise en file audio et l'annulation.
@@ -726,6 +771,7 @@ impl Orchestrator {
     }
 
     fn check_alerts(&mut self) {
+        if self.question.is_some() && !crate::hud::session_unlocked() { self.question = None; }
         if self.deps.confirm.is_pending() && !crate::hud::session_unlocked() {
             self.escape(None);
             return;
@@ -737,8 +783,13 @@ impl Orchestrator {
             || self.listener.as_ref().is_some_and(hands_free::Session::busy)
             || self.deps.voice.playing() || self.deps.voice.synthesizing();
         if crate::inbox::tick(busy, jumped, &self.deps.voice) { self.start_agenda(); }
-        let reading = self.turn.as_ref().is_some_and(|t| t.reading.lock().expect("notification").is_some());
-        if reading && (crate::inbox::visible_count() == 0 || !crate::hud::session_unlocked()) {
+        let interrupted = self.turn.as_ref().is_some_and(|t| t.reading.lock().expect("notification").as_ref().is_some_and(|reading| {
+            !crate::hud::session_unlocked() || match &reading.question {
+                Some(q) => !crate::subagents::questions().contains(q),
+                None => crate::inbox::visible_count() == 0,
+            }
+        }));
+        if interrupted {
             self.cancel_turn("notification_interrompue", None);
             self.set_ready(&ready_hint(&config::get()));
         }
@@ -843,9 +894,16 @@ impl Orchestrator {
                     if let Some(mut batch) = reading {
                         // Une lecture de notifications exige toujours un son effectivement joué.
                         if timing.callback.is_some() {
-                            let context = std::mem::take(&mut batch.context);
-                            acknowledge(batch);
-                            self.deps.agent.conversation.record_reading(context);
+                            if let Some(q) = batch.question.take() {
+                                if crate::hud::session_unlocked() && crate::subagents::questions().contains(&q) {
+                                    self.question = Some(q);
+                                    if turn.reply.is_some() { self.follow_up_until = Some(Instant::now() + Duration::from_secs(2)); }
+                                }
+                            } else {
+                                let context = std::mem::take(&mut batch.context);
+                                acknowledge(batch);
+                                self.deps.agent.conversation.record_reading(context);
+                            }
                         }
                     } else {
                         // Seule une action explicitement terminée sans voix dispense du reçu audio.
@@ -963,6 +1021,7 @@ impl Orchestrator {
 
     /// Échap reste disponible pour la capture d’une combinaison, même sans audio.
     fn escape(&mut self, key_at: Option<Instant>) {
+        self.question = None;
         self.cancel_press = false;
         keys::capture_cancel();
         crate::keyblock::clear();
@@ -1692,6 +1751,20 @@ mod tests {
         let stale = turn_stats(released + Duration::from_secs(1), false, voice);
         assert!(stale["queued_ms"].is_null() && stale["callback_ms"].is_null());
         assert_eq!(stale["ptt"], false);
+    }
+
+    #[test]
+    fn questions_cycle_without_consuming_decisions_or_commands() {
+        use crate::subagents::Question;
+        let queue = || [1,2].map(|i| serde_json::from_value::<Question>(json!({
+            "id":format!("s{i}"),"run":i,"text":"A or B?","observed":false,"effect":false})).unwrap()).to_vec();
+        let a = choose_question(queue(), None, false).unwrap();
+        let b = choose_question(queue(), Some(&a), true).unwrap();
+        assert_eq!(b.id, "s2");
+        assert_eq!(choose_question(queue(), Some(&b), true), Some(a));
+        assert_eq!(question_answer("Réponse : le second"), Some("le second"));
+        assert_eq!(question_answer("Answer, Berlin"), Some("Berlin"));
+        for s in ["Oui", "OK", "Stop", "Quelle heure est-il ?", "Réponses"] { assert!(question_answer(s).is_none()); }
     }
 
     #[test]

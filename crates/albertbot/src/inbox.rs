@@ -582,6 +582,15 @@ pub struct Reading {
     pub text: String,
     /// Restitution numérotée du lot exactement lu, figée au moment de la lecture.
     pub(crate) context: String,
+    pub(crate) question: Option<crate::subagents::Question>,
+}
+
+impl Reading {
+    pub(crate) fn question(q: crate::subagents::Question) -> Self {
+        let text = crate::tr_fmt!("Mission {}. {} Dites « Réponse », puis votre choix.",
+            "Mission {}. {} Say “Answer”, then your choice.", q.id, q.text);
+        Self { keys:Vec::new(), text, context:String::new(), question:Some(q) }
+    }
 }
 
 fn summary(q: &Queue, t: i64, lang: Language) -> Option<Reading> {
@@ -609,7 +618,7 @@ fn summary(q: &Queue, t: i64, lang: Language) -> Option<Reading> {
         n if lang == Language::En => text.push_str(&format!(" {n} notifications remain.")),
         n => text.push_str(&format!(" Il reste {n} notifications.")),
     }
-    Some(Reading { keys, text, context })
+    Some(Reading { keys, text, context, question:None })
 }
 
 /// Lecture d'exemple sans file réelle ni E/S, pour les tests d'intégration.

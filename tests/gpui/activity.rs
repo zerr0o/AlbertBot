@@ -14,7 +14,7 @@ thread_local! {
 
 mod subagents {
     #[derive(Clone, PartialEq)]
-    pub enum State { Running, Done, Blocked, Failed, Stopped, Interrupted }
+    pub enum State { Running, Waiting(()), Done, Blocked, Failed, Stopped, Interrupted }
     #[derive(Clone)]
     pub struct Info {
         pub id: String, pub task: String, pub state: State, pub minutes: u64, pub last_note: String,

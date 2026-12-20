@@ -74,6 +74,7 @@ fn chosen_model(cfg: &Config) -> (&str, Option<&str>) {
 fn state_text(state: &State) -> &'static str {
     match state {
         State::Running => tr("en cours", "running"),
+        State::Waiting(_) => tr("en attente", "waiting"),
         State::Done => tr("terminé", "done"),
         State::Blocked => tr("bloqué", "blocked"),
         State::Failed => tr("échec", "failed"),
@@ -88,7 +89,7 @@ fn color(state: &State) -> u32 {
         State::Done => GREEN,
         State::Failed => RED,
         State::Stopped => FAINT,
-        State::Interrupted | State::Blocked => AMBER,
+        State::Waiting(_) | State::Interrupted | State::Blocked => AMBER,
     }
 }
 
@@ -230,7 +231,7 @@ fn render_list(a: &Subagents, compact: bool, cx: &mut Context<Settings>) -> Div 
                     cx.notify();
                 })))
             })
-            .when(info.state == State::Running, |d| {
+            .when(matches!(info.state, State::Running | State::Waiting(_)), |d| {
                 d.child(ui::button("sub-stop", tr("Arrêter", "Stop"), Kind::Danger).on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     if e.click_count() != 1 { return; }
@@ -258,7 +259,13 @@ fn render_list(a: &Subagents, compact: bool, cx: &mut Context<Settings>) -> Div 
             .border_color(c(LINE_SOFT))
             .child(row)
             // La décision reste visible même repliée : c'est ce qui attend l'utilisateur.
-            .when(!info.decision.is_empty(), |d| {
+            .when(matches!(info.state, State::Waiting(_)), |d| {
+                d.child(div().ml(px(22.)).pb(px(8.)).text_color(c(AMBER)).child(info.outcome.clone()))
+                    .child(div().ml(px(22.)).pb(px(8.)).text_color(c(MUTED)).child(tr(
+                        "Dites « Questions », puis « Réponse » suivie de votre choix.",
+                        "Say “Questions”, then “Answer” followed by your choice.")))
+            })
+            .when(!info.decision.is_empty() && !matches!(info.state, State::Waiting(_)), |d| {
                 d.child(ui::status(AMBER, crate::tr_fmt!("À décider : {}", "To decide: {}", one_line(&info.decision))).ml(px(22.)).pb(px(8.)))
             })
             .when(open, |d| {
@@ -274,7 +281,7 @@ fn render_list(a: &Subagents, compact: bool, cx: &mut Context<Settings>) -> Div 
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .when(!info.outcome.is_empty(), |d| d.child(heading(tr("Bilan", "Outcome")).pt(px(0.))).children(lines(&info.outcome)))
+                        .when(!info.outcome.is_empty() && !matches!(info.state, State::Waiting(_)), |d| d.child(heading(tr("Bilan", "Outcome")).pt(px(0.))).children(lines(&info.outcome)))
                         .child(heading(tr("Tâche", "Task")).when(info.outcome.is_empty(), |d| d.pt(px(0.))))
                         .children(lines(&info.task))
                         .child(heading(tr("Dernière note", "Last note")))

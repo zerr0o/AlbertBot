@@ -572,6 +572,8 @@ fn spawn_bridge(cx: &mut App, hud: Entity<Hud>, rx: Receiver<AppMsg>, faults: cr
                     hud.update(app, |h, cx| {
                         let mut dirty = pin_audio_fault(h, &faults, &mut resize);
                         dirty |= h.tick(crate::subagents::running());
+                    let waiting = crate::subagents::waiting();
+                    if h.waiting != waiting { h.waiting = waiting; dirty = true; }
                         if h.unread != unread {
                             h.unread = unread;
                             dirty = true;
@@ -1027,6 +1029,7 @@ struct Hud {
     /// Notifications non lues visibles (compteur seul, jamais de contenu).
     unread: usize,
     running: usize,
+    waiting: usize,
 }
 
 // Surface peinte dans la fenêtre transparente : une seule géométrie pour le dessin et la souris.
@@ -1060,14 +1063,25 @@ impl Compact {
 }
 
 impl Hud {
-    fn has_activity(&self) -> bool { self.running != 0 || self.unread != 0 }
+    fn has_activity(&self) -> bool { self.running != 0 || self.unread != 0 || self.waiting != 0 }
+
+    fn counters(&self, short: bool) -> String {
+        let mut label = if short { format!("M : {} | N : {}", self.running, self.unread) }
+            else { format!("{} | {}", self.state.missions(self.running), self.notifications()) };
+        if self.waiting > 0 {
+            let unit = if self.waiting == 1 { "question" } else { "questions" };
+            if short { label.push_str(&format!(" | Q : {}", self.waiting)); }
+            else { label.push_str(&format!(" | {} {unit}", self.waiting)); }
+        }
+        label
+    }
 
     fn compact_size(&self) -> (f32, f32) {
         if self.compact.face == Face::Strip {
             return (HUD_WIDTH, if self.live.is_empty() { 32. } else { 54. });
         }
         // Même ancrage et même zone de fondu que le point, quel que soit le DPI.
-        let (w, h) = if self.has_activity() { (256., 28.) } else { (12., 12.) };
+        let (w, h) = if self.waiting > 0 { (356., 28.) } else if self.has_activity() { (256., 28.) } else { (12., 12.) };
         let t = (self.compact.fold as f32 / 5.).powi(3);
         (w + (HUD_WIDTH - w) * t, h + (HUD_HEIGHT - h) * t)
     }
@@ -1081,7 +1095,7 @@ impl Hud {
         let marker = if self.compact.face == Face::Standby {
             if self.has_activity() {
                 marker.rounded_full().bg(surface).gap(px(8.)).text_color(gpui::rgb(theme::TEXT))
-                    .child(dot).child(format!("{} | {}", self.state.missions(self.running), self.notifications()))
+                    .child(dot).child(self.counters(false))
             } else {
                 marker.rounded_full().bg(gpui::rgb(theme::GREEN)).border_1()
                     .border_color(gpui::rgba(0x15332699)).opacity(0.62)
@@ -1093,7 +1107,7 @@ impl Hud {
                     .child(dot)
                     .child(div().flex_1().min_w(px(0.)).truncate().child(self.detail.clone()))
                     .when(self.has_activity(), |d| d.child(div().flex_none().text_color(gpui::rgb(theme::GREEN))
-                        .child(format!("M : {} | N : {}", self.running, self.unread)))))
+                        .child(self.counters(true)))))
                 .when(!self.live.is_empty(), |d| d.child(div().w_full().truncate()
                     .child(live_line(window, &self.live, px(w - 26.)))))
         };
@@ -1239,8 +1253,10 @@ impl Render for Hud {
                     .child(div().flex_none().size(px(8.)).rounded_full().bg(gpui::rgb(self.state.color())))
                     .child(div().flex_1().min_w(px(0.)).truncate().child(self.state.label()))
                     // Zéro discret, sinon texte courant ; jamais tronqué.
-                    .child(counter(self.state.missions(self.running), if self.running == 0 { theme::MUTED } else { theme::TEXT }))
-                    .child(counter(self.notifications(), if self.unread == 0 { theme::MUTED } else { theme::ACCENT })),
+                    .when(self.waiting == 0, |row| row
+                        .child(counter(self.state.missions(self.running), if self.running == 0 { theme::MUTED } else { theme::TEXT }))
+                        .child(counter(self.notifications(), if self.unread == 0 { theme::MUTED } else { theme::ACCENT })))
+                    .when(self.waiting > 0, |row| row.child(counter(self.counters(true), theme::ACCENT))),
             )
             .child(
                 div()
@@ -1305,6 +1321,7 @@ pub fn run(app_rx: Receiver<AppMsg>, voice: std::sync::Arc<crate::voice::Voice>)
             compact: Compact::default(),
             unread: crate::inbox::visible_count(),
             running: crate::subagents::running(),
+        waiting: crate::subagents::waiting(),
         });
         spawn_bridge(cx, hud, app_rx, voice.faults.clone());
     });
@@ -1445,7 +1462,7 @@ mod tests {
         let shown = Arc::new(AtomicBool::new(true));
         let mut h = Hud {
             state: State::Confirm, detail: "?".into(), presented: Some(shown.clone()), live: "x".into(),
-            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 2, running: 0,
+            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 2, running: 0, waiting: 0,
         };
         let mut resize = None;
         assert!(!pin_audio_fault(&mut h, &faults, &mut resize));
@@ -1562,7 +1579,7 @@ mod tests {
         let shown = Arc::new(AtomicBool::new(true));
         let mut h = Hud {
             state: State::Listening, detail: "dest".into(), presented: Some(shown.clone()), live: "".into(),
-            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 0, running: 0,
+            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 0, running: 0, waiting: 0,
         };
         assert!(!h.live_text("x".into(), None));
         assert!(!h.live_text("x".into(), Some(&Arc::new(AtomicBool::new(true)))));
@@ -1617,7 +1634,7 @@ mod tests {
                                   State::Boot, State::Error, State::Confirm, State::Dictation, State::Tool] {
                         let mut view = Hud {
                             state, detail: "PTT".into(), presented: None, live: "".into(),
-                            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 0, running: 0,
+                            retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 0, running: 0, waiting: 0,
                         };
                         assert!(view.notifications().starts_with(if state == State::Confirm { "N : 0" } else { "0 notification" }));
                         for presented in [false, true] {

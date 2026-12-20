@@ -14,7 +14,7 @@ include!("hud_view.rs");
 pub fn check(test: &mut TestAppContext) {
     let (view, cx) = test.add_window_view(|_, _| Hud {
         state: State::Ready, detail: tr("Essai", "Test").into(), presented: None, live: "".into(),
-        retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 123, running: 1,
+        retry_prompt: false, opacity: 1., compact: Compact::default(), unread: 123, running: 1, waiting: 0,
     });
     let resize = |cx: &mut VisualTestContext, height| {
         cx.simulate_resize(size(px(HUD_WIDTH), px(height)));
@@ -134,14 +134,15 @@ fn compact(view: &Entity<Hud>, cx: &mut VisualTestContext) {
     CLEAR.set(true);
     for corner in ["tl", "tr", "bl", "br"] {
         let flag = Arc::new(AtomicBool::new(false));
-        for (running, unread, expected) in [
-            (0, 0, ""),
-            (0, 1, tr("0 mission | 1 notification", "0 missions | 1 notification")),
-            (1, 0, tr("1 mission | 0 notification", "1 mission | 0 notifications")),
-            (1, 1, "1 mission | 1 notification"),
-            (4, 8, "4 missions | 8 notifications"),
-            (123, 123, "123 missions | 99+ notifications"),
-            (0, 0, ""),
+        for (running, unread, waiting, expected) in [
+            (0, 0, 0, ""),
+            (0, 1, 0, tr("0 mission | 1 notification", "0 missions | 1 notification")),
+            (1, 0, 0, tr("1 mission | 0 notification", "1 mission | 0 notifications")),
+            (1, 1, 0, "1 mission | 1 notification"),
+            (2, 1, 3, "2 missions | 1 notification | 3 questions"),
+            (4, 8, 0, "4 missions | 8 notifications"),
+            (123, 123, 0, "123 missions | 99+ notifications"),
+            (0, 0, 0, ""),
         ] {
             super::begin_frame();
             let already_shown = flag.load(Ordering::Acquire);
@@ -155,6 +156,7 @@ fn compact(view: &Entity<Hud>, cx: &mut VisualTestContext) {
                 v.presented = Some(flag.clone());
                 v.opacity = 1.;
                 v.unread = unread;
+                v.waiting = waiting;
                 v.tick(running);
                 while v.compact.advance() {}
                 cx.notify();
@@ -163,7 +165,7 @@ fn compact(view: &Entity<Hud>, cx: &mut VisualTestContext) {
             let scene = super::frame();
             assert!(BOXES.get().is_none());
             let b = MARKER.get().expect("missing standby indicator");
-            let (w, h) = if expected.is_empty() { (px(12.), px(12.)) } else { (px(256.), px(28.)) };
+            let (w, h) = if expected.is_empty() { (px(12.), px(12.)) } else if waiting > 0 { (px(356.), px(28.)) } else { (px(256.), px(28.)) };
             assert_eq!(b.size, size(w, h), "{corner} {expected}: {b:?}");
             assert_eq!(b.left(), if corner.ends_with('l') { px(0.) } else { px(HUD_WIDTH) - w });
             assert_eq!(b.top(), if corner.starts_with('t') { px(0.) } else { px(HUD_HEIGHT) - h });

@@ -98,6 +98,12 @@ Les **missions de fond** ont les mêmes outils et autorisations qu’Albert, sau
 
 **Background missions** share Albert’s tools and permissions except Computer Use. They can consult the journal when history is enabled. Changing permissions interrupts active missions; resume them in Subagent. When the task calls only for a reply, Albert gives it directly, even on resume. A subagent can consult the main model in the background (up to two consultations per run, without tools or additional permissions). A success claim alone does not establish an external action.
 
+## Questions de mission / Mission questions
+
+**FR.** Une mission qui attend votre décision libère sa place et ne produit pas de notification d’échec. Le HUD indique le nombre de questions (**Q** en mode compact). Consultez-les dans **Sous-agent**, ou dites ou écrivez **« Questions »**, puis **« Question suivante »** si nécessaire. Après la lecture complète, répondez par exemple **« Réponse, la deuxième option »**. Une autre demande ou Échap ne répond pas à votre place : relisez la question. Une réponse ne remplace jamais une autorisation. **Arrêter** annule la mission et sa question. Avec historique, les questions en attente sont restaurées au redémarrage, même au-delà des 30 missions récentes ; sans historique elles restent limitées à la session.
+
+**EN.** A mission waiting for your decision frees its slot without sending a failure notification. The HUD shows the number of questions (**Q** in compact mode). See **Subagent**, or say or type **“Questions”**, then **“Next question”** if needed. After playback finishes, say **“Answer, the second option”**. Other requests and Escape do not answer for you: read the question again. An answer never grants permission. **Stop** cancels the mission and its question. With history on, pending questions survive restart even beyond the last 30 missions. Otherwise they last only for this session.
+
 ## Processus de fond et Sous-agent / Background processes and Subagent
 
 **FR.** Dans **Réglages → Sous-agent**, les réglages des missions précèdent les listes. Les missions sont classées de la plus récente à la plus ancienne, 10 par page. Le changement de page n’arrête et ne supprime rien. Avec historique, les 30 dernières missions sont rechargées au démarrage.

@@ -19,9 +19,21 @@ use crate::llm;
 use crate::mission_report::{self as report, Brief};
 use crate::tools::{schema, Ctx, Output, Registry};
 
+/// Une seule question par mission. L’exécution identifie la décision, même
+/// si la mission pose plus tard la même question.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub run: i64,
+    pub text: String,
+    effect: bool,
+    observed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Running,
+    Waiting(Question),
     Done,
     Blocked,
     Failed,
@@ -38,6 +50,11 @@ impl State {
             (true, false) => { running.fetch_sub(1, Ordering::Relaxed); }
             _ => {}
         }
+        match (matches!(self, State::Waiting(_)), matches!(&next, State::Waiting(_))) {
+            (false, true) => { WAITING.fetch_add(1, Ordering::Relaxed); }
+            (true, false) => { WAITING.fetch_sub(1, Ordering::Relaxed); }
+            _ => ()
+        }
         *self = next;
     }
 
@@ -45,6 +62,7 @@ impl State {
     pub fn label(&self) -> &'static str {
         match self {
             State::Running => "en cours",
+            State::Waiting(_) => "en attente",
             State::Done => "terminé",
             State::Blocked => "bloqué",
             State::Failed => "échec",
@@ -59,6 +77,7 @@ impl State {
             Language::Fr => self.label(),
             Language::En => match self {
                 State::Running => "running",
+                State::Waiting(_) => "waiting",
                 State::Done => "done",
                 State::Blocked => "blocked",
                 State::Failed => "failed",
@@ -72,13 +91,21 @@ impl State {
 /// La consigne active est distincte du texte initial conservé dans le journal.
 struct Instruction {
     text: String,
-    reply_only: bool,
+    effect: bool,
+    answer: Option<Question>,
 }
 
 impl Instruction {
     fn new(text: &str, args: &Value) -> Self {
-        let reply_only = args["reply_only"].as_bool().unwrap_or_else(|| report::reply_only(text));
-        Self { text: text.into(), reply_only }
+        Self { text: text.into(), effect: args["external_effect"].as_bool().unwrap_or(true), answer: None }
+    }
+
+    fn accepts(&self, state: &State) -> bool {
+        match (state, &self.answer) {
+            (State::Waiting(q), Some(reply)) => q == reply,
+            (State::Waiting(_), _) | (_, Some(_)) => false,
+            _ => true,
+        }
     }
 }
 
@@ -141,6 +168,7 @@ struct Manager {
 
 static MANAGER: OnceLock<Manager> = OnceLock::new();
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+static WAITING: AtomicUsize = AtomicUsize::new(0);
 
 /// Démarre le gestionnaire et recharge les sous-agents des sessions passées.
 /// Sans historique, les archives ne sont pas relues ; seuls leurs noms fixent le prochain numéro.
@@ -158,7 +186,12 @@ pub fn init(lat: Arc<LatencyLog>, confirm: Arc<Confirm>) {
     };
     subs.sort_by_key(|s| number(&s.id));
     // Les plus anciens restent sur le disque mais ne sont plus listés.
-    let recent = subs.split_off(subs.len().saturating_sub(MAX_LOADED));
+    let split = subs.len().saturating_sub(MAX_LOADED);
+    let mut recent = subs.split_off(split);
+    subs.retain(|s| matches!(*s.state.lock().expect("état"), State::Waiting(_)));
+    subs.append(&mut recent);
+    let recent = subs;
+    WAITING.store(recent.iter().filter(|s| matches!(*s.state.lock().expect("état"), State::Waiting(_))).count(), Ordering::Relaxed);
     let _ = MANAGER.set(Manager { subs: Mutex::new(recent), next: AtomicU64::new(next), lat, confirm });
 }
 
@@ -270,7 +303,7 @@ pub(crate) fn clear_history() -> Result<()> {
         }
     }
     crate::storage::remove_matching(&dir(), is_mission_file)?;
-    if let Some(mut subs) = subs { subs.clear(); }
+    if let Some(mut subs) = subs { subs.clear(); WAITING.store(0, Ordering::Relaxed); }
     Ok(())
 }
 
@@ -316,12 +349,12 @@ fn archived_answer(rows: &[Value], run: i64) -> Option<String> {
     if user["role"] != "user" || rows.iter().any(|l| l["kind"] == "effect") { return None; }
     let request = user["content"].as_str()?;
     let task = request.rsplit_once("\nMission").map_or(request, |(_, t)| t.trim_start_matches([' ', ':']));
-    if !report::reply_only(task) { return None; }
+    if !report::legacy_text(task) { return None; }
     let mut messages = rows[start+1..].iter().filter(|l| l["kind"] != "note");
     let line = messages.next()?;
     let reply = &line["message"];
     if messages.next().is_some() || line["kind"] != "message" || reply["role"] != "assistant" || !reply["tool_calls"].is_null() { return None; }
-    report::requested_reply(task, reply["content"].as_str()?)
+    report::legacy_answer(task, reply["content"].as_str()?)
 }
 
 fn alert_label(kind: Kind) -> &'static str {
@@ -510,6 +543,10 @@ fn load(text: &str) -> Option<Sub> {
     let meta = lines.iter().find(|l| l["kind"] == "meta")?;
     let current = lines.iter().rev().find(|l| l["kind"] == "state" || (l["kind"] == "brief" && l["alert"] != "update"));
     let state = match current.and_then(|l| l["state"].as_str()) {
+        Some("en attente") => current.and_then(|l| {
+            let q: Question = serde_json::from_value(l["question"].clone()).ok()?;
+            (l["run"] == q.run && meta["id"] == q.id && valid_question(&q.text)).then_some(State::Waiting(q))
+        }).unwrap_or(State::Interrupted),
         Some("terminé") => State::Done,
         Some("bloqué") => State::Blocked,
         Some("échec") => State::Failed,
@@ -544,6 +581,9 @@ fn stored_messages(text: &str) -> Vec<Value> {
         match line["kind"].as_str() {
             Some("reset") => messages.clear(),
             Some("message") => messages.push(line["message"].clone()),
+            Some("state") if line["answer_to"].is_i64() && line["message"]["role"] == "user" => {
+                messages.push(line["message"].clone());
+            }
             _ => {}
         }
     }
@@ -593,6 +633,7 @@ fn info(s: &Sub) -> Info {
     let state = s.state.lock().expect("état");
     let brief = s.outcome.lock().expect("bilan");
     let decision = match brief.as_ref().map(|b| b.requires) {
+        _ if matches!(*state, State::Waiting(_)) => tr("question", "question"),
         Some(Requires::User) => tr("vous", "you"),
         Some(Requires::MainAgent) => tr("agent principal", "main agent"),
         Some(Requires::External) => tr("intervenant externe", "external party"),
@@ -603,8 +644,11 @@ fn info(s: &Sub) -> Info {
         id: s.id.clone(), task: s.task.clone(), state: state.clone(),
         minutes: s.started.elapsed().as_secs() / 60,
         last_note: s.notes.lock().expect("notes").last().cloned().unwrap_or_default(),
-        resumable: !matches!(*state, State::Running | State::Done) && !s.task_alive() && s.can_resume(),
-        decision: decision.into(), outcome: brief.as_ref().map(Brief::spoken).unwrap_or_default(),
+        resumable: !matches!(*state, State::Running | State::Waiting(_) | State::Done) && !s.task_alive() && s.can_resume(),
+        decision: decision.into(), outcome: match &*state {
+            State::Waiting(q) => q.text.clone(),
+            _ => brief.as_ref().map(Brief::spoken).unwrap_or_default(),
+        },
     }
 }
 
@@ -617,7 +661,7 @@ pub fn snapshot() -> Vec<Info> {
 /// sont pas des consignes : le modèle peut demander les détails par agent_read.
 pub fn task_context() -> String {
     snapshot().into_iter().rev().enumerate()
-        .filter(|(index, i)| *index < 3 || i.state == State::Running)
+        .filter(|(index, i)| *index < 3 || matches!(i.state, State::Running | State::Waiting(_)))
         .map(|(_, i)| format!("{} · {} · {} · {}", i.id, i.state.shown(language()), crate::tools::clip(i.task, 200), crate::tools::clip(i.last_note, 240)))
         .collect::<Vec<_>>().join("\n")
 }
@@ -626,11 +670,52 @@ pub fn running() -> usize {
     RUNNING.load(Ordering::Relaxed)
 }
 
+pub fn waiting() -> usize { WAITING.load(Ordering::Relaxed) }
+
+fn valid_question(text: &str) -> bool {
+    !text.is_empty() && crate::confirm::safe_text(text) && report::safe_line(text, 200) == text
+}
+
+/// Une question ne crée ni bilan final ni alerte. La transition est durable
+/// avant de rendre le créneau disponible. Même ordre de verrous que agent_send.
+fn pause(sub: &Sub, question: Question) -> Result<bool> {
+    let mut state = sub.state.lock().expect("état");
+    ensure!(*state == State::Running && !sub.cancel.load(Ordering::Acquire), "mission stopped");
+    if !sub.inbox.lock().expect("messages").is_empty() { return Ok(false); }
+    let next = State::Waiting(question.clone());
+    record_at(sub, json!({"kind":"state", "state":next.label(), "run":question.run, "question":question}), &dir(), keep())?;
+    state.transition(next, &RUNNING);
+    Ok(true)
+}
+
+pub(crate) fn questions() -> Vec<Question> {
+    let Some(m) = MANAGER.get() else { return Vec::new() };
+    let mut list: Vec<_> = m.subs.lock().expect("sous-agents").iter().filter_map(|s| {
+        if !visible(s) { return None; }
+        match &*s.state.lock().expect("état") { State::Waiting(q) => Some(q.clone()), _ => None }
+    }).collect();
+    list.sort_by_key(|q| q.run);
+    list
+}
+
+/// Seule la voie utilisateur peut transmettre une réponse. Ni agent_send
+/// ni un identifiant de mission seul ne peuvent acquitter une question.
+pub(crate) fn answer(q: &Question, text: &str, registry: Arc<Registry>) -> Result<()> {
+    ensure!(manager()?.confirm.available(), tr("Session indisponible.", "Session unavailable."));
+    let text = text.trim();
+    ensure!(!text.is_empty() && text.chars().count() <= 1000 && crate::confirm::safe_text(text),
+        tr("Réponse vide, trop longue ou sensible. Reformulez sans secret.", "Empty, long or sensitive answer. Rephrase without secrets."));
+    let sub = find(&q.id)?;
+    let message = crate::tr_fmt!("Décision de l’utilisateur, sans autorisation supplémentaire. Question : {} Réponse : {text}",
+        "User decision, no additional permission. Question: {} Answer: {text}", q.text);
+    start(&sub, message, registry, false, Instruction { text: sub.task.clone(), effect:q.effect, answer:Some(q.clone()) })
+}
+
 /// Annule la mission et son appel au modèle, sans annuler les effets déjà produits.
 pub fn stop(id: &str) -> Result<String> {
     let sub = find(id)?;
     let mut state = sub.state.lock().expect("état");
-    if *state != State::Running {
+    if !matches!(*state, State::Running | State::Waiting(_)) {
         return Ok(crate::tr_fmt!("{} était déjà {}", "{} was already {}", sub.id, state.shown(language())));
     }
     interrupt(&sub, &mut state, State::Stopped);
@@ -659,9 +744,9 @@ pub(crate) fn permissions_changed() {
 // ------------------------------------------------- outils de l'agent principal
 
 pub fn schemas() -> Vec<Value> {
-    let reply_only = json!({"type":"boolean", "description":tr(
-        "Vrai uniquement si le livrable est une réponse textuelle sans aucune action ni outil. Jamais pour confirmer une opération.",
-        "True only for a text-only answer with no action or tools. Never for confirmation of an operation.")});
+    let effect = json!({"type":"boolean", "description":tr(
+        "Vrai si l’objectif exige un changement externe, faux si le résultat fourni suffit. Ne déduis pas cela des outils choisis.",
+        "True if the goal requires an external change, false if the delivered result suffices. Independent of tool selection.")});
     let id = json!({ "type": "string", "description": tr("Identifiant du sous-agent, par exemple s1.", "Sub-agent identifier, for example s1.") });
     vec![
         schema(
@@ -669,9 +754,9 @@ pub fn schemas() -> Vec<Value> {
             tr("Lance un sous-agent en tâche de fond et renvoie son identifiant tout de suite. À utiliser pour le développement et toute tâche longue. Le sous-agent reçoit la demande courante, pas le reste de la conversation. Précise objectif, dossier vérifié, contraintes et critère de réussite. Pour une suite ou une correction préfère agent_send. Il a les mêmes outils et autorisations, dont shell (PowerShell, Python si installé) et MCP, sauf le contrôle du PC. effort = profondeur de raisonnement (low, medium, high) ; vide = le réglage par défaut.",
                 "Starts a background sub-agent and returns its identifier at once. Use it for development and any long task. The sub-agent gets the current request, not the rest of the conversation. Give the goal, the verified folder, the constraints and the success criterion. For a follow-up or a fix prefer agent_send. It has the same tools and permissions, including shell (PowerShell, Python if installed) and MCP, except computer use. effort = reasoning depth (low, medium, high); empty = the default setting."),
             json!({ "type": "object", "properties": {
-                "task": { "type": "string" }, "reply_only": reply_only,
+                "task": { "type": "string" }, "external_effect": effect,
                 "effort": { "type": "string", "enum": ["low", "medium", "high"] }
-            }, "required": ["task"] }),
+            }, "required": ["task", "external_effect"] }),
         ),
         schema("agent_list", tr("Liste les sous-agents : état, durée, dernière note d'avancement.", "Lists the sub-agents: state, duration, latest progress note."), json!({ "type": "object", "properties": {} })),
         schema(
@@ -688,7 +773,7 @@ pub fn schemas() -> Vec<Value> {
             "agent_send",
             tr("Envoie une consigne à un sous-agent. En cours : il la lit avant sa prochaine étape. Terminé, arrêté, bloqué, en échec ou interrompu : il reprend son travail là où il en était, avec cette consigne (par exemple « continue » ou une demande de suite).",
                 "Sends an instruction to a sub-agent. Running: it reads it before its next step. Done, stopped, blocked, failed or interrupted: it resumes its work where it stopped, with this instruction (for example \"continue\" or a follow-up request)."),
-            json!({ "type": "object", "properties": { "id": id, "reply_only": reply_only, "message": { "type": "string" } }, "required": ["id", "message"] }),
+            json!({ "type": "object", "properties": { "id": id, "external_effect": effect, "message": { "type": "string" } }, "required": ["id", "message", "external_effect"] }),
         ),
         schema("agent_stop", tr("Arrête un sous-agent en cours.", "Stops a running sub-agent."), json!({ "type": "object", "properties": { "id": id }, "required": ["id"] })),
     ]
@@ -806,7 +891,7 @@ pub(crate) fn finish_and_verify(id: &str, registry: Arc<Registry>) -> Result<Str
     let sub = find(&id)?;
     let message = tr("Termine et vérifie la mission initiale. Vérifie d’abord les résultats déjà obtenus sans répéter d’action. Si une preuve manque, indique le blocage et qui doit décider.",
         "Finish and verify the original mission. Check previous results first without repeating actions. If evidence is missing, report the blocker and who needs to decide.");
-    resume(sub, Instruction { text: message.into(), reply_only: false }, registry)
+    resume(sub, Instruction::new(message, &Value::Null), registry)
 }
 
 fn main_message(message: &str) -> String {
@@ -822,10 +907,12 @@ fn start(sub: &Arc<Sub>, message: String, registry: Arc<Registry>, new: bool, in
     let client = llm::Client::for_provider(&cfg, provider, &sub.effort)?;
     let mut subs = m.subs.lock().expect("sous-agents");
     let mut state = sub.state.lock().expect("état");
+    ensure!(instruction.accepts(&state), tr("Cette mission attend sa propre réponse. Relisez les questions.",
+        "A matching answer is required. Read the questions again."));
     let limit = cfg.subagents.max_parallel as usize;
     ensure!(running() < limit, crate::tr_fmt!("Déjà {limit} missions en cours.", "Already running {limit} missions."));
     ensure!(*state != State::Running && !sub.task_alive(), tr("Mission déjà en cours.", "Mission already running."));
-    let (mut messages, checks) = if new {
+    let (mut messages, mut checks) = if new {
         record_at(sub, json!({"kind":"meta", "id":sub.id, "task":sub.task, "effort":sub.effort}), &dir(), keep())?;
         (Vec::new(), recovery::Checks::default())
     } else {
@@ -834,15 +921,26 @@ fn start(sub: &Arc<Sub>, message: String, registry: Arc<Registry>, new: bool, in
         ensure!(subs.iter().any(|s| Arc::ptr_eq(s, sub)) && sub.can_resume(), missing);
         let text = if saved(sub) { journal(&sub.id).context(missing)? }
                    else { sub.memo.lock().expect("suivi").join("\n") };
-        ensure!(load(&text).is_some_and(|s| s.id == sub.id), missing);
+        ensure!(load(&text).is_some_and(|s| s.id == sub.id && (instruction.answer.is_none()
+            || instruction.accepts(&s.state.lock().expect("état")))), missing);
         let history = stored_messages(&text);
         ensure!(history.first().is_some_and(|m| m["role"] == "user"), missing);
         (history, recovery::Checks::restore(&text, &registry).context(missing)?)
     };
+    checks.objective(instruction.effect, instruction.answer.as_ref().is_some_and(|q| q.observed));
     let run = chrono::Utc::now().timestamp_micros();
     messages.push(json!({"role":"user", "content":message}));
-    record_at(sub, json!({"kind":"message", "message":messages.last()}), &dir(), keep())?;
-    record_at(sub, json!({"kind":"state", "state":State::Running.label(), "run":run, "checked":true}), &dir(), keep())?;
+    if let Some(q) = &instruction.answer {
+        // Une seule ligne pour accepter la réponse et quitter l’attente :
+        // impossible de la réinjecter seule si le changement d’état échoue.
+        ensure!(m.confirm.available() && !m.confirm.is_pending(),
+            tr("Réponse suspendue : session ou confirmation en cours.", "Answer paused: session or confirmation unavailable."));
+        record_at(sub, json!({"kind":"state", "state":State::Running.label(), "run":run, "checked":true,
+            "answer_to":q.run, "message":messages.last()}), &dir(), keep())?;
+    } else {
+        record_at(sub, json!({"kind":"message", "message":messages.last()}), &dir(), keep())?;
+        record_at(sub, json!({"kind":"state", "state":State::Running.label(), "run":run, "checked":true}), &dir(), keep())?;
+    }
     m.lat.event("subagent_start", json!({}));
     sub.cancel.store(false, Ordering::Release);
     *sub.outcome.lock().expect("bilan") = None;
@@ -852,11 +950,12 @@ fn start(sub: &Arc<Sub>, message: String, registry: Arc<Registry>, new: bool, in
     let running_sub = sub.clone();
     let handle = tokio::spawn(async move {
         use futures::FutureExt;
-        let mut checks = checks;
-        let job = work(&running_sub, client, registry, messages, new, instruction, &mut checks);
+        let job = work(&running_sub, client, registry, messages, new, instruction, &mut checks, run);
         let outcome = std::panic::AssertUnwindSafe(job).catch_unwind().await
             .unwrap_or_else(|_| Err(anyhow::anyhow!(tr("Erreur interne de la mission.", "Internal mission error."))));
-        finish(&running_sub, run, outcome, checks.gap());
+        if !matches!(*running_sub.state.lock().expect("état"), State::Waiting(_)) {
+            finish(&running_sub, run, outcome, checks.gap());
+        }
     });
     *sub.abort.lock().expect("tâche") = Some(handle.abort_handle());
     Ok(())
@@ -1069,17 +1168,14 @@ impl Supervisor {
 
 /// Boucle modèle ↔ outils d'un sous-agent. `history` = ses messages sans le
 /// message système. Renvoie son compte rendu final.
-async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: Vec<Value>, new: bool, mut instruction: Instruction, checks: &mut recovery::Checks) -> Result<String> {
+async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: Vec<Value>, new: bool, mut instruction: Instruction, checks: &mut recovery::Checks, run: i64) -> Result<String> {
     let m = manager()?;
     let cfg = crate::config::get();
     let tools = tools_for_sub(&registry);
     let mut supervisor = Supervisor::default();
     let mut repaired = false;
     let ctx = Ctx::background(sub.cancel.clone(), m.confirm.clone());
-    let evidence = if instruction.reply_only {
-        tr("Réponse seule : le texte demandé est le livrable. Mets-le dans headline du JSON, sans préambule ni outil.",
-           "Reply only: the requested text is the deliverable. Put it in the JSON headline without preamble or tools.").into()
-    } else if new { String::new() } else {
+    let evidence = if new || !instruction.effect { String::new() } else {
         let (same, changed, unknown) = checks.local_check(registry.clone(), sub.cancel.clone()).await;
         crate::tr_fmt!("Reprise : empreintes locales, {same} fichiers inchangés déjà vérifiés, {changed} modifiés, {unknown} non vérifiés. Ne relis pas les fichiers inchangés pour preuve. Contrôle les écarts et les dossiers des déplacements/suppressions. Poursuis les actions indépendantes sans répéter une action incertaine.",
             "Resume: local hashes, {same} unchanged files already verified, {changed} changed, {unknown} unchecked. Do not reread unchanged files for evidence. Check discrepancies and folders of moves/deletions. Continue independent work without repeating uncertain actions.")
@@ -1104,7 +1200,7 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
         for update in std::mem::take(&mut *sub.inbox.lock().expect("messages")) {
             push(&mut messages, json!({ "role": "user", "content": main_message(&update.text) }));
             instruction = update;
-            checks.next_request();
+            checks.objective(instruction.effect, false);
             repaired = false;
         }
         let size = prompt_tokens.max(llm::estimate(&messages));
@@ -1118,7 +1214,7 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
             compact(sub, &client, &mut messages).await?;
             settling = true;
         }
-        let offered: &[Value] = if instruction.reply_only || repaired { &[] } else { &tools };
+        let offered: &[Value] = if repaired { &[] } else { &tools };
         let reply = client.background(&messages, offered).await?;
         prompt_tokens = reply.prompt_tokens.unwrap_or(0);
         if reply.calls.is_empty() {
@@ -1127,13 +1223,24 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
             if !sub.inbox.lock().expect("messages").is_empty() {
                 continue;
             }
-            if instruction.reply_only {
-                if let Some(answer) = checks.check_reply(&instruction.text, &reply.content) {
-                    return Ok(json!({"status":"done", "requires":"none", "headline":answer, "notification":"direct"}).to_string());
+            if let Some(text) = report::question(&reply.content) {
+                if checks.gap() == Some(recovery::Gap::Pending) {
+                    let (cause, next) = recovery::Gap::Pending.details();
+                    return Ok(json!({"status":"blocked","requires":"user","blocker":cause,"next_action":next}).to_string());
                 }
+                if !valid_question(&text) && !repaired {
+                    repaired = true;
+                    messages.push(json!({"role":"user","content":tr("Reformule la question en 200 caractères, sans donnée sensible.",
+                        "Rephrase the question in 200 characters without sensitive data.")}));
+                    continue;
+                }
+                ensure!(valid_question(&text), tr("Question non communicable.", "Question cannot be shared."));
+                let q = Question { id:sub.id.clone(), run, text, effect:instruction.effect, observed:checks.observed };
+                if pause(sub, q)? { return Ok(String::new()); }
+                continue;
             }
             let (state, _, brief) = report::decode(Ok(reply.content.clone()), &instruction.text);
-            if !repaired && !instruction.reply_only && brief.requires == report::Requires::MainAgent
+            if !repaired && brief.requires == report::Requires::MainAgent
                 && state != State::Failed && checks.gap() != Some(recovery::Gap::Pending) {
                 if let Some(advice) = supervisor.ask(&instruction.text, &brief.spoken()).await {
                     push(&mut messages, json!({"role":"user", "content":main_message(&advice)}));
@@ -1141,16 +1248,11 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
                 }
             }
             if !repaired && state == State::Done && brief.requires == report::Requires::None
-                && matches!(checks.gap(), Some(recovery::Gap::Missing | recovery::Gap::Reply)) {
+                && checks.gap() == Some(recovery::Gap::Missing) {
                 // Une seule correction du bilan, sans outil et sans rejouer l’action.
                 repaired = true;
-                let prompt = if instruction.reply_only {
-                    tr("Réponse seule dans headline du bilan JSON, requires=none. Respecte le texte demandé.",
-                       "Put only the requested reply in headline of the JSON report, requires=none. Respect the requested wording.")
-                } else {
-                    tr("Aucun reçu d’action. Ne recommence rien. Indique dans un bilan JSON blocked l’étape manquante, sa cause et la suite concrète.",
-                       "No action receipt. Do not retry. State the missing step, its cause and next action in a blocked JSON report.")
-                };
+                let prompt = tr("Ne répète aucune opération. Aucun reçu ne confirme l’effet attendu. Précise l'étape manquante, sa cause et la suite.",
+                    "Do not repeat any operation. No receipt confirms the expected effect. Identify the missing step, its cause and next action.");
                 messages.push(json!({"role":"user", "content":prompt}));
                 continue;
             }
@@ -1248,6 +1350,39 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_is_resumable_only_with_the_matching_decision() {
+        let question = Question { id:"s1".into(), run:7, text:"Quel format préférez-vous ?".into(), effect:true, observed:false };
+        let pending = State::Waiting(question.clone());
+        let lines = [json!({"kind":"meta","id":"s1","task":"test"}),
+            json!({"kind":"message","message":{"role":"user","content":"Objectif"}}),
+            json!({"kind":"state","state":pending.label(),"run":7,"question":question})];
+        let history = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let restored = load(&history).unwrap();
+        assert_eq!(*restored.state.lock().unwrap(), pending);
+        assert!(!restored.busy());
+        assert!(restored.outcome.lock().unwrap().is_none());
+        assert_eq!(stored_messages(&history).len(), 1);
+        let response = json!({"kind":"state","state":"en cours","run":8,"checked":true,
+            "answer_to":7,"message":{"role":"user","content":"CSV"}});
+        let resumed = format!("{history}\n{response}");
+        assert_eq!(stored_messages(&resumed).len(), 2);
+        assert_eq!(stored_messages(&resumed)[1]["content"], "CSV");
+        assert_eq!(*load(&resumed).unwrap().state.lock().unwrap(), State::Interrupted);
+        let mut answer = Instruction::new("CSV", &Value::Null);
+        assert!(!answer.accepts(&pending));
+        answer.answer = Some(question.clone());
+        assert!(answer.accepts(&pending));
+        assert!(!answer.accepts(&State::Stopped) && !answer.accepts(&State::Running));
+        answer.answer.as_mut().unwrap().run += 1;
+        assert!(!answer.accepts(&pending));
+        assert!(valid_question(&question.text));
+        assert!(!valid_question("private password=albert-fictif-12345"));
+        assert!(!valid_question(&"a".repeat(201)));
+        assert!(report::question(r#"{"status":"blocked","question":"Test?"}"#).is_none());
+        assert_eq!(report::question(r#"{"status":"waiting","question":"Which format?"}"#).as_deref(), Some("Which format?"));
+    }
 
     #[test]
     fn verified_user_handoff_announces_why_and_what_next() {
