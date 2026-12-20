@@ -194,10 +194,16 @@ pub fn setting_row(title: &'static str, about: &'static str, control: impl IntoE
         .child(div().flex_none().child(control))
 }
 
+/// Conteneur commun des listes de choix, y compris les rangées avec action secondaire.
+pub fn choices() -> Div {
+    div().min_w(px(0.)).flex().flex_col().gap(px(2.))
+}
+
 /// Ligne de liste de 38 px ; sélection = fond accent, texte accent.
 pub fn list_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
     control(id)
         .flex_none()
+        .min_w(px(0.)).overflow_hidden()
         .h(px(ROW_H))
         .px(px(10.))
         .flex()

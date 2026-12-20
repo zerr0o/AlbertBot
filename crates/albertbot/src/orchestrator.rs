@@ -674,7 +674,7 @@ impl Orchestrator {
         let reading = Arc::new(Mutex::new(None));
         let receipt = reading.clone();
         let focus = self.question.take();
-        let (replied, reply) = tokio::sync::oneshot::channel();
+        let (mut replied, reply) = tokio::sync::oneshot::channel();
         let voice_request = matches!(input, Input::HandsFree(..) | Input::Speech(..));
         let reply = (voice_request && !self.free_paused && hands_free::enabled(&config::get())).then_some(reply);
         let check_intent = input.needs_voice_filter();
@@ -768,7 +768,18 @@ impl Orchestrator {
                 return;
             }
             if agent.look(&text, look, desktop, turn_cancel.clone()).await { return; }
-            if let Some(outcome) = agent.turn_from(text, turn_cancel, check_intent, &mut dialogue).await {
+            if let Some(outcome) = agent.turn_from(text, turn_cancel.clone(), check_intent, &mut dialogue).await {
+                // Pendant la synthèse, seulement si le tour peut encore relancer l'écoute.
+                // Fermer le récepteur (appui, dictée, confirmation) annule aussi la requête.
+                if replied.is_closed() || turn_cancel.load(Ordering::Acquire) { return; }
+                if outcome == TurnReply::Spoken && config::get().decision.filter_follow_up {
+                    if !hands_free::enabled(&config::get()) || !hud::session_unlocked() || !hud::visible() { return; }
+                    tokio::select! {
+                        biased;
+                        _ = replied.closed() => return,
+                        keep = agent.keep_listening(&dialogue, &turn_cancel) => if !keep { return; },
+                    }
+                }
                 let _ = replied.send((outcome, dialogue));
             }
         });

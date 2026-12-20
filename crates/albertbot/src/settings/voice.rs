@@ -277,10 +277,7 @@ fn render_local(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )
         })
         .child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
+        ui::choices()
             .when(voices.is_empty(), |d| {
                 d.child(
                     div().flex().items_center().gap(px(12.)).child(ui::status(AMBER, tr("Aucune voix installée", "No voice installed"))).child(

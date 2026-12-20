@@ -243,12 +243,9 @@ fn state_color(s: &Settings, name: &str) -> u32 {
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
-    let list = div()
+    let list = ui::choices()
         .when(!s.compact, |d| d.w(px(208.)))
         .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
         .children(s.cfg.mcp.iter().map(|(name, m)| {
             let n = name.clone();
             ui::list_row(SharedString::from(format!("s-{name}")), *name == s.servers.selected)
@@ -450,12 +447,12 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     "Each exposed tool makes the prompt longer and slows the first response.",
                 )))
                 .child(ui::help(summary))
-                .child(div().flex().flex_col().gap(px(2.)).children(tools.into_iter().map(|(name, description)| {
+                .child(ui::choices().children(tools.into_iter().map(|(name, description)| {
                     let checked = m.tools.contains(&name);
                     let tool = name.clone();
                     ui::list_row(SharedString::from(format!("t-{name}")), false)
                         .child(ui::checkbox(checked))
-                        .child(ui::mono(name).flex_none().text_color(c(TEXT)))
+                        .child(ui::mono(name).min_w(px(0.)).max_w(px(220.)).truncate().text_color(c(TEXT)))
                         .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(TEXT_META)).child(description))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(m) = current(this) {

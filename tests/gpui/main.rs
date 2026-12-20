@@ -28,6 +28,7 @@ use ui::{c, Kind};
 // Les coordonnées viennent du préaffichage : jamais de clic à une position codée en dur.
 thread_local! {
     static LANGUAGE: Cell<Language> = Cell::new(Language::Fr);
+    static SWITCHES: RefCell<BTreeMap<&'static str, Bounds<Pixels>>> = RefCell::new(BTreeMap::new());
     static FIELD: Cell<Option<EntityId>> = Cell::new(None);
     static INPUTS: RefCell<BTreeMap<EntityId, Bounds<Pixels>>> = RefCell::new(BTreeMap::new());
     static ROWS: RefCell<Vec<Bounds<Pixels>>> = RefCell::new(Vec::new());
@@ -67,6 +68,7 @@ mod decision {
     use serde_json::Value;
     include!("decision_api.rs");
 }
+mod choices;
 mod decision_picker;
 mod secrets {
     pub fn api_key(name: &str, _: &str) -> Option<String> { (name == "router").then(|| "mock".to_string()) }
@@ -92,6 +94,7 @@ mod claude {
 
 pub struct Settings {
     tools: pages::Tools,
+    decisions: decision_picker::Decisions,
     voice: install::Preview, model: model::Model, note: String, cfg: Config, compact: bool, external: bool, changed: bool,
     path: std::path::PathBuf, page: Page, nav_scroll: ScrollHandle,
     focus: FocusHandle, page_focus: FocusHandle, page_scroll: ScrollHandle,
@@ -110,7 +113,9 @@ mod model {
 
     pub fn name(model: &Model) -> &Entity<InputState> { &model.name }
     pub fn url(model: &Model) -> &Entity<InputState> { &model.url }
+    pub fn model_id(model: &Model, cx: &App) -> String { model.model.read(cx).value().to_string() }
     pub fn simulate(s: &mut Settings, lookup: Lookup) {
+        s.model.picker.open = true;
         s.model.key_stored = true;
         s.model.models = lookup;
     }
@@ -132,12 +137,12 @@ mod model {
             assert!(super::painted(scene, b, text), "missing, clipped or overlapping glyphs: {name} field {i}, bounds {b:?}");
         }
         if matches!(&m.models, Lookup::Done(ids) if !ids.is_empty()) {
-            let b = crate::INPUTS.with(|i| i.borrow()[&m.search.entity_id()]);
+            let b = crate::INPUTS.with(|i| i.borrow()[&m.picker.search.entity_id()]);
             assert!(close(b.left(), column.left()) && close(b.right(), column.right()));
-            assert!(super::painted(scene, b, hints()[4]), "missing search field: {b:?}");
-            let bounds = m.results_scroll.bounds();
+            assert!(super::painted(scene, b, tr("Rechercher un modèle", "Search models")), "missing search field: {b:?}");
+            let bounds = m.picker.scroll.bounds();
             let mut glyphs: Vec<_> = scene.iter().filter(|(x, y, _)| bounds.contains(&point(px(*x), px(*y)))).collect();
-            glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            glyphs.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
             let row: String = glyphs.iter().map(|g| g.2).collect();
             assert!(row.contains("Test Model 4.5") && row.contains("test-model"), "missing model version or id: {row:?}");
         }
@@ -188,6 +193,7 @@ fn wrapped(scene: &[(f32, f32, char)], bounds: Bounds<Pixels>, text: &str) {
 
 fn begin_frame() {
     let _ = Window::take_test_frames();
+    SWITCHES.with(|r| r.borrow_mut().clear());
     INPUTS.with(|i| i.borrow_mut().clear());
     WORDS.with(|w| w.borrow_mut().clear());
     COLUMN.set(None);
@@ -325,44 +331,109 @@ fn keyboard(cx: &mut VisualTestContext, view: &Entity<Settings>) {
     assert!(cx.update(|w, _| menu.is_focused(w)), "F6 did not return to the menu");
 }
 
-fn voice_filter(cx: &mut VisualTestContext, view: &Entity<Settings>) {
-    let width = 1120.;
-    cx.simulate_resize(size(px(width), px(770.)));
+fn check_pickers(cx: &mut VisualTestContext, view: &Entity<Settings>) {
+    let width = 760.;
+    cx.simulate_resize(size(px(width), px(660.)));
+    let target = format!("org/{}42", "large-model-".repeat(10));
     view.update_in(cx, |v, w, cx| {
         v.page = Page::Model;
         v.external = false;
         v.save_error = None;
         v.load_error = None;
+        model::select(v, Some("chatgpt".into()), w, cx);
+        let mut ids: Vec<_> = (0..35).map(|i| claude::ModelInfo { id: format!("org/demo-{i}"), label: format!("Demo {i}") }).collect();
+        ids.push(claude::ModelInfo { id: target.clone(), label: "Special 42".into() });
+        model::simulate(v, model::Lookup::Done(ids));
+        cx.notify();
+    });
+    observe(cx, view);
+    view.update_in(cx, |v, _, cx| {
+        let scroll = &v.model.picker.scroll;
+        let page = &v.page_scroll;
+        page.set_offset(page.offset() + point(px(0.), page.bounds().top() + px(80.) - scroll.bounds().top()));
+        scroll.set_offset(point(px(0.), px(-600.)));
+        cx.notify();
+    });
+    observe(cx, view);
+    view.update_in(cx, |v, w, cx| {
+        assert!(v.model.picker.scroll.offset().y < px(0.));
+        set(&v.model.picker.search, "SPECIAL", w, cx);
+    });
+    let (scene, words) = observe(cx, view);
+    let row = find(&scene, &words, "Special 42", width, None);
+    let id = words.iter().find(|(t, _)| t == &target).expect("long identifier").1;
+    wrapped(&scene, id, &target);
+    let bounds = cx.update(|_, cx| view.read(cx).model.picker.scroll.bounds());
+    assert!(id.left() >= bounds.left() && id.right() <= bounds.right() - px(16.) && id.bottom() <= bounds.bottom());
+    assert!(bounds.contains(&row.center()) && bounds.contains(&id.center()) && row.bottom() <= id.top() + px(1.));
+    click(cx, point(bounds.right() - px(26.), id.center().y));
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.cfg.providers["chatgpt"].model, target);
+        assert_eq!(model::model_id(&s.model, cx), target);
+        assert!(!s.model.picker.open && s.model.picker.search.read(cx).value().is_empty());
+    });
+    view.update_in(cx, |v, _, cx| {
+        v.page = Page::Decisions;
+        v.page_scroll.set_offset(Point::default());
         for name in ["router", "no-key"] {
             v.cfg.providers.insert(name.into(), Provider { base_url: config::OPENROUTER.into(), ..Default::default() });
         }
-        model::select(v, Some("chatgpt".into()), w, cx);
-        v.model.picker.models = Some(vec![
+        v.decisions.models = Some(vec![
             decision::Model { id: config::DEFAULT_DECISION.into(), pricing: serde_json::json!({"prompt":"0","completion":"0"}) },
             decision::Model { id: "sample/vision".into(), pricing: serde_json::json!({"prompt":"0.000000021","completion":"0.000001"}) },
         ]);
+        v.decisions.picker.open = true;
+        cx.notify();
+    });
+    for (name, expected) in [("no-key", ""), ("router", "router")] {
+        let (scene, words) = observe(cx, view);
+        click(cx, find(&scene, &words, name, width, None).center());
+        cx.update(|_, cx| assert_eq!(view.read(cx).cfg.decision.provider, expected));
+    }
+    view.update_in(cx, |v, _, cx| {
+        let page = &v.page_scroll;
+        page.set_offset(point(px(0.), page.bounds().top() + px(80.) - v.decisions.picker.scroll.bounds().top()));
+        cx.notify();
+    });
+    let (scene, words) = observe(cx, view);
+    find(&scene, &words, tr("Gratuit", "Free"), width, None);
+    find(&scene, &words, tr("Entrée 0.021 · sortie 1", "Input 0.021 · output 1"), width, None);
+    view.update_in(cx, |v, w, cx| set(&v.decisions.picker.search, "Vision", w, cx));
+    let (scene, words) = observe(cx, view);
+    click(cx, find(&scene, &words, "sample/vision", width, None).center());
+    cx.update(|_, cx| {
+        let s = view.read(cx);
+        assert_eq!(s.cfg.decision.model, "sample/vision");
+        assert!(!s.decisions.picker.open);
+        assert_eq!(s.cfg.providers["chatgpt"].model, target);
+    });
+    view.update_in(cx, |v, _, cx| {
         v.page_scroll.set_offset(point(px(0.), px(-10000.)));
         cx.notify();
     });
-    let off = tr("Désactivé", "Off");
-    let (scene, words) = observe(cx, view);
-    let row = find(&scene, &words, off, width, None);
-    find(&scene, &words, tr("Gratuit", "Free"), width, None);
-    find(&scene, &words, tr("Entrée 0.021 · sortie 1", "Input 0.021 · output 1"), width, None);
-    for (name, expected) in [("no-key", ""), ("router", "router")] {
-        let (scene, words) = observe(cx, view);
-        click(cx, find(&scene, &words, name, width, Some(row)).center());
-        cx.update(|_, cx| assert_eq!(view.read(cx).cfg.decision.provider, expected));
+    let follow = tr("Décider de relancer l’écoute", "Decide whether to listen again");
+    let speech = tr("Filtrer les demandes vocales", "Filter voice requests");
+    for (switch, expected) in [(follow, (true,true)), (speech, (false,true)),
+        (follow, (false,false)), (speech, (true,false))] {
+        observe(cx, view);
+        let at = SWITCHES.with(|r| r.borrow()[switch].center());
+        assert!(cx.update(|_, cx| view.read(cx).page_scroll.bounds().contains(&at)));
+        click(cx, at);
+        cx.update(|_, cx| {
+            let d = &view.read(cx).cfg.decision;
+            assert_eq!((d.filter_speech, d.filter_follow_up), expected);
+        });
     }
-    for (label, expected) in [("sample/vision", "sample/vision"), (tr("Par défaut", "Default"), config::DEFAULT_DECISION)] {
+    view.update_in(cx, |v, _, cx| { v.page_scroll.set_offset(Point::default()); cx.notify(); });
+    for label in [tr("Par défaut", "Default"), tr("Désactivé", "Off")] {
         let (scene, words) = observe(cx, view);
         click(cx, find(&scene, &words, label, width, None).center());
-        cx.update(|_, cx| assert_eq!(view.read(cx).cfg.decision.model, expected));
     }
-    click(cx, row.center());
     cx.update(|_, cx| {
         let cfg = &view.read(cx).cfg;
         assert!(cfg.decision.provider.is_empty());
+        assert_eq!(cfg.decision.model, config::DEFAULT_DECISION);
         assert_eq!(cfg.brain.provider, "chatgpt");
     });
 }
@@ -416,6 +487,7 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
             cfg.brain.provider = "chatgpt".into();
             let mut s = Settings {
                 tools: pages::Tools::new(window, cx),
+                decisions: decision_picker::Decisions::new(window, cx),
                 voice: Default::default(), model: model::Model::new(window, cx), note: String::new(), cfg, compact: false,
                 path: "test.toml".into(), page: Page::Model, nav_scroll: ScrollHandle::new(),
                 focus: cx.focus_handle(), page_focus: cx.focus_handle(), page_scroll: ScrollHandle::new(),
@@ -495,7 +567,7 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
     keyboard(cx, &view);
     install::check(cx, &view);
     folder_scope(cx, &view);
-    voice_filter(cx, &view);
+    check_pickers(cx, &view);
     count
 }
 

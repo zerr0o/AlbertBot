@@ -6,6 +6,7 @@
 mod install;
 mod journal;
 mod keys;
+mod choices;
 mod decision_picker;
 mod model;
 mod notifications;
@@ -35,6 +36,7 @@ enum Page {
     Install,
     Transcription,
     Model,
+    Decisions,
     Subagents,
     Voice,
     Notifications,
@@ -47,10 +49,11 @@ enum Page {
     Updates,
 }
 
-const PAGES: [(Page, &str, &str); 13] = [
+const PAGES: [(Page, &str, &str); 14] = [
     (Page::Install, "Installation", "Installation"),
     (Page::Transcription, "Transcription", "Transcription"),
     (Page::Model, "Modèle", "Model"),
+    (Page::Decisions, "Décision", "Decision"),
     (Page::Subagents, "Sous-agent", "Subagent"),
     (Page::Voice, "Voix", "Voice"),
     (Page::Notifications, "Notifications", "Notifications"),
@@ -84,6 +87,7 @@ pub struct Settings {
     /// Moment du dernier « Appliquer ».
     applied_at: Option<std::time::Instant>,
     model: model::Model,
+    decisions: decision_picker::Decisions,
     subagents: subagents::Subagents,
     voice: voice::Voice,
     tools: pages::Tools,
@@ -249,6 +253,7 @@ impl Settings {
             external: false,
             applied_at: None,
             model: model::Model::new(window, cx),
+            decisions: decision_picker::Decisions::new(window, cx),
             subagents: subagents::Subagents::new(window, cx),
             voice: voice::Voice::new(window, cx),
             tools: pages::Tools::new(window, cx),
@@ -352,10 +357,11 @@ impl Settings {
             self.save_error = Some(e);
             return;
         }
-        if !self.cfg.decision.provider.is_empty() && crate::decision::key(&self.cfg, &self.cfg.decision.provider).is_none() {
+        if (self.cfg.decision.filter_speech || self.cfg.decision.filter_follow_up)
+            && !self.cfg.decision.provider.is_empty() && crate::decision::key(&self.cfg, &self.cfg.decision.provider).is_none() {
             self.note.clear();
-            self.save_error = Some(tr("Modèle : ajoutez une clé OpenRouter ou désactivez le filtre vocal.",
-                "Model: add an OpenRouter key or turn off the voice filter."));
+            self.save_error = Some(tr("Décision : ajoutez une clé OpenRouter ou désactivez les décisions.",
+                "Decision: add an OpenRouter key or turn off decisions."));
             return;
         }
         self.cfg.hud.remember_display(&self.behavior.monitors);
@@ -409,6 +415,7 @@ impl Settings {
     fn refresh_language(&self, window: &mut Window, cx: &mut App) {
         window.set_window_title(tr("AlbertBot · réglages", "AlbertBot · Settings"));
         model::placeholders(self, window, cx);
+        self.decisions.picker.translate(window, cx);
         servers::placeholders(self, window, cx);
         for (field, text) in [
             (&self.journal.inject, tr("Ouvre le bloc-notes", "Open Notepad")),
@@ -454,8 +461,8 @@ impl Settings {
                     .child(div().text_size(px(TEXT_META)).text_color(c(MUTED)).child(tr("Réglages", "Settings"))),
             )
             .child(ui::scroll("nav", &self.nav_scroll,
-                div().px(px(10.)).flex().flex_col().gap(px(2.)).children(PAGES.iter().map(|&(page, name, en)| {
-                    ui::list_row(name, self.page == page).child(tr(name, en)).on_click(cx.listener(move |this, _, window, cx| {
+                ui::choices().pl(px(10.)).pr(px(18.)).children(PAGES.iter().map(|&(page, name, en)| {
+                    ui::list_row(name, self.page == page).child(div().flex_1().truncate().child(tr(name, en))).on_click(cx.listener(move |this, _, window, cx| {
                         go(this, page, window);
                         cx.notify();
                     }))
@@ -532,6 +539,7 @@ impl Render for Settings {
             Page::Install => install::render(self, cx),
             Page::Transcription => transcription::render(self, cx),
             Page::Model => model::render(self, window, cx),
+            Page::Decisions => decision_picker::render(self, cx),
             Page::Subagents => subagents::render(self, cx),
             Page::Voice => voice::render(self, cx),
             Page::Notifications => notifications::render(self, cx),
@@ -760,7 +768,7 @@ mod tests {
         let (_, minimum) = window_geometry(display, None);
         let list = minimum.height - px(67. + 140.);
         assert!(list >= px(3. * ROW_H + 4.));
-        assert_eq!(PAGES.len(), 13);
+        assert_eq!(PAGES.len(), 14);
         assert!(list < px(PAGES.len() as f32 * ROW_H)); // défilement nécessaire
     }
     #[test]

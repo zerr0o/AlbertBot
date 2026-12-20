@@ -102,6 +102,7 @@ function Prepare-Form {
         let word: SharedString=word.into(); let name=word.to_string();
         div().on_children_prepainted(move |b,_,_| crate::WORDS.with(|w| w.borrow_mut().push((name.clone(), b[1]))))')
     $ui = Replace-One $ui '.child(word.into())' '.child(word)'
+    $ui = Replace-One $ui 'div().flex_none().child(control)' 'div().flex_none().on_children_prepainted(move |b,_,_| crate::SWITCHES.with(|r| { r.borrow_mut().insert(title, b[0]); })).child(control)'
     Save-Probe 'ui.rs' $ui
 
     $page = Read-Source (Join-Path $src 'settings/model.rs')
@@ -113,6 +114,7 @@ function Prepare-Form {
     $page = Replace-One $page '.items_end()' '.items_end().on_children_prepainted(|b,_,_|crate::COLUMN.set(Some(b[0].union(&b[1]))))'
     $page = Replace-One $page 'div().flex().gap(px(8.)).child(' 'div().flex().gap(px(8.)).on_children_prepainted(|b,_,_|crate::BUTTON.set(Some(b[1]))).child('
     Save-Probe 'provider.rs' $page
+    Save-Probe 'choices.rs' (Read-Source (Join-Path $src 'settings/choices.rs'))
     $profile = Read-Source (Join-Path $src 'config.rs')
     $decision = Slice $profile 'pub const OPENROUTER:' 'pub struct Hud {'
     Save-Probe 'decision_config.rs' ($decision.Substring(0, $decision.LastIndexOf('#[derive(')))
@@ -132,7 +134,7 @@ function Prepare-Form {
     $toolPage = Read-Source (Join-Path $src 'settings/pages.rs')
     Save-Probe 'tools_view.rs' ((Slice $toolPage 'use super::ui::' 'pub struct Behavior {') +
         (Slice $toolPage 'impl Tools {' 'impl Behavior {') + (Slice $toolPage 'fn add_dir(' 'pub fn render_behavior('))
-    $render = Replace-One $render (Slice $render 'let page = match self.page {' "        div()`n            .size_full()") 'let page = match self.page { Page::Tools => pages::render_tools(self, cx), Page::Install => install::render(self, cx), Page::Model => model::render(self, window, cx), _ => panic!("unexpected page") };'
+    $render = Replace-One $render (Slice $render 'let page = match self.page {' "        div()`n            .size_full()") 'let page = match self.page { Page::Tools => pages::render_tools(self, cx), Page::Install => install::render(self, cx), Page::Model => model::render(self, window, cx), Page::Decisions => decision_picker::render(self, cx), _ => panic!("unexpected page") };'
     # Vrais contrôles de navigation, observateurs du clavier et pied. Exclure les accès
     # au profil et le rafraîchissement périodique, qui masquerait une régression.
     $pages = Slice $s '#[derive(Clone, Copy, PartialEq)]' 'pub struct Settings {'

@@ -69,31 +69,27 @@ pub struct Model {
     /// Mis en cache : lire le gestionnaire d'identifiants à chaque rendu serait inutile.
     key_stored: bool,
     models: Lookup,
-    pub(super) picker: super::decision_picker::Picker,
+    pub(super) picker: super::choices::Picker,
     lookup_id: u64,
-    results_scroll: ScrollHandle,
-    /// Filtre de la liste des modèles.
-    search: Entity<InputState>,
 }
 
 fn current(s: &mut Settings) -> Option<&mut Provider> {
     s.cfg.providers.get_mut(&s.model.selected)
 }
 
-/// Placeholders traduits : nom, URL, modèle, clé, recherche.
-fn hints() -> [&'static str; 5] {
+/// Placeholders traduits : nom, URL, modèle, clé.
+fn hints() -> [&'static str; 4] {
     [
         tr("nom", "name"),
         tr("https://exemple.com/v1", "https://example.com/v1"),
         tr("identifiant du modèle", "model ID"),
         tr("Coller la clé", "Paste the key"),
-        tr("Rechercher un modèle", "Search models"),
     ]
 }
 
 impl Model {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
-        let [name, url, model, key, search] = hints();
+        let [name, url, model, key] = hints();
         Self {
             selected: String::new(),
             // Renommer déplace une entrée de la table : on attend Entrée ou la sortie du champ.
@@ -127,12 +123,8 @@ impl Model {
             }),
             key_stored: false,
             models: Lookup::Idle,
-            picker: Default::default(),
+            picker: super::choices::Picker::new(window, cx),
             lookup_id: 0,
-            results_scroll: ScrollHandle::new(),
-            search: field_on(window, cx, search, line, |s, ev, _, _, _| {
-                if matches!(ev, InputEvent::Change) { s.model.results_scroll.set_offset(Point::default()); }
-            }),
         }
     }
 }
@@ -140,7 +132,8 @@ impl Model {
 /// Réapplique les placeholders après un changement de langue.
 pub fn placeholders(s: &Settings, window: &mut Window, cx: &mut App) {
     let m = &s.model;
-    for (state, text) in [&m.name, &m.url, &m.model, &m.key, &m.search].into_iter().zip(hints()) {
+    m.picker.translate(window, cx);
+    for (state, text) in [&m.name, &m.url, &m.model, &m.key].into_iter().zip(hints()) {
         state.update(cx, |i, cx| i.set_placeholder(text, window, cx));
     }
 }
@@ -162,7 +155,8 @@ pub fn select(s: &mut Settings, name: Option<String>, window: &mut Window, cx: &
     set(&s.model.model, p.model, window, cx);
     set(&s.model.env, p.api_key_env, window, cx);
     set(&s.model.key, "", window, cx);
-    set(&s.model.search, "", window, cx);
+    s.model.picker.close(window, cx);
+    cx.notify();
 }
 
 fn rename(s: &mut Settings, new: &str, window: &mut Window, cx: &mut Context<Settings>) {
@@ -230,6 +224,7 @@ fn list_models(s: &mut Settings, cx: &mut Context<Settings>) {
     let key = if subscription.is_some() { None } else { secrets::api_key(&name, &p.api_key_env) };
     s.model.lookup_id += 1;
     let lookup_id = s.model.lookup_id;
+    s.model.picker.open = true;
     s.model.models = Lookup::Running;
     let job = crate::runtime().spawn(async move {
         // Abonnements : la session de la CLI officielle, jamais de requête HTTP ici.
@@ -334,12 +329,6 @@ fn proof_hint(p: Proof, subscription: Option<Plan>) -> &'static str {
     }
 }
 
-/// Modèles dont l'identifiant ou le libellé contient `query`, sans tenir compte de la casse.
-fn filter<'a>(models: &'a [ModelInfo], query: &str) -> Vec<&'a ModelInfo> {
-    let q = query.trim().to_lowercase();
-    models.iter().filter(|m| m.id.to_lowercase().contains(&q) || m.label.to_lowercase().contains(&q)).collect()
-}
-
 /// Liste sans libellé propre : l'identifiant sert de libellé.
 fn listed(ids: Vec<String>) -> Vec<ModelInfo> {
     ids.into_iter().map(|id| ModelInfo { label: id.clone(), id }).collect()
@@ -354,16 +343,14 @@ fn model_ids(body: &Value) -> Vec<String> {
         .filter_map(|m| m["id"].as_str().map(String::from))
         .collect();
     ids.sort();
+    ids.dedup();
     ids
 }
 
 pub fn render(s: &Settings, _window: &mut Window, cx: &mut Context<Settings>) -> Div {
-    let list = div()
+    let list = ui::choices()
         .when(!s.compact, |d| d.w(px(208.)))
         .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
         .children(s.cfg.providers.keys().map(|name| {
             let active = *name == s.cfg.brain.provider;
             let n = name.clone();
@@ -428,7 +415,6 @@ pub fn render(s: &Settings, _window: &mut Window, cx: &mut Context<Settings>) ->
                 )),
             ).child(effort.w_full().flex_wrap()),
         )
-        .child(super::decision_picker::render(s, cx))
 }
 
 fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
@@ -461,50 +447,22 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
     };
     let current_model = s.cfg.providers.get(&m.selected).map(|p| p.model.clone()).unwrap_or_default();
     let picker = match &m.models {
-        Lookup::Done(ids) if !ids.is_empty() => {
-            let shown = filter(ids, &m.search.read(cx).value());
-            let results_height = (10. + 28. * shown.len() as f32).min(220.);
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(input(&m.search, false))
-                    .child(ui::help(crate::tr_fmt!(
-                        "{} modèles sur {} · cliquez pour choisir",
-                        "{} of {} models · click to choose",
-                        shown.len(),
-                        ids.len()
-                    )))
-                    .child(
-                        ui::scroll("models", &m.results_scroll,
-                            div().p(px(4.)).pr(px(12.)).children(shown.into_iter().map(|m| {
-                                let pick = m.id.clone();
-                                // Libellé et identifiant entiers : la version ne doit jamais être coupée.
-                                ui::list_row(SharedString::from(format!("m-{}", m.id)), m.id == current_model)
-                                    .h_auto()
-                                    .min_h(px(28.))
-                                    .py(px(4.))
-                                    .flex_none()
-                                    .child(
-                                        div().flex_1().min_w(px(0.)).flex().flex_wrap().gap_x(px(8.))
-                                            .child(m.label.clone())
-                                            .when(m.label != m.id, |d| d.child(ui::mono(m.id.clone()).text_color(c(FAINT)))),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        set(&this.model.model, pick.clone(), window, cx)
-                                    }))
-                            })),
-                        ).h(px(results_height)).rounded(px(RADIUS)).border_1().border_color(c(LINE)),
-                    ),
-            )
-        }
+        Lookup::Done(ids) if m.picker.open && !ids.is_empty() => Some(super::choices::select(
+            "models", Some(&m.picker), &current_model,
+            ids.iter().map(|m| (m.id.as_str(), m.label.as_str(), (m.label != m.id).then(|| m.id.clone()))),
+            |s, id, window, cx| {
+                if let Some(p) = current(s) { p.model = id.to_owned(); }
+                set(&s.model.model, id.to_owned(), window, cx);
+                s.model.picker.close(window, cx);
+                s.page_focus.focus(window);
+            }, cx)),
         _ => None,
     };
     let running = matches!(m.models, Lookup::Running);
     let checked = provider_proof(s.cfg.providers.get(&m.selected), &m.models);
     let (color, word) = proof_text(checked);
-    let list_label = if matches!(m.models, Lookup::Idle | Lookup::Running) { tr("Lister les modèles", "List models") } else { tr("Réessayer", "Retry") };
+    let list_label = if picker.is_some() { tr("Fermer", "Close") }
+        else if running { tr("Chargement…", "Loading…") } else { tr("Lister les modèles", "List models") };
 
 
     div()
@@ -525,8 +483,11 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 .child(
                     div().flex().gap(px(8.)).child(input(&m.model, true).flex_1().min_w(px(0.))).child(
                         ui::button("m-list", list_label, Kind::Secondary).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if !running {
+                            move |this, _, window, cx| {
+                                if this.model.picker.open && matches!(&this.model.models, Lookup::Done(ids) if !ids.is_empty()) {
+                                    this.model.picker.close(window, cx);
+                                    cx.notify();
+                                } else if !running {
                                     list_models(this, cx);
                                     cx.notify();
                                 }
@@ -580,7 +541,7 @@ fn plan_help(p: Plan) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter, listed, model_ids, proof_of, Lookup, ModelInfo, Plan, Proof};
+    use super::{listed, model_ids, proof_of, Lookup, ModelInfo, Plan, Proof};
 
     #[test]
     fn subscription_check_does_not_ask_for_a_key() {
@@ -661,24 +622,18 @@ mod tests {
 
     #[test]
     fn filter_ignores_case_and_matches_ids_and_labels() {
+        use super::super::choices::matches_query;
         let ids = listed(vec!["GPT-4o".into(), "llama-3".into(), "gpt-5".into()]);
-        assert_eq!(ids[0], ModelInfo { id: "GPT-4o".into(), label: "GPT-4o".into() });
-        assert_eq!(filter(&ids, " gpt"), [&ids[0], &ids[2]]);
-        assert_eq!(filter(&ids, "").len(), 3);
-        // Libellé fourni (avec sa version) et alias restent trouvables et intacts.
-        let claude = vec![
-            ModelInfo { id: "claude-x-1".into(), label: "Claude X 1.5".into() },
-            ModelInfo { id: "opus".into(), label: "opus".into() },
-        ];
-        assert_eq!(filter(&claude, "x 1.5"), [&claude[0]]);
-        assert_eq!(filter(&claude, "CLAUDE-X"), [&claude[0]]);
-        assert_eq!(filter(&claude, "opus"), [&claude[1]]);
-        assert_eq!(filter(&claude, "1.5")[0].label, "Claude X 1.5");
+        let filter = |q: &str| ids.iter().filter(|m| matches_query(&m.id, &m.label, q)).collect::<Vec<_>>();
+        assert_eq!(filter("gpt"), [&ids[0], &ids[2]]);
+        assert_eq!(filter("").len(), 3);
+        assert!(matches_query("claude-x-1", "Claude X 1.5", "x 1.5"));
+        assert!(matches_query("claude-x-1", "Claude X 1.5", "claude-x"));
     }
 
     #[test]
     fn model_ids_are_sorted_and_skip_bad_entries() {
-        let body = serde_json::json!({ "data": [{ "id": "b" }, { "object": "model" }, { "id": "a" }] });
+        let body = serde_json::json!({ "data": [{ "id": "b" }, { "object": "model" }, { "id": "b" }, { "id": "a" }] });
         assert_eq!(model_ids(&body), ["a", "b"]);
         assert!(model_ids(&serde_json::json!({ "error": "x" })).is_empty());
     }

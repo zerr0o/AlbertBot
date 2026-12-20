@@ -195,6 +195,44 @@ async fn independent_files_share_one_call_and_one_result_in_order() {
 }
 
 #[tokio::test]
+async fn follow_up_is_independent_and_only_a_clear_closing_reply_suppresses_listening() {
+    bilingual(async |case| {
+        let mut agent = case.agent.clone();
+        let (mock, _) = llm::MockProvider::new().await;
+        agent.decision = Some(crate::decision::Client::simulated(&mock));
+        let cancel = AtomicBool::new(false);
+        let mut dialogue = Dialogue::default();
+        dialogue.add("old request", "old answer");
+        dialogue.add("private request", "Finished.");
+        assert!(agent.keep_listening(&dialogue, &cancel).await);
+        assert_eq!(case.events("listen_decision"), 0);
+        let mut cfg = (*crate::config::get()).clone();
+        cfg.decision.filter_follow_up = true;
+        cfg.decision.filter_speech = false;
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            for (status, body, expected) in [(200, r#"{"answers":{"check":{"type":"noul","noul":0.05}}}"#, false),
+                (200, r#"{"answers":{"check":{"type":"noul","noul":0.92}}}"#, true),
+                (200, r#"{"answers":{"check":{"type":"noul","noul":0.5}}}"#, true),
+                (200, "not-json", true), (503, "{}", true)] {
+                let (keep, request) = tokio::join!(agent.keep_listening(&dialogue, &cancel), mock.decision(status, body));
+                assert_eq!(keep, expected);
+                assert_eq!(request["state"], json!({"albert_reply":"Finished."}));
+                assert!(!request.to_string().contains("private request"));
+            }
+            let (out, _) = tokio::join!(agent.turn_from("Continue".into(), Arc::default(), true, &mut dialogue),
+                case.send(json!({"content":"Which one?"})));
+            assert_eq!(out, Some(TurnReply::Spoken));
+            assert_eq!(case.events("voice_decision"), 0);
+            assert!(!agent.keep_listening(&dialogue, &AtomicBool::new(true)).await);
+            dialogue.add("another request", "API key: example");
+            assert!(agent.keep_listening(&dialogue, &cancel).await);
+            assert_eq!(case.events("listen_decision"), 5);
+            assert!(!fs::read_to_string(agent.lat.path()).unwrap().contains("Finished."));
+        }).await;
+    }).await;
+}
+
+#[tokio::test]
 async fn decision_uses_only_recent_voice_pairs_and_separates_the_current_reply() {
     bilingual(async |case| {
         let mut agent = case.agent.clone();

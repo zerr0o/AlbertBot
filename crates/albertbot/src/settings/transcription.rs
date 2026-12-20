@@ -80,8 +80,8 @@ fn option_row(s: &Settings, cx: &mut Context<Settings>, (value, name, about): (&
                         .flex()
                         .items_center()
                         .gap(px(8.)).flex_wrap()
-                        .child(div().font_weight(FontWeight::MEDIUM).text_color(c(if can { TEXT } else { MUTED })).child(name))
-                        .when(!tag.is_empty(), |d| d.child(ui::mono(tag).text_color(c(MUTED)))),
+                        .child(div().min_w(px(0.)).font_weight(FontWeight::MEDIUM).text_color(c(if can { TEXT } else { MUTED })).child(name))
+                        .when(!tag.is_empty(), |d| d.child(ui::mono(tag).min_w(px(0.)).text_color(c(MUTED)))),
                 )
                 .child(ui::help(about))
                 .when_some(
@@ -123,7 +123,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             )
             .child(ui::status(color, word))
             .when(color == RED, |d| d.child(ui::help(crate::stt::load_error())))
-            .child(div().flex().flex_col().gap(px(2.)).children(transcriptions().iter().map(|&t| option_row(s, cx, t)))),
+            .child(ui::choices().children(transcriptions().iter().map(|&t| option_row(s, cx, t)))),
         )
 }
 

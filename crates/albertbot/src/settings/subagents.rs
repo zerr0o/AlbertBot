@@ -106,18 +106,10 @@ fn one_line(text: &str) -> String {
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
-    let names = std::iter::once(("", tr("Même que l'agent principal", "Same as main agent").to_string()))
-        .chain(s.cfg.providers.keys().map(|n| (n.as_str(), n.clone())));
-    let provider = ui::segmented(names.enumerate().map(|(i, (value, text))| {
-        let pick = value.to_string();
-        ui::segment(("sub-provider", i), text, s.cfg.subagents.provider == value).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.cfg.subagents.provider = pick.clone();
-                cx.notify();
-            },
-        ))
-    }))
-    .flex_wrap();
+    let names = std::iter::once(("", tr("Même que l'agent principal", "Same as main agent"), None))
+        .chain(s.cfg.providers.keys().map(|n| (n.as_str(), n.as_str(), None)));
+    let provider = super::choices::select("sub-provider", None, &s.cfg.subagents.provider, names,
+        |s, id, _, _| s.cfg.subagents.provider = id.to_owned(), cx);
     let (name, model) = chosen_model(&s.cfg);
     let model = match model {
         Some(m) => ui::mono(m.to_string()).text_color(c(MUTED)),

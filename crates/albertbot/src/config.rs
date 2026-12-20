@@ -214,10 +214,15 @@ pub struct Decision {
     /// Vide : désactivé. Jamais de bascule implicite vers une autre clé.
     pub provider: String,
     pub model: String,
+    /// Le choix d’un compte activait déjà le filtre de parole en bêta 24.
+    pub filter_speech: bool,
+    pub filter_follow_up: bool,
 }
 
 impl Default for Decision {
-    fn default() -> Self { Self { provider: String::new(), model: DEFAULT_DECISION.into() } }
+    fn default() -> Self {
+        Self { provider: String::new(), model: DEFAULT_DECISION.into(), filter_speech: true, filter_follow_up: false }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -786,6 +791,13 @@ mod tests {
     fn decision_is_opt_in_protected_and_independent_of_chat_and_missions() {
         let old = Config::parse("").unwrap();
         assert_eq!(old.decision, Decision::default());
+        let legacy = Config::parse("[decision]\nprovider = 'router'").unwrap();
+        assert!(legacy.decision.filter_speech && !legacy.decision.filter_follow_up);
+        let mut next = legacy.clone();
+        next.decision.filter_speech = false;
+        next.decision.filter_follow_up = true;
+        assert!(!legacy.interrupts_missions(&next) && !legacy.same_protected_settings(&next));
+        assert_eq!(Config::parse(&toml::to_string(&next).unwrap()).unwrap().decision, next.decision);
         assert!(new_installation().decision.provider.is_empty());
         let mut cfg = old.clone();
         cfg.decision.provider = "other".into();

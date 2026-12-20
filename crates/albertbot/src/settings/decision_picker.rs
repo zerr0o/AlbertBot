@@ -3,25 +3,30 @@ use crate::{config::DEFAULT_DECISION, decision::{self, Model}, i18n::tr};
 use gpui::{prelude::*, *};
 use serde_json::Value;
 
-#[derive(Default)]
-pub(super) struct Picker {
+pub(super) struct Decisions {
     pub models: Option<Vec<Model>>,
     loading: bool,
-    scroll: ScrollHandle,
+    pub picker: super::choices::Picker,
+}
+
+impl Decisions {
+    pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
+        Self { models: None, loading: false, picker: super::choices::Picker::new(window, cx) }
+    }
 }
 
 fn load(s: &mut Settings, cx: &mut Context<Settings>) {
-    if s.model.picker.loading { return; }
-    s.model.picker.loading = true;
+    if s.decisions.loading { return; }
+    s.decisions.loading = true;
     cx.notify();
     let job = crate::runtime().spawn(decision::catalog());
     cx.spawn(async move |this, cx| {
         let result = job.await.ok().flatten().unwrap_or_default();
         let _ = this.update(cx, |s, cx| {
-            let picker = &mut s.model.picker;
-            picker.loading = false;
-            picker.models = Some(result);
-            picker.scroll.set_offset(Point::default());
+            let decisions = &mut s.decisions;
+            decisions.loading = false;
+            decisions.models = Some(result);
+            decisions.picker.open = true;
             cx.notify();
         });
     }).detach();
@@ -53,51 +58,75 @@ fn price(p: &Value) -> String {
 
 pub(super) fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let choice = &s.cfg.decision;
-    let picker = &s.model.picker;
+    let inactive = choice.provider.is_empty();
     let accounts = s.cfg.providers.iter().filter(|(name,p)| !name.is_empty() && p.openrouter());
-    let mut section = ui::section(tr("Filtre vocal · OpenRouter", "Voice filter · OpenRouter"), Some(tr(
-        "En mains libres, OpenRouter reçoit la phrase finale et un extrait des deux derniers échanges au maximum, sans son ni image. La touche de parole évite le filtre. En cas de doute, Albert répond.",
-        "In hands-free mode, OpenRouter receives the final transcript and excerpts of up to two recent exchanges, without audio or images. Push-to-talk skips the filter. If unsure, Albert responds.",
-    )));
-    if accounts.clone().next().is_none() && choice.provider.is_empty() {
-        return section.child(ui::help(tr("Désactivé. Ajoutez OpenRouter et sa clé API ci-dessus.", "Off. Add OpenRouter and its API key above.")));
+    let mut page = div().child(ui::page_title(tr("Décision", "Decision"), tr(
+        "OpenRouter · Chaque décision activée peut entraîner un appel facturé. En cas de doute ou d’échec, Albert conserve le comportement habituel.",
+        "OpenRouter · Each enabled decision may incur a charge. If unsure or unavailable, Albert keeps the usual behavior.")));
+    if accounts.clone().next().is_none() && inactive {
+        return page.child(ui::section(tr("Configuration", "Configuration"), Some(tr(
+            "Ajoutez OpenRouter et sa clé API dans Modèle, puis sélectionnez cette configuration ici.",
+            "Add OpenRouter and its API key under Model, then select that configuration here."))));
     }
-    let off = ui::segment("decision-off", tr("Désactivé", "Off"), choice.provider.is_empty())
-        .on_click(cx.listener(|s, _, _, cx| { s.cfg.decision.provider.clear(); cx.notify(); }));
-    section = section.child(ui::segmented(std::iter::once(off).chain(accounts.map(|(name,_)| {
-        let id = name.clone();
-        ui::segment(SharedString::from(format!("decision-account-{name}")), name.clone(), *name == choice.provider)
-            .on_click(cx.listener(move |s, _, _, cx| {
-                if decision::key(&s.cfg, &id).is_some() {
-                    s.cfg.decision.provider.clone_from(&id);
-                    s.note.clear();
-                } else {
-                    s.note = tr("Enregistrez une clé OpenRouter ou renseignez sa variable d’environnement.",
-                        "Save an OpenRouter key or set its environment variable.").into();
-                }
-                cx.notify();
-            }))
-    }))));
-    let list = picker.models.as_deref();
-    let title = if picker.loading { tr("Chargement…", "Loading…") } else { tr("Modèles et tarifs", "Models and pricing") };
-    section = section.child(ui::mono(choice.model.clone())).child(div().flex().flex_wrap().gap(px(6.))
-        .child(ui::button("decision-list", title, Kind::Secondary).on_click(cx.listener(|s, _, _, cx| load(s, cx))))
-        .child(ui::button("decision-default", tr("Par défaut", "Default"), Kind::Secondary)
-            .on_click(cx.listener(|s, _, _, cx| { s.cfg.decision.model = DEFAULT_DECISION.into(); cx.notify(); }))));
-    let Some(list) = list else { return section };
-    if list.is_empty() { return section.child(ui::help(tr("Catalogue indisponible. Réessayez.", "Catalog unavailable. Try again."))); }
-    if !list.iter().any(|m| m.id == choice.model) {
-        section = section.child(ui::help(tr("Modèle absent du catalogue. Choisissez un autre modèle.", "Model not listed. Choose another model.")));
+    let off = tr("Désactivé", "Off");
+    let providers = std::iter::once(("", off, None)).chain(accounts.map(|(n,_)| (n.as_str(), n.as_str(), None)));
+    page = page.child(ui::section(tr("Configuration OpenRouter", "OpenRouter configuration"), None)
+        .child(super::choices::select("decision-account", None, &choice.provider, providers, |s, id, _, _| {
+            if id.is_empty() || decision::key(&s.cfg, id).is_some() {
+                s.cfg.decision.provider = id.to_owned();
+                s.note.clear();
+            } else {
+                s.note = tr("Enregistrez une clé OpenRouter ou renseignez sa variable d’environnement.",
+                    "Save an OpenRouter key or set its environment variable.").into();
+            }
+        }, cx)));
+    let catalog = &s.decisions;
+    let mut model = ui::section(tr("Modèle de décision", "Decision model"), None)
+        .child(ui::mono(choice.model.clone()).min_w(px(0.)))
+        .child(div().flex().flex_wrap().gap(px(6.))
+            .child(ui::button("decision-list", if catalog.loading { tr("Chargement…", "Loading…") }
+                else if catalog.picker.open { tr("Fermer", "Close") } else { tr("Modèles et tarifs", "Models and pricing") }, Kind::Secondary)
+                .on_click(cx.listener(|s, _, w, cx| {
+                    if s.decisions.picker.open { s.decisions.picker.close(w, cx); cx.notify(); }
+                    else { load(s, cx); }
+                })))
+            .child(ui::button("decision-default", tr("Par défaut", "Default"), Kind::Secondary)
+                .on_click(cx.listener(|s, _, w, cx| {
+                    s.cfg.decision.model = DEFAULT_DECISION.into();
+                    s.decisions.picker.close(w, cx);
+                    cx.notify();
+                }))));
+    if let Some(list) = catalog.models.as_ref().filter(|_| catalog.picker.open) {
+        if list.is_empty() {
+            model = model.child(ui::help(tr("Catalogue indisponible. Réessayez.", "Catalog unavailable. Try again.")));
+        } else {
+            if !list.iter().any(|m| m.id == choice.model) {
+                model = model.child(ui::help(tr("Modèle absent du catalogue.", "Model not listed.")));
+            }
+            model = model.child(ui::help(tr("Texte et image · USD par million de tokens · ? = tarif inconnu",
+                "Text and image · USD per million tokens · ? = unknown price")))
+                .child(super::choices::select("decision-models", Some(&catalog.picker), &choice.model,
+                    list.iter().map(|m| (m.id.as_str(), m.id.as_str(), Some(price(&m.pricing)))),
+                    |s, id, window, cx| {
+                        s.cfg.decision.model = id.to_owned();
+                        s.decisions.picker.close(window, cx);
+                        s.page_focus.focus(window);
+                    }, cx));
+        }
     }
-    section.child(ui::help(tr("Décision · texte et image · USD par million de tokens · ? = tarif inconnu",
-        "Decision · text and image · USD per million tokens · ? = unknown price")))
-        .child(ui::scroll("decision-models", &picker.scroll, div().pr(px(12.)).children(list.iter().map(|m| {
-            let id = m.id.clone();
-            ui::list_row(SharedString::from(format!("dec-{}", id)), id == choice.model)
-                .h_auto().py(px(5.)).flex_none().child(div().min_w(px(0.)).flex().flex_col()
-                    .child(ui::mono(id.clone())).child(ui::help(price(&m.pricing))))
-                .on_click(cx.listener(move |s, _, _, cx| { s.cfg.decision.model.clone_from(&id); cx.notify(); }))
-        }))).h(px(204.)))
+    page.child(model)
+        .child(ui::setting_row(tr("Filtrer les demandes vocales", "Filter voice requests"), tr(
+            "En mains libres, envoie la phrase finale et jusqu’à deux échanges récents. La touche de parole évite ce filtre.",
+            "Sends the final hands-free transcript and up to two recent exchanges. Push-to-talk skips this filter."),
+            ui::toggle("decision-speech", !inactive && choice.filter_speech, inactive, cx.listener(|s, v: &bool, _, cx| {
+                s.cfg.decision.filter_speech = *v; cx.notify();
+            }))))
+        .child(ui::setting_row(tr("Décider de relancer l’écoute", "Decide whether to listen again"), tr(
+            "Envoie la fin de la réponse d’Albert, même après un appui manuel. Si le sujet est clos, Albert revient en veille sans rouvrir le micro pour une réponse.",
+            "Sends the end of Albert’s reply, even after push-to-talk. If the topic is closed, Albert returns to standby without listening for a reply."),
+            ui::toggle("decision-follow", !inactive && choice.filter_follow_up, inactive, cx.listener(|s, v: &bool, _, cx| {
+                s.cfg.decision.filter_follow_up = *v; cx.notify();
+            }))))
 }
 
 #[cfg(test)]

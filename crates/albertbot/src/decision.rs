@@ -34,7 +34,7 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(cfg: &Config) -> Option<Self> {
-        if cfg.decision.provider.is_empty() { return None; }
+        if cfg.decision.provider.is_empty() || !(cfg.decision.filter_speech || cfg.decision.filter_follow_up) { return None; }
         Some(Self { http: http()?, url: format!("{OPENROUTER}/decisions"), #[cfg(test)] mock: false })
     }
 
