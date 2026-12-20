@@ -35,6 +35,7 @@ enum Phase { Wake, Cue, Request }
 pub(super) struct Session {
     phase: Phase,
     follow_up: bool,
+    dialogue: super::Dialogue,
     shown: Arc<AtomicBool>,
     issued: Instant,
     listening: Option<Instant>,
@@ -95,7 +96,7 @@ impl Session {
             (Phase::Wake, hud.listen(hud::Face::Standby, &listen_hint()))
         };
         Self {
-            phase, follow_up, shown, issued: now,
+            phase, follow_up, dialogue: Default::default(), shown, issued: now,
             listening: None, last_audio: now, utterance: Utterance::default(),
             decoding: None, live: LiveText::default(), samples: Vec::new(), mute: Default::default(),
         }
@@ -305,6 +306,7 @@ impl Session {
                 self.mute = Default::default();
                 self.phase = Phase::Wake;
                 self.follow_up = false;
+                self.dialogue = Default::default();
                 self.listening = None;
                 self.issued = now;
                 self.shown = d.hud.present(hud::State::Listening, &format!("{} · {}", tr(
@@ -367,7 +369,7 @@ impl Orchestrator {
     fn listen_at(&mut self, now: Instant) {
         if self.listener.is_none() {
             // Relance permise : le témoin de fin de réponse reste jusqu’à « Parlez », sans Prêt.
-            let pending = self.follow_up_until.is_some_and(|deadline| now < deadline);
+            let pending = self.follow_up_until.as_ref().is_some_and(|(deadline, _)| now < *deadline);
             let shown = match self.deps.hud.state() {
                 hud::State::Ready => true,
                 hud::State::Speaking | hud::State::Thinking => pending,
@@ -381,9 +383,11 @@ impl Orchestrator {
             }
             // Attendre la fin de la réverbération avant même d'afficher « Parlez ».
             if self.deps.voice.quiet_for_listening(false) {
-                let follow_up = self.follow_up_until.take().is_some_and(|deadline| now < deadline);
+                let pending = self.follow_up_until.take().filter(|(deadline, _)| now < *deadline);
                 self.error_until = None;
-                self.listener = Some(Session::new(&self.deps.hud, now, follow_up));
+                let mut session = Session::new(&self.deps.hud, now, pending.is_some());
+                if let Some((_, dialogue)) = pending { session.dialogue = dialogue; }
+                self.listener = Some(session);
             }
             return;
         }
@@ -407,7 +411,8 @@ impl Orchestrator {
             Action::Send(text) => {
                 if session.listening.is_none() && session.shown.load(Ordering::Acquire) && self.deps.voice.quiet_for_listening(true)
                     && !self.deps.confirm.is_pending() && self.deps.confirm.available() {
-                    self.start_turn(Input::HandsFree(text));
+                    let dialogue = std::mem::take(&mut session.dialogue);
+                    self.start_turn(Input::HandsFree(text, dialogue));
                 } else { self.drop_listener(); }
             }
         }
@@ -924,7 +929,7 @@ mod tests {
 
     async fn finished_turn(orch: &mut Orchestrator, reply: Option<TurnReply>) {
         let (replied, rx) = oneshot::channel();
-        if let Some(reply) = reply { replied.send(reply).unwrap(); }
+        if let Some(reply) = reply { assert!(replied.send((reply, Default::default())).is_ok()); }
         let task = tokio::spawn(async {});
         while !task.is_finished() { tokio::task::yield_now().await; }
         orch.state = super::super::State::Working { speaking: false };
@@ -1321,18 +1326,18 @@ mod tests {
             cfg.audio.hands_free = true;
             cfg.audio.cues = false;
             config::TEST_CONFIG.scope(cfg.into(), async {
-                orch.follow_up_until = Some(now + Duration::from_secs(2));
+                orch.follow_up_until = Some((now + Duration::from_secs(2), Default::default()));
                 orch.escape(Some(now));
                 assert!(orch.follow_up_until.is_none() && !orch.free_paused);
                 finished_turn(&mut orch, Some(TurnReply::Spoken)).await;
                 let cancelled = orch.turn.as_ref().unwrap().cancel.clone();
                 orch.escape(Some(now));
                 assert!(cancelled.load(Ordering::Acquire) && orch.idle() && !orch.free_paused);
-                orch.follow_up_until = Some(now);
+                orch.follow_up_until = Some((now, Default::default()));
                 orch.listen_at(now);
                 assert!(!orch.listener.as_ref().unwrap().awake());
                 orch.drop_listener();
-                orch.follow_up_until = Some(now + Duration::from_secs(2));
+                orch.follow_up_until = Some((now + Duration::from_secs(2), Default::default()));
                 orch.listen_at(now);
                 let s = orch.listener.as_mut().unwrap();
                 s.shown.store(true, Ordering::Release);

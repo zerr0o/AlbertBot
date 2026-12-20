@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::agent::{Agent, TurnReply};
+use crate::agent::{Agent, Dialogue, TurnReply};
 use crate::audio::{self, AudioState};
 use crate::config::{self, Config};
 use crate::confirm::Confirm;
@@ -264,10 +264,15 @@ enum State {
 
 enum Input {
     Speech(Vec<f32>, Instant),
-    HandsFree(String),
+    HandsFree(String, Dialogue),
     Text(String),
     Resume(String),
     Notifications,
+}
+
+impl Input {
+    // La touche de parole exprime déjà l’intention. La relance, elle, reste mains libres.
+    fn needs_voice_filter(&self) -> bool { matches!(self, Self::HandsFree(..)) }
 }
 
 /// Un aperçu appartient à une seule prise de parole. Aucune file d'attente :
@@ -346,7 +351,7 @@ struct Turn {
     cancel: Arc<AtomicBool>,
     reading: Arc<Mutex<Option<crate::inbox::Reading>>>,
     // Propre au tour : aucun résultat tardif ne peut relancer une autre écoute.
-    reply: Option<tokio::sync::oneshot::Receiver<TurnReply>>,
+    reply: Option<tokio::sync::oneshot::Receiver<(TurnReply, Dialogue)>>,
 }
 
 /// Durées depuis le même repère. Une absence n'est jamais un zéro mesuré.
@@ -389,7 +394,7 @@ struct Orchestrator {
     audio_stopped: bool,
     listener: Option<hands_free::Session>,
     question: Option<crate::subagents::Question>,
-    follow_up_until: Option<Instant>,
+    follow_up_until: Option<(Instant, Dialogue)>,
     /// Erreur affichée à la fin d’un tour : la veille la remplace à cette échéance.
     error_until: Option<Instant>,
     free_paused: bool,
@@ -670,17 +675,20 @@ impl Orchestrator {
         let receipt = reading.clone();
         let focus = self.question.take();
         let (replied, reply) = tokio::sync::oneshot::channel();
-        let voice_request = matches!(input, Input::HandsFree(_) | Input::Speech(..));
+        let voice_request = matches!(input, Input::HandsFree(..) | Input::Speech(..));
         let reply = (voice_request && !self.free_paused && hands_free::enabled(&config::get())).then_some(reply);
+        let check_intent = input.needs_voice_filter();
         let look = self.look_target.take().filter(|_| ptt);
         let desktop = self.deps.desktop.clone();
         let voice = self.deps.voice.clone();
         let task = tokio::spawn(async move {
             let tap = matches!(input, Input::Notifications);
+            let mut dialogue = Dialogue::default();
             let text = match input {
                 Input::Notifications => String::new(),
                 Input::Resume(id) => return agent.resume_mission(&id, &turn_cancel),
-                Input::HandsFree(text) => {
+                Input::HandsFree(text, previous) => {
+                    dialogue = previous;
                     if !hands_free::enabled(&config::get()) || !hud::session_unlocked() || !hud::visible() { return; }
                     text
                 }
@@ -756,12 +764,12 @@ impl Orchestrator {
                 let _order = receipt.lock().expect("notification");
                 if turn_cancel.load(Ordering::Acquire) { return; }
                 voice.say(&clock_reply(time, chrono::Local::now().naive_local(), crate::i18n::language()));
-                let _ = replied.send(TurnReply::Spoken);
+                let _ = replied.send((TurnReply::Spoken, Dialogue::default()));
                 return;
             }
             if agent.look(&text, look, desktop, turn_cancel.clone()).await { return; }
-            if let Some(outcome) = agent.turn_from(text, turn_cancel, voice_request).await {
-                let _ = replied.send(outcome);
+            if let Some(outcome) = agent.turn_from(text, turn_cancel, check_intent, &mut dialogue).await {
+                let _ = replied.send((outcome, dialogue));
             }
         });
         self.turn = Some(Turn { started: t0, ptt, task, cancel, reading, reply });
@@ -902,7 +910,7 @@ impl Orchestrator {
                             if let Some(q) = batch.question.take() {
                                 if crate::hud::session_unlocked() && crate::subagents::questions().contains(&q) {
                                     self.question = Some(q);
-                                    if turn.reply.is_some() { self.follow_up_until = Some(Instant::now() + Duration::from_secs(2)); }
+                                    if turn.reply.is_some() { self.follow_up_until = Some((Instant::now() + Duration::from_secs(2), Dialogue::default())); }
                                 }
                             } else {
                                 let context = std::mem::take(&mut batch.context);
@@ -912,12 +920,11 @@ impl Orchestrator {
                         }
                     } else {
                         // Seule une action explicitement terminée sans voix dispense du reçu audio.
-                        let reopen = match turn.reply.as_mut().and_then(|q| q.try_recv().ok()) {
-                            Some(TurnReply::SilentAction) => true,
-                            Some(TurnReply::Spoken) => timing.callback.is_some(),
-                            None => false,
-                        };
-                        if reopen { self.follow_up_until = Some(Instant::now() + Duration::from_secs(2)); }
+                        if let Some((outcome, dialogue)) = turn.reply.as_mut().and_then(|q| q.try_recv().ok()) {
+                            if outcome == TurnReply::SilentAction || timing.callback.is_some() {
+                                self.follow_up_until = Some((Instant::now() + Duration::from_secs(2), dialogue));
+                            }
+                        }
                     }
                 }
             }
@@ -1389,6 +1396,15 @@ pub async fn run(deps: Deps, mut reload_rx: mpsc::UnboundedReceiver<(Config, Rel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_to_talk_bypasses_the_decider_but_a_hands_free_reply_does_not() {
+        assert!(!Input::Speech(vec![0.1], Instant::now()).needs_voice_filter());
+        assert!(Input::HandsFree("Continue".into(), Dialogue::default()).needs_voice_filter());
+        assert!(!Input::Text("Continue".into()).needs_voice_filter());
+        assert!(!Input::Notifications.needs_voice_filter());
+        assert!(!Input::Resume("s1".into()).needs_voice_filter());
+    }
 
     #[test]
     fn live_audio_skips_preroll_and_copies_only_recent_speech_at_most_every_700_ms() {

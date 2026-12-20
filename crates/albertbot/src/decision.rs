@@ -44,7 +44,7 @@ impl Client {
     }
 
     /// Probabilité de « oui » à une question binaire. Aucune valeur par défaut en cas de refus.
-    pub(crate) async fn probability(&self, cfg: &Config, state: &str, question: &str, budget: Duration) -> Option<f64> {
+    pub(crate) async fn probability(&self, cfg: &Config, state: impl serde::Serialize, question: &str, budget: Duration) -> Option<f64> {
         let choice = &cfg.decision;
         if !valid_id(&choice.model) { return None; }
         // Relire la clé : son effacement dans le coffre est immédiat, même avant Appliquer.

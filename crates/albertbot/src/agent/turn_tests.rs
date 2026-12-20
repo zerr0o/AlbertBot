@@ -195,33 +195,82 @@ async fn independent_files_share_one_call_and_one_result_in_order() {
 }
 
 #[tokio::test]
+async fn decision_uses_only_recent_voice_pairs_and_separates_the_current_reply() {
+    bilingual(async |case| {
+        let mut agent = case.agent.clone();
+        let (mock, _) = llm::MockProvider::new().await;
+        agent.decision = Some(crate::decision::Client::simulated(&mock));
+        agent.conversation.record_reading("private-notification".into());
+        let mut dialogue = Dialogue::default();
+        let request = tr("Donne deux possibilités.", "Give me two options.");
+        let question = tr("La bleue ou la verte ?", "Blue or green?");
+        let latest = tr("La deuxième.", "The second one.");
+        let (out, _) = tokio::join!(agent.turn_from(request.into(), Arc::default(), false, &mut dialogue),
+            case.send(json!({"content":question})));
+        assert_eq!(out, Some(TurnReply::Spoken));
+        assert_eq!(case.events("voice_decision"), 0);
+        let (out, body, _) = tokio::join!(agent.turn_from(latest.into(), Arc::default(), true, &mut dialogue),
+            mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":0.95}}}"#),
+            case.send(json!({"content":"OK."})));
+        assert_eq!(out, Some(TurnReply::Spoken));
+        assert_eq!(body["state"], json!({"recent_dialogue":[{"user":request,"albert":question}], "latest_utterance":latest}));
+        let instructions = body["questions"]["check"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Albert") && instructions.contains("latest_utterance"));
+        assert!(!body.to_string().contains("private-notification"));
+        assert_eq!(dialogue.0.len(), 2);
+        let mut fresh = Dialogue::default();
+        let (out, body) = tokio::join!(agent.turn_from(latest.into(), Arc::default(), true, &mut fresh),
+            mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":0}}}"#));
+        assert!(out.is_none() && body["state"]["recent_dialogue"] == json!([]));
+    }).await;
+}
+
+#[test]
+fn dialogue_is_bounded_keeps_the_last_question_and_excludes_sensitive_pairs() {
+    let mut dialogue = Dialogue::default();
+    dialogue.add("old", "gone");
+    dialogue.add("next", "OK.");
+    dialogue.add(&"é ".repeat(300), &format!("{}Laquelle ?", "Très bien. ".repeat(90)));
+    assert_eq!(dialogue.0.len(), 2);
+    assert_eq!(dialogue.0[0]["user"], "next");
+    assert!(dialogue.0[1]["user"].as_str().unwrap().chars().count() <= 240);
+    let end = dialogue.0[1]["albert"].as_str().unwrap();
+    assert!(end.chars().count() <= 480 && end.ends_with("Laquelle ?"));
+    dialogue.add("suite", "API key: example");
+    assert!(dialogue.0.is_empty());
+    dialogue.add("mot de passe", "OK.");
+    assert!(dialogue.0.is_empty());
+}
+
+#[tokio::test]
 async fn only_an_unambiguous_negative_skips_chat_and_never_counts_as_delivery() {
     bilingual(async |case| {
         let mut agent = case.agent.clone();
         let (mock, _) = llm::MockProvider::new().await;
         agent.decision = Some(crate::decision::Client::simulated(&mock));
+        let mut dialogue = Dialogue::default();
         let text = tr("C’est le bruit de la télévision.", "The television is on.");
-        let (reply, body) = tokio::join!(agent.turn_from(text.into(), Arc::default(), true),
+        let (reply, body) = tokio::join!(agent.turn_from(text.into(), Arc::default(), true, &mut dialogue),
             mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":0.05}}}"#));
         assert!(reply.is_none() && agent.conversation.messages().is_empty());
-        assert_eq!(body["state"], text);
+        assert_eq!(body["state"], json!({"recent_dialogue":[], "latest_utterance":text}));
         assert_eq!(body["model"], crate::config::DEFAULT_DECISION);
         assert_eq!(body.as_object().unwrap().len(), 3);
         assert_eq!((case.events("voice_decision"), case.events("llm_request"), case.events("tool_exec")), (1, 0, 0));
         assert!(!fs::read_to_string(agent.lat.path()).unwrap().contains(text));
         for (status, result) in [(200, r#"{"answers":{"check":{"type":"noul","noul":0.5}}}"#),
             (200, r#"{"answers":{"check":{"type":"noul","noul":0.99}}}"#), (200, "not-json"), (503, "{}")] {
-            let (out, _, _) = tokio::join!(agent.turn_from("Continue".into(), Arc::default(), true),
+            let (out, _, _) = tokio::join!(agent.turn_from("Continue".into(), Arc::default(), true, &mut dialogue),
                 mock.decision(status, result), case.send(json!({"content":"OK."})));
             assert_eq!(out, Some(TurnReply::Spoken));
         }
         let cancelled = Arc::new(AtomicBool::new(true));
-        assert!(agent.turn_from(text.into(), cancelled, true).await.is_none());
-        for (request, voice) in [("Text input", false), ("API key", true)] {
-            let (out, _) = tokio::join!(agent.turn_from(request.into(), Arc::default(), voice), case.send(json!({"content":"OK."})));
+        assert!(agent.turn_from(text.into(), cancelled, true, &mut dialogue).await.is_none());
+        for (request, check_intent) in [("Text input", false), ("Push to talk", false), ("API key", true)] {
+            let (out, _) = tokio::join!(agent.turn_from(request.into(), Arc::default(), check_intent, &mut dialogue), case.send(json!({"content":"OK."})));
             assert_eq!(out, Some(TurnReply::Spoken));
         }
-        assert_eq!((case.events("voice_decision"), case.events("llm_request")), (5, 6));
+        assert_eq!((case.events("voice_decision"), case.events("llm_request")), (5, 7));
     }).await;
 }
 

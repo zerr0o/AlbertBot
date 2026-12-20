@@ -56,8 +56,8 @@ pub(super) fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let picker = &s.model.picker;
     let accounts = s.cfg.providers.iter().filter(|(name,p)| !name.is_empty() && p.openrouter());
     let mut section = ui::section(tr("Filtre vocal · OpenRouter", "Voice filter · OpenRouter"), Some(tr(
-        "Choisir une configuration envoie à OpenRouter la transcription finale des demandes vocales pour écarter les paroles sans rapport. Ni son, ni image, ni veille. En cas de doute ou d’échec, le modèle principal répond.",
-        "Choosing a configuration sends the final text of voice requests to OpenRouter to filter out unrelated speech. No audio, images or standby speech. If unsure or unavailable, the main model responds.",
+        "En mains libres, OpenRouter reçoit la phrase finale et un extrait des deux derniers échanges au maximum, sans son ni image. La touche de parole évite le filtre. En cas de doute, Albert répond.",
+        "In hands-free mode, OpenRouter receives the final transcript and excerpts of up to two recent exchanges, without audio or images. Push-to-talk skips the filter. If unsure, Albert responds.",
     )));
     if accounts.clone().next().is_none() && choice.provider.is_empty() {
         return section.child(ui::help(tr("Désactivé. Ajoutez OpenRouter et sa clé API ci-dessus.", "Off. Add OpenRouter and its API key above.")));
