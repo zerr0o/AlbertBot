@@ -58,7 +58,7 @@ impl Behavior {
             action_gap: field(window, cx, "150", line, |s, v| num(v, &mut s.cfg.agent.action_gap_ms)),
             focus_settle: field(window, cx, "350", line, |s, v| num(v, &mut s.cfg.agent.focus_settle_ms)),
             type_delay: field(window, cx, "8", line, |s, v| num(v, &mut s.cfg.agent.type_delay_ms)),
-            preroll: field(window, cx, "0.48", line, |s, v| num(v, &mut s.cfg.audio.preroll_s)),
+            preroll: field(window, cx, "0", line, |s, v| num(v, &mut s.cfg.audio.preroll_s)),
             dump_frames: field(window, cx, tr("vide = désactivé", "empty = off"), line, |s, v| s.cfg.agent.dump_frames = v.trim().to_string()),
             monitors: crate::hud::monitors(),
         }
@@ -273,8 +273,8 @@ pub fn render_behavior(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::setting_row(
             tr("Pré-roll audio", "Audio pre-roll"),
             tr(
-                "Son gardé avant l'appui sur la touche, pour ne pas couper le premier mot.",
-                "Audio kept from before the key press, so the first word is not cut.",
+                "Son gardé avant l'appui sur la touche, pour ne pas couper le premier mot. 0 = désactivé (par défaut).",
+                "Audio kept from before the key press, so the first word is not cut. 0 = off (default).",
             ),
             number(&b.preroll, "s"),
         ))

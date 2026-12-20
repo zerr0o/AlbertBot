@@ -217,11 +217,35 @@ pub struct Decision {
     /// Le choix d’un compte activait déjà le filtre de parole en bêta 24.
     pub filter_speech: bool,
     pub filter_follow_up: bool,
+    /// Options suivantes : désactivées par défaut, y compris pour les profils existants.
+    /// Mains libres seulement : courte pause pour finir une phrase inachevée.
+    pub incomplete: bool,
+    /// Nouveau sujet : ne pas joindre les tours précédents.
+    pub topic: bool,
+    /// Adapter la longueur de la réponse.
+    pub length: bool,
+    /// Sélection des outils, avec récupération à la demande.
+    pub tools: bool,
+    /// Valide une note de projet candidate existante ; n’en choisit jamais une.
+    pub memory: bool,
+    /// Propose d’enregistrer une méthode réutilisable ; aucun apprentissage automatique.
+    pub methods: bool,
+    /// Image envoyée à OpenRouter pour vérifier une fenêtre déjà autorisée.
+    pub vision: bool,
 }
 
 impl Default for Decision {
     fn default() -> Self {
-        Self { provider: String::new(), model: DEFAULT_DECISION.into(), filter_speech: true, filter_follow_up: false }
+        Self { provider: String::new(), model: DEFAULT_DECISION.into(), filter_speech: true, filter_follow_up: false,
+            incomplete: false, topic: false, length: false, tools: false, memory: false, methods: false, vision: false }
+    }
+}
+
+impl Decision {
+    /// Au moins une décision cochée ; le compte (`provider`) reste vérifié à part.
+    pub(crate) fn enabled(&self) -> bool {
+        self.filter_speech || self.filter_follow_up || self.incomplete || self.topic || self.length
+            || self.tools || self.memory || self.methods || self.vision
     }
 }
 
@@ -358,7 +382,7 @@ impl Default for Agent {
 }
 impl Default for Audio {
     fn default() -> Self {
-        Self { hands_free: false, wake_word: WAKE_WORD.into(), preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into(),
+        Self { hands_free: false, wake_word: WAKE_WORD.into(), preroll_s: 0., cues: true, transcription: crate::models::AUTO.into(),
             end_phrases: END_PHRASES.map(String::from).to_vec() }
     }
 }
@@ -785,6 +809,39 @@ mod tests {
         fs::write(&path, "language = 'en'").unwrap();
         assert_eq!(Config::load(&path).unwrap().unwrap().language, Language::En);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_decision_options_are_off_kept_and_counted_by_enabled() {
+        // Ancien profil avec compte : seuls les filtres bêta 24/25 restent inchangés.
+        let legacy = Config::parse("[decision]\nprovider = 'router'\nfilter_follow_up = true").unwrap().decision;
+        assert!(legacy.filter_speech && legacy.filter_follow_up);
+        let d = &legacy;
+        assert!(![d.incomplete, d.topic, d.length, d.tools, d.memory, d.methods, d.vision].contains(&true));
+        let none = Decision { filter_speech: false, ..Default::default() };
+        assert!(!none.enabled() && Decision::default().enabled());
+        // Le compte seul n’active rien.
+        assert!(!Decision { provider: "router".into(), ..none.clone() }.enabled());
+        let flags: [fn(&mut Decision); 9] = [|d| d.filter_speech = true, |d| d.filter_follow_up = true,
+            |d| d.incomplete = true, |d| d.topic = true, |d| d.length = true, |d| d.tools = true,
+            |d| d.memory = true, |d| d.methods = true, |d| d.vision = true];
+        for set in flags {
+            let mut d = none.clone();
+            set(&mut d);
+            assert!(d.enabled());
+            let mut cfg = Config::parse("").unwrap();
+            cfg.decision = d.clone();
+            assert_eq!(Config::parse(&toml::to_string(&cfg).unwrap()).unwrap().decision, d);
+        }
+    }
+
+    #[test]
+    fn preroll_is_off_by_default_but_explicit_value_is_kept() {
+        assert_eq!(Config::parse("").unwrap().audio.preroll_s, 0.);
+        assert_eq!(Config::default().audio.preroll_s, 0.);
+        let cfg = Config::parse("[audio]\npreroll_s = 0.48").unwrap();
+        assert_eq!(cfg.audio.preroll_s, 0.48);
+        assert_eq!(Config::parse(&toml::to_string(&cfg).unwrap()).unwrap().audio.preroll_s, 0.48);
     }
 
     #[test]

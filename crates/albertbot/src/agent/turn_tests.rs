@@ -263,6 +263,141 @@ async fn decision_uses_only_recent_voice_pairs_and_separates_the_current_reply()
     }).await;
 }
 
+fn offers(chat: &Value, name: &str) -> bool {
+    chat["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == name))
+}
+
+#[tokio::test]
+async fn grouped_turn_keeps_partial_answers_and_recovers_only_registered_tools() {
+    bilingual(async |case| {
+        let mut agent = case.agent.clone();
+        let (mock, _) = llm::MockProvider::new().await;
+        agent.decision = Some(crate::decision::Client::simulated(&mock));
+        let mut cfg = (*crate::config::get()).clone();
+        cfg.decision.topic = true;
+        cfg.decision.length = true;
+        cfg.decision.tools = true;
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            agent.conversation.record_reading("old-private-reading".into());
+            let mut dialogue = Dialogue::default();
+            dialogue.add("old request", "old answer");
+            let request = tr("Explique cette nouvelle procédure.", "Explain this new procedure.");
+            let exchange = async {
+                let batch = mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":0.9},"fresh":{"type":"noul","noul":1},"detail":{"type":"noul","noul":0.95},"tools_files":{"type":"noul","noul":0},"tools_commands":{"type":"refusal"},"tools_general":{"type":"noul","noul":-1}}}"#).await;
+                assert_eq!(batch["state"]["recent_dialogue"][0]["albert"], "old answer");
+                assert!(!batch.to_string().contains("old-private-reading"));
+                for name in ["check", "fresh", "detail", "tools_files", "tools_commands"] {
+                    assert_eq!(batch["questions"][name]["type"], "noul");
+                }
+                let first = case.send(json!({"tool_calls":[action(0, "request_tools", r#"{"mode":"find"}"#)]})).await;
+                assert_eq!(first["messages"].as_array().unwrap().len(), 2);
+                assert!(first["messages"][0]["content"].as_str().unwrap().contains(tr("développe", "explain")));
+                assert!(!offers(&first, "file_edit") && offers(&first, "request_tools"));
+                assert!(offers(&first, "shell") && offers(&first, "get_time"));
+                let retry = mock.decision(503, "{}").await;
+                assert_eq!(retry["questions"].as_object().unwrap().len(), 1);
+                assert!(!retry["questions"]["tools_files"].is_null() && retry["state"]["recent_dialogue"].is_null());
+                let next = case.send(json!({"content":"OK."})).await;
+                assert_eq!(next["tools"], json!(agent.schemas));
+                assert!(offers(&next, "file_edit") && !offers(&next, "request_tools") && !offers(&next, "computer_act"));
+                assert!(!offers(&next, "finish_silently"));
+            };
+            let (out, _) = tokio::join!(agent.turn_from(request.into(), Arc::default(), true, &mut dialogue), exchange);
+            assert_eq!(out, Some(TurnReply::Spoken));
+            assert_eq!(dialogue.0.len(), 1);
+            assert_eq!((case.events("voice_decision"),case.events("tools_decision"),case.events("tool_exec")), (1,1,0));
+        }).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn tool_filter_never_executes_hidden_or_mixed_calls_and_ptt_never_checks_intent() {
+    bilingual(async |case| {
+        let mut agent = case.agent.clone();
+        let (mock, _) = llm::MockProvider::new().await;
+        agent.decision = Some(crate::decision::Client::simulated(&mock));
+        let mut cfg = (*crate::config::get()).clone();
+        cfg.decision.tools = true;
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            let exchange = async {
+                let req = mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":0},"tools_files":{"type":"noul","noul":0.1}}}"#).await;
+                assert!(req["questions"]["check"].is_null() && req["state"]["recent_dialogue"].is_null());
+                let restore = || action(0,"request_tools",r#"{"mode":"all"}"#);
+                let first = case.send(json!({"tool_calls":[edit(0)]})).await;
+                assert!(!offers(&first,"file_edit"));
+                case.send(json!({"tool_calls":[restore(),edit(1)]})).await;
+                let third = case.send(json!({"tool_calls":[restore()]})).await;
+                assert!(!offers(&third,"file_edit"));
+                let last = case.send(json!({"content":"OK."})).await;
+                assert!(offers(&last,"file_edit") && !offers(&last,"finish_silently"));
+            };
+            let (out, _) = tokio::join!(agent.turn("Test.".into(), Arc::default()), exchange);
+            assert_eq!(out, Some(TurnReply::Spoken));
+            assert_eq!(case.note(), "A");
+            assert_eq!((case.events("tool_exec"), case.events("voice_decision")), (0,0));
+        }).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn method_suggestion_follows_verified_success_without_a_save() {
+    bilingual(async |case| {
+        let mut agent = case.agent.clone();
+        let (mock, _) = llm::MockProvider::new().await;
+        agent.decision = Some(crate::decision::Client::simulated(&mock));
+        let mut cfg = (*crate::config::get()).clone();
+        cfg.decision.methods = true;
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            let chat = async {
+                case.send(json!({"tool_calls":[edit(0)]})).await;
+                case.send(json!({"content":tr("Texte relu et corrigé.","Text reviewed and corrected.")})).await;
+                let body = mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":1}}}"#).await;
+                assert!(!body.to_string().contains("note.txt") && !body.to_string().contains("Atlas"));
+                assert_eq!(body["state"].as_object().unwrap().len(), 2);
+            };
+            let request = tr("Relis et corrige le projet Atlas", "Review and correct project Atlas");
+            let (out, _) = tokio::join!(agent.turn(request.into(), Arc::default()), chat);
+            assert_eq!(out, Some(TurnReply::Spoken));
+            assert_eq!(case.note(), "AB");
+            assert_eq!(case.events("method_decision"), 1);
+            assert!(agent.conversation.last_exchange().unwrap().1.contains(tr("Retiens cette méthode", "Remember this method")));
+            assert!(!case.root.0.join("skills").exists());
+        }).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn unfinished_and_window_checks_send_only_their_own_input() {
+    bilingual(async |case| {
+        let mut agent = case.agent.clone();
+        let (mock, _) = llm::MockProvider::new().await;
+        agent.decision = Some(crate::decision::Client::simulated(&mock));
+        let mut cfg = (*crate::config::get()).clone();
+        cfg.decision.incomplete = true;
+        cfg.decision.vision = true;
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg.clone()), async {
+            for private in ["password: secret", tr("Regarde ça", "Look at this"), tr("Retiens cette méthode", "Remember this method")] {
+                assert!(!agent.unfinished(private).await);
+            }
+            let partial = tr("Envoie un message à", "Send a message to");
+            let (wait, body) = tokio::join!(agent.unfinished(partial), mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":0.95}}}"#));
+            assert!(wait);
+            assert_eq!(body["state"], json!({"utterance":partial}));
+            let ctx = Ctx::new(Arc::default(), agent.confirm.clone());
+            let img = llm::image_message("QUJD");
+            let meta = r#"{"foregroundWindowId":42,"windowId":42,"frameId":"not-a-token"}"#;
+            let request = tr("Ouvre la fenêtre", "Open the window");
+            let (result, body) = tokio::join!(agent.check_window(&cfg, &ctx, request, meta, &img), mock.decision(200, r#"{"answers":{"check":{"type":"noul","noul":0.01}}}"#));
+            assert!(result.unwrap().contains("computer_observe"));
+            assert!(!body.to_string().contains("not-a-token"));
+            assert_eq!(body["state"][1]["type"], "image_url");
+            let other = r#"{"foregroundWindowId":17,"windowId":42}"#;
+            assert!(agent.check_window(&cfg, &ctx, request, other, &img).await.is_none());
+            assert_eq!(case.events("vision_decision"), 1);
+        }).await;
+    }).await;
+}
+
 #[test]
 fn dialogue_is_bounded_keeps_the_last_question_and_excludes_sensitive_pairs() {
     let mut dialogue = Dialogue::default();
@@ -424,8 +559,13 @@ async fn an_obvious_successful_edit_can_end_silently_without_another_request() {
             assert!(result["content"].as_str().unwrap().starts_with(tr("modifié : ", "edited: ")));
         };
         // Un troisième appel au modèle bloquerait ici jusqu’au délai du test.
-        let (outcome, ()) = tokio::join!(c.agent.turn(prompt.into(), Arc::default()), exchange);
+        let mut agent = c.agent.clone();
+        agent.decision = Some(crate::decision::Client::simulated(&c.provider));
+        let mut dialogue = Dialogue::default();
+        dialogue.add("Earlier", "Which one?");
+        let (outcome, ()) = tokio::join!(agent.turn_from(prompt.into(), Arc::default(), false, &mut dialogue), exchange);
         assert!(matches!(outcome, Some(TurnReply::SilentAction)));
+        assert_eq!(dialogue.0, vec![json!({"user":"Earlier","albert":"Which one?"})]);
         assert_eq!(c.note(), "AB");
         assert!(!c.agent.conversation.pending_effects());
         assert_eq!(c.events("llm_request"), 2);

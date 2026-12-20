@@ -1,5 +1,5 @@
 use super::{ui::{self, Kind}, Settings};
-use crate::{config::DEFAULT_DECISION, decision::{self, Model}, i18n::tr};
+use crate::{config::{Decision, DEFAULT_DECISION}, decision::{self, Model}, i18n::tr};
 use gpui::{prelude::*, *};
 use serde_json::Value;
 
@@ -61,8 +61,8 @@ pub(super) fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let inactive = choice.provider.is_empty();
     let accounts = s.cfg.providers.iter().filter(|(name,p)| !name.is_empty() && p.openrouter());
     let mut page = div().child(ui::page_title(tr("Décision", "Decision"), tr(
-        "OpenRouter · Chaque décision activée peut entraîner un appel facturé. En cas de doute ou d’échec, Albert conserve le comportement habituel.",
-        "OpenRouter · Each enabled decision may incur a charge. If unsure or unavailable, Albert keeps the usual behavior.")));
+        "OpenRouter · Chaque décision activée peut entraîner un appel facturé. Les décisions compatibles sont regroupées. Sauf pour la validation des notes, Albert garde le comportement habituel en cas de doute ou d’échec.",
+        "OpenRouter · Each enabled decision may incur a charge. Compatible checks are grouped. Except for note validation, uncertainty or failure keeps the usual behavior.")));
     if accounts.clone().next().is_none() && inactive {
         return page.child(ui::section(tr("Configuration", "Configuration"), Some(tr(
             "Ajoutez OpenRouter et sa clé API dans Modèle, puis sélectionnez cette configuration ici.",
@@ -114,25 +114,83 @@ pub(super) fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
                     }, cx));
         }
     }
-    page.child(model)
-        .child(ui::setting_row(tr("Filtrer les demandes vocales", "Filter voice requests"), tr(
+    page = page.child(model).child(ui::section(tr("Décisions", "Decisions"), Some(tr(
+        "Chaque option envoie à OpenRouter seulement ce qui est indiqué. Les nouvelles options sont désactivées par défaut. La touche de parole évite le filtre vocal et l’attente de fin de phrase ; les options de sujet, de longueur et d’outils, si elles sont activées, peuvent aussi envoyer une demande manuelle explicite.",
+        "Each option sends OpenRouter only what is stated. New options are off by default. Push-to-talk skips the voice filter and the unfinished-sentence check; the topic, length and tool options, when on, may also send an explicit manual request."))));
+    let mut shown = choice.clone();
+    for (id, title, about, flag) in options() {
+        page = page.child(ui::setting_row(title, about,
+            ui::toggle(id, !inactive && *flag(&mut shown), inactive, cx.listener(move |s, v: &bool, _, cx| {
+                *flag(&mut s.cfg.decision) = *v; cx.notify();
+            }))));
+    }
+    page
+}
+
+type Flag = fn(&mut Decision) -> &mut bool;
+
+/// Interrupteurs de la page, dans l’ordre d’affichage. Chaque aide dit ce qui est envoyé.
+fn options() -> [(&'static str, &'static str, &'static str, Flag); 9] {
+    [
+        ("decision-speech", tr("Filtrer les demandes vocales", "Filter voice requests"), tr(
             "En mains libres, envoie la phrase finale et jusqu’à deux échanges récents. La touche de parole évite ce filtre.",
             "Sends the final hands-free transcript and up to two recent exchanges. Push-to-talk skips this filter."),
-            ui::toggle("decision-speech", !inactive && choice.filter_speech, inactive, cx.listener(|s, v: &bool, _, cx| {
-                s.cfg.decision.filter_speech = *v; cx.notify();
-            }))))
-        .child(ui::setting_row(tr("Décider de relancer l’écoute", "Decide whether to listen again"), tr(
+            |d| &mut d.filter_speech),
+        ("decision-follow", tr("Décider de relancer l’écoute", "Decide whether to listen again"), tr(
             "Envoie la fin de la réponse d’Albert, même après un appui manuel. Si le sujet est clos, Albert revient en veille sans rouvrir le micro pour une réponse.",
             "Sends the end of Albert’s reply, even after push-to-talk. If the topic is closed, Albert returns to standby without listening for a reply."),
-            ui::toggle("decision-follow", !inactive && choice.filter_follow_up, inactive, cx.listener(|s, v: &bool, _, cx| {
-                s.cfg.decision.filter_follow_up = *v; cx.notify();
-            }))))
+            |d| &mut d.filter_follow_up),
+        ("decision-incomplete", tr("Attendre la fin d’une phrase", "Wait for unfinished sentences"), tr(
+            "Mains libres seulement. Envoie la phrase transcrite après une pause ; si la phrase semble inachevée, Albert écoute encore un court instant. La touche de parole évite ce contrôle.",
+            "Hands-free only. Sends the transcribed phrase after a pause; if the sentence seems unfinished, Albert listens a little longer. Push-to-talk skips this check."),
+            |d| &mut d.incomplete),
+        ("decision-topic", tr("Détecter un nouveau sujet", "Detect a new topic"), tr(
+            "Envoie la demande, même manuelle, et jusqu’à deux échanges récents. Pour un nouveau sujet, Albert n’ajoute pas les tours précédents.",
+            "Sends the request, even a manual one, and up to two recent exchanges. For a new topic, Albert leaves out earlier turns."),
+            |d| &mut d.topic),
+        ("decision-length", tr("Adapter la longueur des réponses", "Adapt reply length"), tr(
+            "Envoie la demande, même manuelle, pour choisir une réponse brève ou détaillée.",
+            "Sends the request, even a manual one, to choose a short or detailed reply."),
+            |d| &mut d.length),
+        ("decision-tools", tr("Choisir les outils utiles", "Select useful tools"), tr(
+            "Envoie la demande, même manuelle, et les noms des outils disponibles. Un outil écarté reste récupérable à la demande.",
+            "Sends the request, even a manual one, and the names of available tools. A skipped tool can still be recovered on demand."),
+            |d| &mut d.tools),
+        ("decision-memory", tr("Valider une note de projet", "Confirm a project note"), tr(
+            "Envoie uniquement la note de projet que vous proposez. Sans validation claire, même en cas de panne, la note n’est pas écrite.",
+            "Sends only the project note you propose. Without clear approval, even on failure, the note is not saved."),
+            |d| &mut d.memory),
+        ("decision-methods", tr("Proposer d’enregistrer une méthode", "Suggest saving a method"), tr(
+            "Après une action réussie, envoie un extrait filtré de la demande et du résultat. Albert peut suggérer une méthode, sans l’enregistrer.",
+            "After a successful action, sends filtered excerpts of the request and result. Albert may suggest a method without saving it."),
+            |d| &mut d.methods),
+        ("decision-vision", tr("Vérifier une fenêtre par image", "Check a window by image"), tr(
+            "Envoie la demande et une capture déjà autorisée à OpenRouter, destinataire distinct du modèle principal. Tout ce qui est visible peut être transmis. Pas de nouvelle capture.",
+            "Sends the request and an already approved screenshot to OpenRouter, a separate destination from the main model. Anything visible may be shared. No new capture."),
+            |d| &mut d.vision),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{price, tr};
+    use super::{options, price, tr};
+    use crate::config::Decision;
     use serde_json::{json, Value};
+
+    #[test]
+    fn each_switch_has_its_own_flag_id_and_title() {
+        let none = Decision { filter_speech: false, ..Default::default() };
+        let list = options();
+        let mut seen = Vec::new();
+        for (id, title, about, flag) in list {
+            let mut d = none.clone();
+            *flag(&mut d) = true;
+            assert!(d.enabled() && !seen.contains(&d) && !about.is_empty(), "{id}");
+            assert_eq!(list.iter().filter(|o| o.0 == id || o.1 == title).count(), 1);
+            seen.push(d);
+        }
+        assert_eq!(seen.len(), 9);
+    }
 
     #[test]
     fn prices_are_per_million_but_extras_are_per_unit_and_unknown_is_not_free() {

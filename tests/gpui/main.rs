@@ -412,19 +412,48 @@ fn check_pickers(cx: &mut VisualTestContext, view: &Entity<Settings>) {
         v.page_scroll.set_offset(point(px(0.), px(-10000.)));
         cx.notify();
     });
-    let follow = tr("Décider de relancer l’écoute", "Decide whether to listen again");
-    let speech = tr("Filtrer les demandes vocales", "Filter voice requests");
-    for (switch, expected) in [(follow, (true,true)), (speech, (false,true)),
-        (follow, (false,false)), (speech, (true,false))] {
-        observe(cx, view);
-        let at = SWITCHES.with(|r| r.borrow()[switch].center());
-        assert!(cx.update(|_, cx| view.read(cx).page_scroll.bounds().contains(&at)));
-        click(cx, at);
-        cx.update(|_, cx| {
-            let d = &view.read(cx).cfg.decision;
-            assert_eq!((d.filter_speech, d.filter_follow_up), expected);
-        });
+    // Chaque interrupteur ne change que sa propre option, et revient en arrière.
+    type Get = fn(&config::Decision) -> bool;
+    let switches: [(&str, Get); 9] = [
+        (tr("Filtrer les demandes vocales", "Filter voice requests"), |d| d.filter_speech),
+        (tr("Décider de relancer l’écoute", "Decide whether to listen again"), |d| d.filter_follow_up),
+        (tr("Attendre la fin d’une phrase", "Wait for unfinished sentences"), |d| d.incomplete),
+        (tr("Détecter un nouveau sujet", "Detect a new topic"), |d| d.topic),
+        (tr("Adapter la longueur des réponses", "Adapt reply length"), |d| d.length),
+        (tr("Choisir les outils utiles", "Select useful tools"), |d| d.tools),
+        (tr("Valider une note de projet", "Confirm a project note"), |d| d.memory),
+        (tr("Proposer d’enregistrer une méthode", "Suggest saving a method"), |d| d.methods),
+        (tr("Vérifier une fenêtre par image", "Check a window by image"), |d| d.vision),
+    ];
+    let state = |cx: &mut VisualTestContext| cx.update(|_, cx| {
+        let d = &view.read(cx).cfg.decision;
+        switches.map(|(_, get)| get(d))
+    });
+    let start = state(cx);
+    assert_eq!(start, [true, false, false, false, false, false, false, false, false]);
+    for (n, (switch, _)) in switches.iter().enumerate() {
+        for _ in 0..2 {
+            observe(cx, view);
+            let mut at = SWITCHES.with(|r| r.borrow()[switch].center());
+            let page = cx.update(|_, cx| view.read(cx).page_scroll.bounds());
+            if !page.contains(&at) {
+                view.update_in(cx, |v, _, cx| {
+                    let y = v.page_scroll.offset().y + page.center().y - at.y;
+                    v.page_scroll.set_offset(point(px(0.), if y > px(0.) { px(0.) } else { y }));
+                    cx.notify();
+                });
+                observe(cx, view);
+                at = SWITCHES.with(|r| r.borrow()[switch].center());
+            }
+            assert!(cx.update(|_, cx| view.read(cx).page_scroll.bounds().contains(&at)), "{switch}");
+            let before = state(cx);
+            click(cx, at);
+            let mut expected = before;
+            expected[n] = !expected[n];
+            assert_eq!(state(cx), expected, "{switch}");
+        }
     }
+    assert_eq!(state(cx), start);
     view.update_in(cx, |v, _, cx| { v.page_scroll.set_offset(Point::default()); cx.notify(); });
     for label in [tr("Par défaut", "Default"), tr("Désactivé", "Off")] {
         let (scene, words) = observe(cx, view);

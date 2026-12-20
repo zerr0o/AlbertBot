@@ -1,7 +1,10 @@
 //! API Decisions d'OpenRouter. Ni conversation, ni outils, ni seuil métier ici.
 use crate::config::{Config, OPENROUTER};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
+
+pub(crate) type Questions = BTreeMap<String, String>;
+pub(crate) type Answers = BTreeMap<String, f64>;
 
 fn http() -> Option<reqwest::Client> {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().ok()
@@ -34,7 +37,7 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(cfg: &Config) -> Option<Self> {
-        if cfg.decision.provider.is_empty() || !(cfg.decision.filter_speech || cfg.decision.filter_follow_up) { return None; }
+        if cfg.decision.provider.is_empty() || !cfg.decision.enabled() { return None; }
         Some(Self { http: http()?, url: format!("{OPENROUTER}/decisions"), #[cfg(test)] mock: false })
     }
 
@@ -45,6 +48,13 @@ impl Client {
 
     /// Probabilité de « oui » à une question binaire. Aucune valeur par défaut en cas de refus.
     pub(crate) async fn probability(&self, cfg: &Config, state: impl serde::Serialize, question: &str, budget: Duration) -> Option<f64> {
+        self.probabilities(cfg, state, &Questions::from([("check".into(), question.into())]), budget).await?.get("check").copied()
+    }
+
+    /// Un seul aller-retour ; une réponse absente, invalide ou refusée n'annule pas les autres.
+    pub(crate) async fn probabilities(&self, cfg: &Config, state: impl serde::Serialize, questions: &Questions,
+        budget: Duration) -> Option<Answers> {
+        if questions.is_empty() { return None; }
         let choice = &cfg.decision;
         if !valid_id(&choice.model) { return None; }
         // Relire la clé : son effacement dans le coffre est immédiat, même avant Appliquer.
@@ -52,14 +62,20 @@ impl Client {
         let token: String = if self.mock { "mock-token".into() } else { return None };
         #[cfg(not(test))]
         let token = key(cfg, &choice.provider)?;
+        let items: serde_json::Map<_, _> = questions.iter().map(|(name, instruction)|
+            (name.clone(), json!({"type":"noul", "instructions":instruction}))).collect();
         let request = self.http.post(&self.url).bearer_auth(token).timeout(budget).json(&json!({
-            "model": choice.model, "state": state,
-            "questions": {"check":{"type":"noul", "instructions":question}}
+            "model": choice.model, "state": state, "questions": items
         }));
         let body = read(request, 32 * 1024).await?;
-        let answer = &body["answers"]["check"];
-        if !body["error"].is_null() || answer["type"] != "noul" { return None; }
-        answer["noul"].as_f64().filter(|p| (0.0..=1.0).contains(p))
+        if !body["error"].is_null() { return None; }
+        let answers = body["answers"].as_object()?;
+        Some(questions.keys().filter_map(|name| {
+            let answer = answers.get(name)?;
+            if answer["type"] != "noul" { return None; }
+            let p = answer["noul"].as_f64().filter(|p| (0.0..=1.0).contains(p))?;
+            Some((name.clone(), p))
+        }).collect())
     }
 }
 

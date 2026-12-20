@@ -24,6 +24,39 @@ fn is_wake(text: &str) -> bool {
 }
 const START_LIMIT: Duration = Duration::from_secs(5);
 const GAP: Duration = Duration::from_millis(450);
+/// Jugement « phrase inachevée » : au-delà, comportement habituel (envoi).
+const VERDICT_LIMIT: Duration = Duration::from_millis(1_500);
+/// Attente de la suite d’une phrase jugée inachevée, sans nouveau bip.
+const CONTINUE_LIMIT: Duration = Duration::from_secs(3);
+/// Plafond commun à la phrase et à sa suite (16 kHz).
+const TOTAL_SAMPLES: usize = 60 * 16_000;
+
+/// Interrompre la session abandonne aussi le jugement en cours.
+struct Verdict { rx: oneshot::Receiver<bool>, task: tokio::task::AbortHandle }
+
+impl Drop for Verdict {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
+/// Phrase finale qui semble inachevée : jugement local à la session, puis
+/// une seule attente de la suite. Jamais de second jugement ni d’envoi partiel.
+struct Fragment {
+    text: String,
+    /// Échantillons 16 kHz déjà transcrits.
+    spoken: usize,
+    verdict: Option<Verdict>,
+    /// Fin de l’attente, une fois la phrase jugée inachevée.
+    until: Option<Instant>,
+}
+
+fn continue_hint() -> &'static str {
+    tr("Continuez · touche de parole pour annuler", "Go on · talk key to cancel")
+}
+
+/// Fin d’une phrase coupée (« … », « ... », virgule) retirée avant la suite.
+fn join(first: &str, rest: &str) -> String {
+    format!("{} {}", first.trim_end_matches(|c: char| c.is_whitespace() || "….,".contains(c)), rest.trim())
+}
 
 #[derive(Debug, PartialEq)]
 enum Action { Wait, Reset, End, Suspend, Error, Send(String) }
@@ -46,6 +79,9 @@ pub(super) struct Session {
     samples: Vec<f32>,
     /// Rétablie à la fin de chaque capture ou à l’abandon de la session.
     mute: crate::sysaudio::CaptureMute,
+    /// Échantillons 16 kHz du dernier énoncé envoyé au décodage.
+    decoded_len: usize,
+    fragment: Option<Fragment>,
 }
 
 fn words(text: &str) -> String {
@@ -99,6 +135,7 @@ impl Session {
             phase, follow_up, dialogue: Default::default(), shown, issued: now,
             listening: None, last_audio: now, utterance: Utterance::default(),
             decoding: None, live: LiveText::default(), samples: Vec::new(), mute: Default::default(),
+            decoded_len: 0, fragment: None,
         }
     }
 
@@ -181,7 +218,8 @@ impl Session {
         self.trace(d, now, "hf_captured");
         self.listening = None;
         if self.awake() {
-            if config::get().audio.cues { d.voice.cue(false); }
+            // La suite d’une phrase inachevée ne rejoue aucun bip.
+            if config::get().audio.cues && self.fragment.is_none() { d.voice.cue(false); }
             d.hud.status(hud::State::Thinking, tr("Transcription · touche de parole pour annuler", "Transcribing · talk key to cancel"));
         }
     }
@@ -190,7 +228,7 @@ impl Session {
         // Dans la première seconde de reprise (500 ms de silence inclus), un
         // son bref peut être du bruit ou un vrai « oui ». Vérifier sans couper
         // le micro, changer de témoin ni renouveler le délai de cinq secondes.
-        let early = self.follow_up && self.listening.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1));
+        let early = self.follow_up && self.fragment.is_none() && self.listening.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1));
         self.live = LiveText::default(); // annuler l’aperçu avant de demander le moteur
         if !early { self.finish_capture(d, now); }
         self.issued = now;
@@ -217,6 +255,7 @@ impl Session {
                         self.trace(d, now, "hf_empty");
                     } else {
                         let action = self.decoded(&text, &d.hud, now);
+                        let action = if checking { action } else { self.settle(d, action, now) };
                         if checking && matches!(action, Action::Send(_)) { self.finish_capture(d, now); }
                         // Veille : réarmer tout de suite sous le témoin vérifié ci-dessus.
                         if !self.awake() { self.arm(d, now); }
@@ -244,9 +283,8 @@ impl Session {
             self.phase = Phase::Request;
             if config::get().audio.cues { d.voice.wake_cue(); }
         }
-        let cap = d.native_rate as usize / 2;
         let Some(started) = self.listening else {
-            if d.voice.wake_pending() {
+            if d.voice.wake_pending() || (self.fragment.is_some() && !d.voice.quiet_for_listening(false)) {
                 return if now.duration_since(self.issued) > Duration::from_secs(2) { self.reset(d, now, "hf_output") } else { Action::Wait };
             }
             // Commencer à neuf, sans le pré-roll de la touche ni le mot « Albert ».
@@ -258,25 +296,26 @@ impl Session {
             self.arm(d, now);
             return Action::Wait;
         };
-        self.samples.clear();
-        {
-            let mut audio = d.audio_state.lock().expect("audio");
-            if let Some(buf) = &mut audio.hands_free {
-                std::mem::swap(&mut self.samples, buf);
-            } else {
-                drop(audio);
-                return self.standby(d, now, "hf_audio_gap");
-            }
-        }
-        if self.samples.len() >= cap { return self.standby(d, now, "hf_overflow"); }
-        // Un tick retardé n'est pas une panne du micro si les échantillons sont là.
-        let pending = Duration::from_secs_f64(self.samples.len() as f64 / d.native_rate as f64);
-        if now.duration_since(self.last_audio) > GAP + pending { return self.standby(d, now, "hf_audio_gap"); }
-        if self.samples.is_empty() { return Action::Wait; }
-        self.last_audio = now;
         let wake = self.phase == Phase::Wake;
         let kind = if wake { Kind::Wake } else if self.follow_up { Kind::Reply } else { Kind::Request };
-        match self.utterance.feed(&self.samples, d.native_rate, kind) {
+        let segment = match self.drain(d, now) {
+            Err(action) => return action,
+            Ok(false) if self.fragment.is_none() => return Action::Wait,
+            Ok(false) => Segment::Waiting,
+            Ok(true) => self.utterance.feed(&self.samples, d.native_rate, kind),
+        };
+        if let Some(first) = &self.fragment {
+            let heard = match &segment {
+                Segment::Speech(samples) => samples.len(),
+                _ => self.utterance.live_samples().len() * 16_000 / d.native_rate.max(1) as usize,
+            };
+            if first.spoken + heard > TOTAL_SAMPLES { return self.give_up(d, now, "hf_too_long", too_long()); }
+            // La parole déjà commencée prime sur un verdict arrivé pendant ce bloc.
+            if matches!(segment, Segment::Waiting) && !self.utterance.active() {
+                return self.continuation(d, now);
+            }
+        }
+        match segment {
             Segment::Waiting if !wake && !self.utterance.active() && now.duration_since(started) >= START_LIMIT => {
                 // Désarmer et rétablir la sortie avant le bip, sans simuler une transcription.
                 d.audio_state.lock().expect("audio").hands_free = None;
@@ -297,36 +336,129 @@ impl Session {
                 }
                 Action::Wait
             }
-            Segment::TooLong => {
-                self.trace(d, now, "hf_too_long");
-                self.live = LiveText::default();
-                // Revenir en veille en conservant la garde de fin de phrase :
-                // la suite de la demande ne peut pas servir de mot de réveil.
-                d.audio_state.lock().expect("audio").hands_free = None;
-                self.mute = Default::default();
-                self.phase = Phase::Wake;
-                self.follow_up = false;
-                self.dialogue = Default::default();
-                self.listening = None;
-                self.issued = now;
-                self.shown = d.hud.present(hud::State::Listening, &format!("{} · {}", tr(
-                    "Plus de 60 s · rien envoyé. Utilisez la touche", "Over 60 s · nothing sent. Hold the talk key"), listen_hint()));
-                Action::Wait
-            }
+            Segment::TooLong => self.give_up(d, now, "hf_too_long", too_long()),
             Segment::Discard if wake => Action::Wait,
             Segment::Discard => self.reset(d, now, "hf_discard"),
             // Ne jamais écraser une transcription encore en cours (p. ex. « annule »).
             Segment::Speech(_) if self.decoding.is_some() => self.standby(d, now, "hf_overflow"),
-            Segment::Speech(samples) => {
-                let tx = self.begin_decode(d, now);
-                tokio::task::spawn_blocking(move || {
-                    let text = stt::transcribe_loaded(&samples, || tx.is_closed()).ok();
-                    let _ = tx.send(text);
-                });
-                Action::Wait
-            }
+            Segment::Speech(samples) => self.transcribe(d, now, samples),
         }
     }
+
+    /// Vide le tampon du micro. `Ok(false)` : rien de neuf ; `Err` : trou de
+    /// flux ou débordement, avec l’action de repli.
+    fn drain(&mut self, d: &Deps, now: Instant) -> Result<bool, Action> {
+        self.samples.clear();
+        {
+            let mut audio = d.audio_state.lock().expect("audio");
+            if let Some(buf) = &mut audio.hands_free {
+                std::mem::swap(&mut self.samples, buf);
+            } else {
+                drop(audio);
+                return Err(self.standby(d, now, "hf_audio_gap"));
+            }
+        }
+        if self.samples.len() >= d.native_rate as usize / 2 { return Err(self.standby(d, now, "hf_overflow")); }
+        // Un tick retardé n'est pas une panne du micro si les échantillons sont là.
+        let pending = Duration::from_secs_f64(self.samples.len() as f64 / d.native_rate as f64);
+        if now.duration_since(self.last_audio) > GAP + pending { return Err(self.standby(d, now, "hf_audio_gap")); }
+        if self.samples.is_empty() { return Ok(false); }
+        self.last_audio = now;
+        Ok(true)
+    }
+
+    fn transcribe(&mut self, d: &Deps, now: Instant, samples: Vec<f32>) -> Action {
+        self.decoded_len = samples.len();
+        let tx = self.begin_decode(d, now);
+        tokio::task::spawn_blocking(move || {
+            let text = stt::transcribe_loaded(&samples, || tx.is_closed()).ok();
+            let _ = tx.send(text);
+        });
+        Action::Wait
+    }
+
+    /// Désarme le micro et rétablit la sortie, sans bip ni changement de témoin.
+    fn disarm(&mut self, d: &Deps) {
+        d.audio_state.lock().expect("audio").hands_free = None;
+        self.mute = Default::default();
+        self.listening = None;
+        self.utterance = Utterance::default();
+        self.live = LiveText::default();
+    }
+
+    /// Abandon sans envoi : retour en veille sous un message local, en
+    /// conservant la garde de fin de phrase (la suite ne sert pas de réveil).
+    fn give_up(&mut self, d: &Deps, now: Instant, code: &'static str, message: &str) -> Action {
+        self.trace(d, now, code);
+        self.live = LiveText::default();
+        d.audio_state.lock().expect("audio").hands_free = None;
+        self.mute = Default::default();
+        self.fragment = None;
+        self.phase = Phase::Wake;
+        self.follow_up = false;
+        self.dialogue = Default::default();
+        self.listening = None;
+        self.issued = now;
+        self.shown = d.hud.present(hud::State::Listening, &format!("{message} · {}", listen_hint()));
+        Action::Wait
+    }
+
+    /// Phrase finale d’une demande ou d’une relance. Seule une phrase
+    /// admissible est jugée ; sa suite éventuelle est jointe, envoyée une fois.
+    fn settle(&mut self, d: &Deps, action: Action, now: Instant) -> Action {
+        let Some(first) = self.fragment.take() else {
+            let Action::Send(text) = action else { return action };
+            if !self.checkable(&text) { return Action::Send(text); }
+            let (tx, rx) = oneshot::channel();
+            let (agent, asked) = (d.agent.clone(), text.clone());
+            let task = tokio::spawn(async move { let _ = tx.send(agent.unfinished(&asked).await); }).abort_handle();
+            let verdict = Some(Verdict { rx, task });
+            self.fragment = Some(Fragment { text, spoken: self.decoded_len, verdict, until: None });
+            self.shown = d.hud.listen(hud::Face::Strip, continue_hint());
+            self.issued = now;
+            return Action::Wait;
+        };
+        // « annule », fin d’échange ou suspension dits en suite : rien n’est envoyé.
+        let Action::Send(rest) = action else { return action };
+        let text = join(&first.text, &rest);
+        if crate::confirm::safe_text(&text) { Action::Send(text) } else { Action::Reset }
+    }
+
+    fn checkable(&self, text: &str) -> bool {
+        let cfg = config::get();
+        self.phase == Phase::Request && cfg.decision.incomplete && !cfg.decision.provider.is_empty()
+            && self.decoded_len + 16_000 < TOTAL_SAMPLES
+            && crate::confirm::safe_text(text.trim()) && super::can_check_fragment(text)
+    }
+
+    /// Même bandeau et même capture pour le jugement et la suite éventuelle.
+    fn continuation(&mut self, d: &Deps, now: Instant) -> Action {
+        let first = self.fragment.as_mut().expect("phrase en attente");
+        if let Some(v) = &mut first.verdict {
+            match v.rx.try_recv() {
+                Ok(true) => {
+                    first.verdict = None;
+                    first.until = Some(now + CONTINUE_LIMIT);
+                }
+                Err(oneshot::error::TryRecvError::Empty) if now.duration_since(self.issued) < VERDICT_LIMIT => (),
+                // Phrase complète, refus, erreur ou délai sans suite : envoi habituel.
+                _ => {
+                    let text = std::mem::take(&mut first.text);
+                    self.fragment = None;
+                    self.disarm(d);
+                    return Action::Send(text);
+                }
+            }
+        }
+        if first.until.is_some_and(|t| now >= t) {
+            return self.give_up(d, now, "hf_timeout", tr("Phrase inachevée · rien exécuté", "Unfinished sentence · nothing executed"));
+        }
+        Action::Wait
+    }
+}
+
+fn too_long() -> &'static str {
+    tr("Plus de 60 s · rien envoyé. Utilisez la touche", "Over 60 s · nothing sent. Hold the talk key")
 }
 
 pub(super) fn enabled(cfg: &config::Config) -> bool {
@@ -392,7 +524,7 @@ impl Orchestrator {
             return;
         }
         let session = self.listener.as_mut().expect("écoute active");
-        let captured = session.awake() && session.decoding.is_some() && session.listening.is_none();
+        let captured = session.awake() && (session.decoding.is_some() || session.fragment.is_some()) && session.listening.is_none();
         if !self.deps.voice.quiet_for_listening(captured) {
             session.trace(&self.deps, now, "hf_output");
             self.drop_listener();
@@ -1454,6 +1586,248 @@ mod tests {
                 assert!(orch.listener.is_none() && orch.deps.hud.state() == hud::State::Error);
                 assert!(!std::fs::read_to_string(orch.deps.lat.path()).unwrap_or_default().contains("f4-private"));
             }).await;
+        }).await;
+    }
+
+    /// Phrase finale en cours de jugement, verdict piloté par le test.
+    fn judging(d: &Deps, now: Instant, text: &str, spoken: usize) -> (Session, oneshot::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let mut s = ready(d, now);
+        s.phase = Phase::Request;
+        drop(s.begin_decode(d, now));
+        s.decoding = None;
+        let (tx, rx) = oneshot::channel();
+        let job = tokio::spawn(std::future::pending::<()>());
+        let verdict = Some(Verdict { rx, task: job.abort_handle() });
+        s.fragment = Some(Fragment { text: text.into(), spoken, verdict, until: None });
+        s.shown = d.hud.listen(hud::Face::Strip, continue_hint());
+        assert_eq!(s.tick(d, now), Action::Wait);
+        assert!(s.listening.is_none() && d.audio_state.lock().unwrap().hands_free.is_none());
+        assert_eq!(d.hud.state(), hud::State::Listening);
+        s.shown.store(true, Ordering::Release);
+        assert_eq!(s.tick(d, now), Action::Wait);
+        (s, tx, job)
+    }
+
+    /// Verdict « inachevée » : invite locale acquittée, micro réarmé sans bip.
+    fn unfinished(d: &Deps, s: &mut Session, verdict: oneshot::Sender<bool>, now: Instant) {
+        verdict.send(true).unwrap();
+        assert_eq!(s.tick(d, now), Action::Wait);
+        assert_eq!(d.hud.state(), hud::State::Listening);
+        assert!(s.listening.is_some() && d.audio_state.lock().unwrap().hands_free.is_some());
+    }
+
+    fn quiet_cfg(cues: bool) -> Arc<config::Config> {
+        let mut cfg = (*config::get()).clone();
+        cfg.audio.cues = cues;
+        cfg.dictation.mute_output = false;
+        cfg.into()
+    }
+
+    #[test]
+    fn joined_text_drops_the_cut_mark_in_both_languages() {
+        assert_eq!(join("Envoie un message à…", " Paul pour dire que j’arrive."), "Envoie un message à Paul pour dire que j’arrive.");
+        assert_eq!(join("Send a message to... ", "Paul saying I’m late."), "Send a message to Paul saying I’m late.");
+        assert_eq!(join("Rappelle-moi de,", "acheter du pain"), "Rappelle-moi de acheter du pain");
+    }
+
+    #[tokio::test]
+    async fn unfinished_request_waits_silently_for_its_end_and_sends_it_once() {
+        Deps::simulated(async |d, queue, messages| {
+            config::TEST_CONFIG.sync_scope(quiet_cfg(true), || {
+                let t = Instant::now();
+                let (first, rest) = (tr("Envoie un message à…", "Send a message to…"), tr("Paul pour dire que j’arrive.", "Paul saying I’m on my way."));
+                let (mut s, verdict, _job) = judging(&d, t, first, 32_000);
+                queue.lock().unwrap().chunks.clear();
+                unfinished(&d, &mut s, verdict, t);
+                let sent: Vec<_> = messages.try_iter().filter(|m| matches!(m, hud::AppMsg::Status { detail, .. } if detail == continue_hint())).collect();
+                let [hud::AppMsg::Status { state: hud::State::Listening, detail, presented: Some(_), .. }] = &sent[..] else { panic!() };
+                assert_eq!(detail, continue_hint());
+                // Parole au-delà de l’attente : jamais coupée tant qu’elle dure.
+                for i in 1..=70 {
+                    mic(&d, 0.3);
+                    assert_eq!(s.tick(&d, t + Duration::from_millis(50 * i)), Action::Wait);
+                }
+                assert!(s.utterance.active());
+                let end = t + Duration::from_secs(4);
+                let tx = s.begin_decode(&d, end);
+                assert!(s.listening.is_none() && d.audio_state.lock().unwrap().hands_free.is_none());
+                assert!(queue.lock().unwrap().chunks.is_empty(), "aucun bip pour la suite");
+                tx.send(Some(rest.into())).unwrap();
+                assert_eq!(s.tick(&d, end), Action::Send(join(first, rest)));
+                assert!(s.fragment.is_none());
+                assert!(!std::fs::read_to_string(d.lat.path()).unwrap_or_default().contains(rest));
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn unfinished_without_continuation_sends_nothing_and_says_so() {
+        Deps::simulated(async |d, queue, messages| {
+            config::TEST_CONFIG.sync_scope(quiet_cfg(false), || {
+                let t = Instant::now();
+                let (mut s, verdict, _job) = judging(&d, t, tr("Supprime la note Zorglub", "Delete the Zorglub note"), 16_000);
+                queue.lock().unwrap().chunks.clear();
+                unfinished(&d, &mut s, verdict, t);
+                messages.try_iter().for_each(drop);
+                for i in 1..=60 {
+                    mic(&d, 0.);
+                    assert_eq!(s.tick(&d, t + Duration::from_millis(50 * i)), Action::Wait);
+                }
+                assert!(!s.awake() && !s.follow_up && s.fragment.is_none() && s.decoding.is_none());
+                assert!(d.audio_state.lock().unwrap().hands_free.is_none() && queue.lock().unwrap().chunks.is_empty());
+                let Some(hud::AppMsg::Status { detail, presented: Some(_), .. }) = messages.try_iter().last() else { panic!() };
+                assert!(detail.contains(tr("rien exécuté", "nothing executed")));
+                let log = std::fs::read_to_string(d.lat.path()).unwrap();
+                assert!(log.contains("hf_timeout") && !log.contains("Zorglub"));
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn complete_refused_or_slow_verdict_sends_the_first_text_once_as_usual() {
+        Deps::simulated(async |d, _, _| {
+            config::TEST_CONFIG.sync_scope(quiet_cfg(false), || {
+                let text = tr("Quelle est la météo demain ?", "What is the weather tomorrow?");
+                for case in 0..3 {
+                    let t = Instant::now();
+                    let (mut s, verdict, _job) = judging(&d, t, text, 16_000);
+                    // Verdict sans reprise de parole : une seule demande.
+                    assert!(s.listening.is_some());
+                    let mut at = t;
+                    for i in 1..=if case == 2 { 29 } else { 10 } {
+                        mic(&d, 0.);
+                        at = t + Duration::from_millis(50 * i);
+                        assert_eq!(s.tick(&d, at), Action::Wait);
+                    }
+                    match case {
+                        0 => verdict.send(false).unwrap(),
+                        1 => drop(verdict),
+                        _ => at = t + VERDICT_LIMIT,
+                    }
+                    assert_eq!(s.tick(&d, at), Action::Send(text.into()));
+                    assert!(s.fragment.is_none() && s.listening.is_none());
+                    assert!(d.audio_state.lock().unwrap().hands_free.is_none());
+                }
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn continuing_speech_beats_a_complete_verdict_without_a_second_cue() {
+        Deps::simulated(async |d, queue, messages| {
+            config::TEST_CONFIG.sync_scope(quiet_cfg(false), || {
+                let t = Instant::now();
+                let first = tr("Ajoute à ma liste", "Add to my list");
+                let rest = tr("du pain", "bread");
+                let (mut s, verdict, _job) = judging(&d, t, first, 16_000);
+                queue.lock().unwrap().chunks.clear();
+                messages.try_iter().for_each(drop);
+                for i in 1..=10 {
+                    mic(&d, 0.3);
+                    assert_eq!(s.tick(&d, t + Duration::from_millis(50 * i)), Action::Wait);
+                }
+                assert!(s.utterance.active());
+                verdict.send(false).unwrap();
+                let now = t + Duration::from_millis(550);
+                mic(&d, 0.3);
+                assert_eq!(s.tick(&d, now), Action::Wait);
+                s.begin_decode(&d, now).send(Some(rest.into())).unwrap();
+                assert_eq!(s.tick(&d, now), Action::Send(join(first, rest)));
+                assert!(queue.lock().unwrap().chunks.is_empty());
+                assert!(!messages.try_iter().any(|m| matches!(m, hud::AppMsg::Status { state: hud::State::Listening, .. })));
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn continuation_respects_cancel_cap_and_lost_overlay() {
+        Deps::simulated(async |d, _, _| {
+            config::TEST_CONFIG.sync_scope(quiet_cfg(false), || {
+                let t = Instant::now();
+                let first = tr("Envoie à Paul", "Send Paul");
+                // « annule » dit en suite : rien n’est envoyé.
+                let (mut s, verdict, _job) = judging(&d, t, first, 16_000);
+                unfinished(&d, &mut s, verdict, t);
+                s.begin_decode(&d, t).send(Some(tr("Annule.", "Cancel.").into())).unwrap();
+                assert_eq!(s.tick(&d, t), Action::Reset);
+                // Plafond commun de 60 s : la suite qui le dépasse n’envoie rien.
+                let (mut s, verdict, _job) = judging(&d, t, first, TOTAL_SAMPLES - 8_000);
+                unfinished(&d, &mut s, verdict, t);
+                for i in 1..=40 {
+                    mic(&d, 0.3);
+                    assert_eq!(s.tick(&d, t + Duration::from_millis(50 * i)), Action::Wait);
+                    if !s.awake() { break; }
+                }
+                assert!(!s.awake() && s.fragment.is_none() && d.audio_state.lock().unwrap().hands_free.is_none());
+                assert!(std::fs::read_to_string(d.lat.path()).unwrap().contains("hf_too_long"));
+                // Perte du témoin : abandon immédiat, même après un verdict positif.
+                let (mut s, verdict, _job) = judging(&d, t, first, 16_000);
+                verdict.send(true).unwrap();
+                s.shown.store(false, Ordering::Release);
+                assert_eq!(s.tick(&d, t), Action::Reset);
+                // Bandeau remplacé pendant le jugement : abandon.
+                let (mut s, _verdict, _job) = judging(&d, t, first, 16_000);
+                d.hud.status(hud::State::Ready, "");
+                assert_eq!(s.tick(&d, t), Action::Reset);
+            });
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn escape_during_the_verdict_aborts_it_and_never_sends() {
+        Deps::simulated(async |d, _, _| {
+            let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
+            let t = Instant::now();
+            let (s, verdict, job) = judging(&orch.deps, t, tr("Écris à", "Write to"), 16_000);
+            orch.listener = Some(s);
+            orch.escape(Some(t));
+            assert!(orch.listener.is_none() && orch.turn.is_none());
+            assert!(job.await.unwrap_err().is_cancelled());
+            assert!(verdict.send(true).is_err());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn only_an_eligible_final_request_is_judged() {
+        Deps::simulated(async |d, _, _| {
+            let t = Instant::now();
+            let text = tr("Envoie un message à", "Send a message to");
+            let mut cfg = (*config::get()).clone();
+            cfg.decision.incomplete = false;
+            config::TEST_CONFIG.sync_scope(cfg.clone().into(), || {
+                let mut s = ready(&d, t);
+                s.phase = Phase::Request;
+                assert_eq!(s.settle(&d, Action::Send(text.into()), t), Action::Send(text.into()));
+                assert!(s.fragment.is_none());
+            });
+            cfg.decision.incomplete = true;
+            config::TEST_CONFIG.sync_scope(cfg.clone().into(), || {
+                let mut s = ready(&d, t);
+                s.phase = Phase::Request;
+                assert!(!s.checkable(text), "pas de reprise sans compte de décision");
+                s.disarm(&d);
+            });
+            cfg.decision.provider = "mock".into();
+            config::TEST_CONFIG.sync_scope(cfg.into(), || {
+                let mut s = ready(&d, t);
+                assert_eq!(s.settle(&d, Action::Reset, t), Action::Reset);
+                // Veille : jamais jugée.
+                assert_eq!(s.settle(&d, Action::Send(text.into()), t), Action::Send(text.into()));
+                s.phase = Phase::Request;
+                s.decoded_len = TOTAL_SAMPLES - 8_000;
+                assert_eq!(s.settle(&d, Action::Send(text.into()), t), Action::Send(text.into()));
+                s.decoded_len = 16_000;
+                for local in ["quelle heure est-il ?", "Read my notifications", "Questions", "Next question", "Réponse : test"] {
+                    assert!(!super::super::can_check_fragment(local), "{local}");
+                }
+                s.disarm(&d);
+                assert_eq!(s.settle(&d, Action::Send(text.into()), t), Action::Wait);
+                assert!(s.fragment.as_ref().is_some_and(|f| f.verdict.is_some() && f.text == text));
+                assert_eq!(d.hud.state(), hud::State::Listening);
+                assert_eq!(s.tick(&d, t), Action::Wait);
+                assert!(d.audio_state.lock().unwrap().hands_free.is_none());
+                assert_eq!(s.tick(&d, t + Duration::from_millis(2_100)), Action::Reset);
+            });
         }).await;
     }
 

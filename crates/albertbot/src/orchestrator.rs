@@ -67,6 +67,19 @@ fn choose_question(mut list: Vec<crate::subagents::Question>, previous: Option<&
     Some(list.swap_remove(index))
 }
 
+fn mission_questions(text: &str) -> (bool, bool) {
+    let request = plain_request(text);
+    let next = matches!(request.as_str(), "question suivante" | "next question");
+    let ask = next || matches!(request.as_str(), "questions" | "mes questions" | "lis les questions" | "lis mes questions" | "my questions" | "read questions" | "read my questions");
+    (ask, next)
+}
+
+/// Les raccourcis locaux et les réponses aux missions ne partent pas vers Decisions.
+fn can_check_fragment(text: &str) -> bool {
+    !mission_questions(text).0 && question_answer(text).is_none() && !asks_for_notifications(text)
+        && asks_for_clock(text).is_none() && !hands_free::ends_exchange(text, &config::get().audio.end_phrases)
+}
+
 fn asks_for_notifications(text: &str) -> bool {
     matches!(plain_request(text).as_str(), "notifications" | "mes notifications" | "lis mes notifications" | "lis les notifications" |
         "lis moi les notifications" | "lis moi mes notifications" | "quelles sont mes notifications" |
@@ -714,9 +727,7 @@ impl Orchestrator {
                 }
             };
             if voice.faults.failed() || turn_cancel.load(Ordering::Acquire) { return; }
-            let request = plain_request(&text);
-            let next = matches!(request.as_str(), "question suivante" | "next question");
-            let ask = next || matches!(request.as_str(), "questions" | "mes questions" | "lis les questions" | "lis mes questions" | "my questions" | "read questions" | "read my questions");
+            let (ask, next) = mission_questions(&text);
             if ask || (tap && crate::inbox::visible_count() == 0) {
                 let mut receipt = receipt.lock().expect("question");
                 if turn_cancel.load(Ordering::Acquire) || !hud::session_unlocked() { return; }

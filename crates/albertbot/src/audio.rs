@@ -140,7 +140,7 @@ impl Playback {
 pub struct AudioState {
     pub(crate) mic: Option<input::Mic>,
     pub recording: bool,
-    /// Anneau du pré-roll (~0,48 s) : garde le début de l'énoncé avant l'appui PTT.
+    /// Anneau du pré-roll (désactivé par défaut) : garde le début de l'énoncé avant l'appui PTT.
     pub preroll: VecDeque<f32>,
     pub capture: Vec<f32>,
     pub preroll_cap: usize,

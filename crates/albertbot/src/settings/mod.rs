@@ -357,7 +357,7 @@ impl Settings {
             self.save_error = Some(e);
             return;
         }
-        if (self.cfg.decision.filter_speech || self.cfg.decision.filter_follow_up)
+        if self.cfg.decision.enabled()
             && !self.cfg.decision.provider.is_empty() && crate::decision::key(&self.cfg, &self.cfg.decision.provider).is_none() {
             self.note.clear();
             self.save_error = Some(tr("Décision : ajoutez une clé OpenRouter ou désactivez les décisions.",
