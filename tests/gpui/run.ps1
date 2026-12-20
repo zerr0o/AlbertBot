@@ -120,7 +120,10 @@ function Prepare-Form {
     $fields = Replace-One $fields $inputFn ($inputFn + ' FIELD.set(Some(state.entity_id()));')
     $fields += (Slice $s 'pub fn unique_name<' '/// Une modification externe') + (Slice $s 'fn apply_theme(' 'struct Speaker(')
     $render = Slice $s 'impl Render for Settings {' '/// Impose les jetons Studio'
-    $render = Replace-One $render (Slice $render 'let page = match self.page {' "        div()`n            .size_full()") 'let page = match self.page { Page::Install => install::render(self, cx), Page::Model => model::render(self, window, cx), _ => panic!("unexpected page") };'
+    $toolPage = Read-Source (Join-Path $src 'settings/pages.rs')
+    Save-Probe 'tools_view.rs' ((Slice $toolPage 'use super::ui::' 'pub struct Behavior {') +
+        (Slice $toolPage 'impl Tools {' 'impl Behavior {') + (Slice $toolPage 'fn add_dir(' 'pub fn render_behavior('))
+    $render = Replace-One $render (Slice $render 'let page = match self.page {' "        div()`n            .size_full()") 'let page = match self.page { Page::Tools => pages::render_tools(self, cx), Page::Install => install::render(self, cx), Page::Model => model::render(self, window, cx), _ => panic!("unexpected page") };'
     # Vrais contrôles de navigation, observateurs du clavier et pied. Exclure les accès
     # au profil et le rafraîchissement périodique, qui masquerait une régression.
     $pages = Slice $s '#[derive(Clone, Copy, PartialEq)]' 'pub struct Settings {'

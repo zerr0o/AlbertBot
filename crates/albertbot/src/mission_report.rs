@@ -261,6 +261,26 @@ pub(super) fn complete_handoff(original: &str, fix: &str) -> Option<String> {
     Some(Value::Object(map).to_string())
 }
 
+/// Une réponse littérale explicitement demandée sans outil est son propre résultat.
+/// Ne pas accepter une simple affirmation de réussite pour une opération externe.
+pub(super) fn requested_reply(task: &str, raw: &str) -> bool {
+    let Some(map) = parse_json(raw) else { return false };
+    if field(&map, "status") != "done" || field(&map, "requires") != "none"
+        || !field(&map, "blocker").is_empty() || !field(&map, "next_action").is_empty() { return false; }
+    let headline = field(&map, "headline");
+    let summary = field(&map, "summary");
+    let answer = if headline.is_empty() { &summary } else { &headline };
+    if answer.is_empty() || (!summary.is_empty() && &summary != answer) || safe_line(answer, FIELD) != *answer {
+        return false;
+    }
+    let Some((before, after)) = task.split_once(answer.as_str()) else { return false };
+    let quoted = [('«', '»'), ('“', '”'), ('"', '"')].iter().any(|&(open, close)|
+        before.trim_end().ends_with(open) && after.trim_start().starts_with(close));
+    let instruction = norm(&format!("{before} {after}"));
+    quoted && has_any(&instruction, &["sans outil", "sans utiliser d'outil", "without tools", "without using tools", "no tools"])
+        && has_any(&instruction, &["réponse finale", "réponds", "répondre", "final answer", "final reply", "reply with", "reply only"])
+}
+
 fn user_handoff(raw: &str) -> Option<bool> {
     let map = parse_json(raw)?;
     if field(&map, "status") != "done" || field(&map, "requires") != "user" || !field(&map, "blocker").is_empty() { return None; }

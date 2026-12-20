@@ -1,6 +1,6 @@
 //! Outils fichiers : lire, lister, écrire, modifier, déplacer, supprimer.
-//! Libres dans les dossiers autorisés ; confirmation ailleurs et pour toute
-//! modification des réglages ou des skills d'AlbertBot.
+//! Accès global ou limité à la liste, même sans confirmation. Réglages privés
+//! exclus dans les deux cas, écritures de skills soumises au mode d’accord.
 //! La suppression envoie à la corbeille.
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -84,8 +84,7 @@ fn entry(path: &Path, exists: bool) -> (Key, Expected) {
 
 pub struct Files {
     pub allowed_dirs: Vec<String>,
-    /// Faux : l'utilisateur a levé la confirmation hors des dossiers autorisés.
-    pub ask_outside: bool,
+    pub allowed_only: bool,
     pub work_dir: PathBuf,
     pub ask_powershell: bool,
     pub shell_timeout_s: u64,
@@ -121,9 +120,9 @@ impl Files {
         let protected = |p: PathBuf| lower(&access::resolve(&p.display().to_string(), Path::new("")));
         Self {
             allowed_dirs,
-            ask_outside: cfg.ask_outside,
+            allowed_only: cfg.allowed_only,
             work_dir: access::work_dir(&cfg.allowed_dirs),
-            ask_powershell: cfg.ask_powershell,
+            ask_powershell: cfg.ask_powershell && !cfg.no_confirmations,
             shell_timeout_s: cfg.shell_timeout_s.unwrap_or(60),
             settings: protected(crate::config::path()),
             skills: protected(crate::config::skills_dir()),
@@ -136,18 +135,20 @@ impl Files {
     pub(super) fn simulated(ok: &Path, projects: &Path) -> Self {
         let ok = ok.canonicalize().expect("dossier de test");
         Self {
-            allowed_dirs: vec![show(&ok)], ask_outside: true, work_dir: ok.clone(),
+            allowed_dirs: vec![show(&ok)], allowed_only: true, work_dir: ok.clone(),
             ask_powershell: crate::config::Files::default().ask_powershell, shell_timeout_s: 8,
             settings: lower(&ok.join("albertbot.toml")), skills: lower(&ok.join("skills")),
             projects: lower(&access::resolve(&projects.display().to_string(), Path::new(""))),
         }
     }
 
-    /// Hors des dossiers autorisés (si demandé), ou modification des skills ou de leur dossier parent.
+    fn outside(&self, path: &Path) -> bool {
+        self.allowed_only && !access::is_allowed(path, &self.allowed_dirs)
+    }
+
     fn needs_ok(&self, path: &Path, write: bool) -> bool {
         let p = lower(path);
-        (self.ask_outside && !access::is_allowed(path, &self.allowed_dirs))
-            || (write && (p.starts_with(&self.skills) || self.skills.starts_with(p)))
+        write && (p.starts_with(&self.skills) || self.skills.starts_with(p))
     }
 
     /// Résout les chemins. Si l'un d'eux l'exige, une seule question couvre
@@ -164,6 +165,12 @@ impl Files {
         if paths.iter().map(|p| lower(p)).any(|p| private.iter().any(|f| **f == p || (write && f.starts_with(&p)))) {
             ctx.deny();
             bail!(crate::i18n::tr("Fichier protégé. Utilisez les Réglages d’AlbertBot.", "Protected file. Use AlbertBot Settings."));
+        }
+        // Une restriction de périmètre n’est pas une demande de confirmation.
+        if paths.iter().any(|p| self.outside(p)) {
+            ctx.deny();
+            bail!(crate::i18n::tr("Dossier hors liste. Modifiez l’accès dans Réglages → Outils.",
+                "Folder not allowed. Change folder access in Settings → Tools."));
         }
         if paths.iter().any(|p| self.needs_ok(p, write)) {
             let spoken = crate::i18n::tr("Autoriser cette action sur des fichiers ? Le détail est affiché.", "Allow this file action? Details are on screen.");
@@ -327,7 +334,7 @@ impl Files {
         let p = lower(&path);
         let jobs = self.projects.with_file_name(super::process::FILE);
         let id = key(&path);
-        if !ids.contains(&id) || [&self.settings, &self.projects, &jobs].contains(&&p) || self.needs_ok(&path, false) || !local_drive(&path) {
+        if !ids.contains(&id) || [&self.settings, &self.projects, &jobs].contains(&&p) || self.outside(&path) || !local_drive(&path) {
             return None;
         }
         // FILE_FLAG_OPEN_REPARSE_POINT : un lien est ouvert lui-même, puis refusé.
@@ -394,19 +401,19 @@ mod tests {
     use crate::confirm::Confirm;
     use std::sync::{atomic::AtomicBool, Arc};
 
-    fn sandbox(name: &str, ask_outside: bool) -> (PathBuf, Files) {
+    fn sandbox(name: &str, allowed_only: bool) -> (PathBuf, Files) {
         let root = std::env::temp_dir().join(format!("albertbot-files-{name}-{}", std::process::id()));
         std::fs::create_dir_all(root.join("ok")).unwrap();
         let root = root.canonicalize().unwrap();
         let mut files = Files::simulated(&root.join("ok"), &root.join("ok").join(crate::agent::PROJECTS_FILE));
-        files.ask_outside = ask_outside;
+        files.allowed_only = allowed_only;
         (root, files)
     }
 
     // Seules les autorisations sont testées : aucun fichier n'est déplacé.
     #[tokio::test]
     async fn no_confirmations_can_edit_an_env_file_without_a_ticket() {
-        let (root, files) = sandbox("no-confirm-env", true);
+        let (root, files) = sandbox("no-confirm-env", false);
         let mut cfg = crate::config::Config::default();
         cfg.files.no_confirmations = true;
         let path = root.join(".env");
@@ -426,11 +433,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restricted_folders_are_enforced_even_without_confirmations() {
+        let (root, files) = sandbox("restricted", true);
+        let mut cfg = crate::config::Config::default();
+        cfg.files.no_confirmations = true;
+        let ok = root.join("ok/a.txt");
+        std::fs::write(&ok, "original").unwrap();
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            let confirm = Arc::new(Confirm::simulated());
+            for background in [false, true] {
+                let ctx = || if background { Ctx::background(Arc::default(), confirm.clone()) }
+                             else { Ctx::new(Arc::default(), confirm.clone()) };
+                assert!(files.execute("file_read", &json!({"path":"a.txt"}), &ctx(), || Ok(())).await.is_ok());
+                for (name, args) in [
+                    ("file_read", json!({"path":"a.txt", "additional_paths":["../private.txt"]})),
+                    ("file_list", json!({"path":".."})),
+                    ("file_move", json!({"from":"a.txt", "to":"../private.txt"})),
+                    ("file_write", json!({"path":"../private.txt", "content":"x"})),
+                ] {
+                    let run = ctx();
+                    assert!(files.execute(name, &args, &run, || panic!("effect outside allowlist")).await.is_err());
+                    assert!(run.blocked() && !confirm.is_pending());
+                }
+            }
+        }).await;
+        assert_eq!(std::fs::read_to_string(&ok).unwrap(), "original");
+        assert!(!root.join("private.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn move_asks_once_for_both_targets_and_a_refusal_is_terminal() {
         let (root, files) = sandbox("move", true);
         let confirm = Arc::new(Confirm::simulated());
         let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());
-        let out = show(&root.join("hors").join("b.txt"));
+        let out = show(&root.join("ok").join("skills").join("b.txt"));
         let shown = |[f, t]: &[PathBuf; 2]| format!("{} -> {}", show(f), show(t));
         let mut asking = Box::pin(files.checked(["a.txt", out.as_str()], true, &ctx, shown));
         assert!(futures::poll!(&mut asking).is_pending());
@@ -465,8 +502,8 @@ mod tests {
         assert_eq!(files.local_hash("albertbot.toml", &id(&ok.join("albertbot.toml"))), None, "fichier protégé");
         assert_eq!(files.local_hash("", &id(&ok)), None, "dossier");
         let out = show(&root.join("hors.txt"));
-        assert_eq!(files.local_hash(&out, &id(&root.join("hors.txt"))), None, "demanderait une confirmation");
-        files.ask_outside = false;
+        assert_eq!(files.local_hash(&out, &id(&root.join("hors.txt"))), None, "hors liste");
+        files.allowed_only = false;
         assert_eq!(files.local_hash(&out, &id(&root.join("hors.txt"))), Some((h, want)));
         assert_eq!(files.local_hash(r"\\localhost\C$\x.txt", &id(Path::new(r"\\localhost\C$\x.txt"))), None, "partage réseau");
         std::fs::remove_dir_all(root).ok();
@@ -481,7 +518,7 @@ mod tests {
         assert!(files.needs_ok(&ok, true), "déplacer un dossier parent touche aussi les skills");
         assert!(!files.needs_ok(&ok.join("skills").join("x.md"), false));
         assert!(!files.needs_ok(&ok.join("notes.txt"), true));
-        assert!(!files.needs_ok(&root.join("hors.txt"), false), "ask_outside désactivé");
+        assert!(!files.needs_ok(&root.join("hors.txt"), false), "accès à tous les dossiers");
 
         let confirm = Arc::new(Confirm::simulated());
         let ctx = Ctx::new(Arc::new(AtomicBool::new(false)), confirm.clone());

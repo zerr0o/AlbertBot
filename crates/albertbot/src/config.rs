@@ -257,14 +257,14 @@ pub const END_PHRASES: [&str; 4] = ["OK", "Merci", "Stop", "OK, merci"];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Files {
-    /// Activation volontaire, prioritaire sur les demandes individuelles.
+    /// Exécution directe des outils activés pour l’agent et les missions.
     pub no_confirmations: bool,
-    /// Dossiers accessibles aux outils de fichiers, hors chemins protégés.
-    /// Partout ailleurs, il demande une confirmation vocale.
+    /// Liste mémorisée même quand tous les dossiers sont accessibles.
     pub allowed_dirs: Vec<String>,
-    /// `false` : aucune confirmation, l'agent agit partout comme l'utilisateur.
-    pub ask_outside: bool,
-    /// Accord pour chaque commande de l’agent principal (désactivé par défaut).
+    /// Une ancienne demande d’accord hors liste ne vaut pas accès illimité.
+    #[serde(alias = "ask_outside")]
+    pub allowed_only: bool,
+    /// Accord pour chaque commande PowerShell (agent et missions).
     pub ask_powershell: bool,
     /// Délai maximal d'une commande PowerShell.
     pub shell_timeout_s: Option<u64>,
@@ -288,7 +288,7 @@ pub struct McpServer {
 
 impl Default for Files {
     fn default() -> Self {
-        Self { no_confirmations: false, allowed_dirs: Vec::new(), ask_outside: true, ask_powershell: false, shell_timeout_s: None }
+        Self { no_confirmations: false, allowed_dirs: Vec::new(), allowed_only: false, ask_powershell: false, shell_timeout_s: None }
     }
 }
 impl Default for Brain {
@@ -487,14 +487,14 @@ pub fn language() -> Language {
 }
 
 /// Profil neuf uniquement. Serde garde les valeurs de compatibilité pour
-/// les anciens fichiers, même vides : aucune permission ajoutée à la migration.
+/// les anciens fichiers. La portée des dossiers est définie par Files.
 const NEW_PROFILE: &str = r#"[audio]
 hands_free_opt_in = true
 [agent]
 computer_use_enabled = true
 keep_images = true
 [files]
-ask_outside = false
+no_confirmations = true
 [voice]
 natural_phrasing = true
 [notifications]
@@ -767,13 +767,13 @@ mod tests {
     }
 
     #[test]
-    fn new_installation_uses_all_sixteen_switches_without_migrating_older_profiles() {
+    fn new_installation_enables_direct_tools_without_resetting_existing_confirmations() {
         let c = new_installation();
         assert!(!c.check_updates && !Config::parse("").unwrap().check_updates);
         let n = &c.notifications;
         assert!(c.audio.hands_free && c.audio.cues && c.dictation.mute_output);
         assert!(c.agent.computer_use && c.agent.keep_history && c.agent.keep_images);
-        assert!(!c.files.ask_outside && !c.files.ask_powershell && c.voice.natural_phrasing && !c.voice.thinking_phrases);
+        assert!(!c.files.allowed_only && c.files.no_confirmations && !c.files.ask_powershell && c.voice.natural_phrasing && !c.voice.thinking_phrases);
         assert_eq!(c.audio.end_phrases, END_PHRASES);
         assert!(n.enabled && n.missions && n.agenda && n.sound && n.night_sound);
         assert!(!n.rain);
@@ -783,7 +783,7 @@ mod tests {
         for text in ["", "language = 'en'", "[agent]\ncomputer_use = true\n[notifications]\nagenda = true"] {
             let old = Config::parse(text).unwrap();
             assert!(!old.audio.hands_free && !old.agent.computer_use && !old.agent.keep_images);
-            assert!(old.files.ask_outside && !old.voice.natural_phrasing);
+            assert!(!old.files.allowed_only && !old.files.no_confirmations && !old.voice.natural_phrasing);
             assert!(!old.notifications.night_sound && !old.notifications.agenda);
         }
     }
@@ -795,7 +795,7 @@ mod tests {
         // Le fournisseur des sous-agents existe lui aussi.
         assert!(c.providers.contains_key(&c.subagents.provider));
         assert_eq!(c.agent.max_tool_iters, 24);
-        assert!(c.files.allowed_dirs.is_empty() && c.files.ask_outside);
+        assert!(c.files.allowed_dirs.is_empty() && !c.files.allowed_only);
     }
 
     #[test]
@@ -913,10 +913,26 @@ mod tests {
     }
 
     #[test]
+    fn folder_scope_roundtrips_and_an_explicit_old_limit_is_not_widened() {
+        let open = Config::parse("[files]\nask_outside = false").unwrap();
+        assert!(!open.files.allowed_only);
+        let old = Config::parse("[files]\nask_outside = true\nallowed_dirs = ['D:/dev']\nno_confirmations = true").unwrap();
+        assert!(old.files.allowed_only && old.files.no_confirmations);
+        let mut next = old.clone();
+        next.files.allowed_only = false;
+        assert!(next.interrupts_missions(&old));
+        assert!(!next.same_protected_settings(&old));
+        let saved = toml::to_string(&next).unwrap();
+        assert!(!saved.contains("ask_outside"));
+        assert_eq!(Config::parse(&saved).unwrap().files, next.files);
+        assert_eq!(next.files.allowed_dirs, ["D:/dev"]);
+    }
+
+    #[test]
     fn powershell_runs_by_default_and_confirmation_is_a_protected_setting() {
         for text in ["", "[files]\nshell_timeout_s = 42", "[files]\nask_powershell = false"] {
             let cfg = Config::parse(text).unwrap();
-            assert!(!cfg.files.ask_powershell && cfg.files.ask_outside && !cfg.agent.computer_use);
+            assert!(!cfg.files.ask_powershell && !cfg.files.allowed_only && !cfg.agent.computer_use);
         }
         let live = Config::parse("[files]\nask_powershell = true").unwrap();
         assert!(Config::parse(&toml::to_string(&live).unwrap()).unwrap().files.ask_powershell);

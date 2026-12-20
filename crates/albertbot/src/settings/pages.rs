@@ -79,6 +79,7 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
 }
 
 fn add_dir(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
+    if !s.cfg.files.allowed_only { return; }
     let dir = s.tools.new_dir.read(cx).value().trim().to_string();
     if dir.is_empty() || s.cfg.files.allowed_dirs.contains(&dir) {
         return;
@@ -97,32 +98,41 @@ pub fn number(state: &Entity<InputState>, unit: &'static str) -> Div {
         .child(div().w(px(20.)).text_color(c(MUTED)).child(unit))
 }
 
-const NO_CONFIRM_FR: &str = "Désactivé par défaut. Activé : Albert et les missions de fond utilisent les outils activés sans jamais demander, y compris PowerShell, les opérations hors des dossiers autorisés et les processus de fond. Les réglages ci-dessous sont ignorés mais conservés ; désactivez puis appliquez pour les rétablir. Attention : effets irréversibles possibles (suppression, écrasement, envoi), commandes hors des dossiers autorisés, aucun bac à sable. Aucun droit Windows supplémentaire : vos droits actuels seulement.";
-const NO_CONFIRM_EN: &str = "Off by default. On: Albert and background missions use enabled tools without ever asking, including PowerShell, operations outside the allowed folders and background processes. The settings below are ignored but kept; turn off and apply to restore them. Warning: effects can be irreversible (deletion, overwrite, sending), commands can run outside the allowed folders, no sandbox. No extra Windows rights: your current rights only.";
+const NO_CONFIRM_FR: &str = "Activé par défaut sur les nouveaux profils. Albert et les missions agissent sans demander d’accord. Les choix de confirmation sont conservés : désactivez ce mode pour les rétablir. Effets parfois irréversibles : PowerShell et MCP peuvent agir hors des dossiers autorisés, aucun bac à sable. Aucun droit Windows supplémentaire. Seul Albert peut piloter le PC.";
+const NO_CONFIRM_EN: &str = "On by default for new profiles. Albert and missions act without asking. Your approval settings are kept; switch this off to restore them. Actions may be irreversible: PowerShell and MCP can operate outside the allowed folders, no sandbox. No extra Windows rights. Only Albert can control the desktop.";
 
 pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
     let dirs = &s.cfg.files.allowed_dirs;
+    let limited = s.cfg.files.allowed_only;
+    let scope = ui::segmented([
+        (false, "all-folders", tr("Tous les dossiers", "All folders")),
+        (true, "allowed-folders", tr("Dossiers autorisés uniquement", "Allowed folders only")),
+    ].into_iter().map(|(value, id, label)| {
+        ui::segment(id, label, limited == value).on_click(cx.listener(move |this, _, window, cx| {
+            this.page_focus.focus(window);
+            this.cfg.files.allowed_only = value;
+            cx.notify();
+        }))
+    }));
     // Prioritaire sans effacer : les choix ci-dessous sont grisés mais conservés.
     let all = s.cfg.files.no_confirmations;
     div()
         .child(ui::page_title(tr("Outils", "Tools"), tr("Fichiers · commandes PowerShell", "Files · PowerShell commands")))
         .child(
             ui::section(
-                tr("Dossiers autorisés", "Allowed folders"),
+                tr("Accès aux dossiers", "Folder access"),
                 Some(tr(
-                    "Les outils de fichiers peuvent lire, écrire, déplacer et supprimer ici sans demander. PowerShell se règle plus bas. Les outils MCP activés sont directs. Le contrôle du PC se règle dans Comportement.",
-                    "File tools can read, write, move and delete here without asking. PowerShell is set below. Enabled MCP tools run directly. Manage computer use in Behavior.",
+                    "Pour les outils de fichiers d’Albert et des missions. La liste est conservée en mode Tous les dossiers. Les fichiers internes protégés restent exclus.",
+                    "Applies to file tools for Albert and missions. All folders keeps your list. Protected internal files stay excluded.",
                 )),
             )
+            .child(scope)
+            .child(ui::help(tr(
+                "En mode restreint, les dossiers intégrés « travail » et « skills » restent accessibles. Le premier dossier de la liste sert de dossier de travail.",
+                "In restricted mode the built-in travail and skills folders remain available. The first folder in the list is the working folder.",
+            )))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(ui::help(tr(
-                        "Toujours autorisés : le dossier « travail » et le dossier « skills », à côté d'AlbertBot. Sans autre dossier, « travail » est le dossier de travail.",
-                        "Always allowed: the \"travail\" and \"skills\" folders next to AlbertBot. With no other folder, \"travail\" is the working folder.",
-                    )))
+                div().flex().flex_col().gap(px(2.)).when(!limited, |d| d.opacity(0.45))
                     .children(dirs.iter().enumerate().map(|(i, dir)| {
                         div()
                             .h(px(ROW_H))
@@ -133,27 +143,27 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
                             .rounded(px(RADIUS))
                             .bg(c(SURFACE))
                             .child(ui::mono(dir.clone()).flex_1().min_w(px(0.)).truncate().text_color(c(TEXT)))
-                            .child(ui::button(("d-remove", i), tr("Retirer le dossier", "Remove folder"), Kind::Danger).on_click(cx.listener(
-                                move |this, e: &ClickEvent, window, cx| {
-                                    if e.click_count() != 1 { return; }
+                            .child(ui::button(("d-remove", i), tr("Retirer le dossier", "Remove folder"), Kind::Danger)
+                                .when(limited, |b| b.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                                    if e.click_count() != 1 || !this.cfg.files.allowed_only { return; }
                                     this.page_focus.focus(window);
                                     if i < this.cfg.files.allowed_dirs.len() {
                                         this.cfg.files.allowed_dirs.remove(i);
                                     }
                                     cx.notify();
-                                },
-                            )))
+                                }))))
                     })),
             )
             .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(input(&s.tools.new_dir, true).flex_1().min_w(px(0.)))
-                    .child(
-                        ui::button("d-add", tr("Ajouter le dossier", "Add folder"), Kind::Secondary)
-                            .on_click(cx.listener(|this, _, window, cx| add_dir(this, window, cx))),
-                    ),
+                div().flex().gap(px(8.)).when(!limited, |d| d.opacity(0.45))
+                    .child(if limited {
+                        input(&s.tools.new_dir, true)
+                    } else {
+                        div().h(px(CONTROL_H)).rounded(px(RADIUS)).bg(c(SURFACE))
+                            .flex().items_center().px(px(10.)).child(ui::mono(s.tools.new_dir.read(cx).value()).truncate())
+                    }.flex_1().min_w(px(0.)))
+                    .child(ui::button("d-add", tr("Ajouter le dossier", "Add folder"), Kind::Secondary)
+                        .when(limited, |b| b.on_click(cx.listener(|this, _, window, cx| add_dir(this, window, cx))))),
             ),
         )
         .child(ui::setting_row(
@@ -162,19 +172,6 @@ pub fn render_tools(s: &Settings, cx: &mut Context<Settings>) -> Div {
             ui::toggle("no-confirmations", all, false, cx.listener(
                 |this, checked: &bool, _, cx| {
                     this.cfg.files.no_confirmations = *checked;
-                    cx.notify();
-                },
-            )),
-        ))
-        .child(ui::setting_row(
-            tr("Confirmation hors des dossiers autorisés", "Confirm outside allowed folders"),
-            tr(
-                "Désactivé par défaut : les outils de fichiers accèdent à tous vos dossiers sans demander. Activez puis appliquez pour qu’une opération hors de ces dossiers exige un oui. Un refus arrête la demande.",
-                "Off by default: file tools can access all your folders without asking. Turn on and apply so each operation outside these folders requires a yes. A refusal stops the request.",
-            ),
-            ui::toggle("ask-outside", s.cfg.files.ask_outside && !all, all, cx.listener(
-                |this, checked: &bool, _, cx| {
-                    this.cfg.files.ask_outside = *checked;
                     cx.notify();
                 },
             )),
@@ -299,10 +296,10 @@ mod tests {
 
     #[test]
     fn no_confirm_warning_names_every_risk() {
-        for needle in ["Désactivé par défaut", "missions", "conservés", "rétablir", "irréversibles", "hors des dossiers autorisés", "aucun bac à sable", "Aucun droit Windows supplémentaire"] {
+        for needle in ["Activé par défaut sur les nouveaux profils", "missions", "conservés", "rétablir", "irréversibles", "hors des dossiers autorisés", "aucun bac à sable", "Aucun droit Windows supplémentaire"] {
             assert!(NO_CONFIRM_FR.contains(needle), "{needle}");
         }
-        for needle in ["Off by default", "missions", "kept", "restore", "irreversible", "outside the allowed folders", "no sandbox", "No extra Windows rights"] {
+        for needle in ["On by default for new profiles", "missions", "kept", "restore", "irreversible", "outside the allowed folders", "no sandbox", "No extra Windows rights"] {
             assert!(NO_CONFIRM_EN.contains(needle), "{needle}");
         }
     }

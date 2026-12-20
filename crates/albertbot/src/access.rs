@@ -52,6 +52,23 @@ pub fn allowed(cfg_dirs: &[String]) -> Vec<String> {
     cfg_dirs.iter().cloned().chain(builtin.iter().map(|d| d.display().to_string())).collect()
 }
 
+/// Texte partagé par Albert et les missions. Ne pas envoyer une liste inactive au modèle.
+pub fn scope(files: &crate::config::Files, lang: crate::i18n::Language) -> String {
+    use crate::i18n::Language;
+    if files.allowed_only {
+        let dirs = allowed(&files.allowed_dirs).join(", ");
+        match lang {
+            Language::Fr => format!("Fichiers : uniquement dans {dirs}. Ne contourne pas cette limite."),
+            Language::En => format!("Files: only within {dirs}. Do not bypass this limit."),
+        }
+    } else {
+        match lang {
+            Language::Fr => "Fichiers : tous les dossiers accessibles à l’utilisateur, sauf fichiers protégés.".into(),
+            Language::En => "Files: all folders the user can access, except protected files.".into(),
+        }
+    }
+}
+
 /// Dossier de travail : le premier dossier choisi par l'utilisateur, sinon
 /// celui fourni avec AlbertBot.
 pub fn work_dir(cfg_dirs: &[String]) -> PathBuf {

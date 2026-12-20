@@ -199,6 +199,10 @@ impl Checks {
         self.pending.is_empty() && self.targets.values().all(|(_, ok)| *ok)
     }
 
+    pub(super) fn check_first_reply(&mut self, task: &str, raw: &str) {
+        self.observed |= report::requested_reply(task, raw);
+    }
+
     pub(super) fn verified(&self) -> bool { self.observed && self.ready() }
 }
 
@@ -220,8 +224,8 @@ pub(super) fn unchecked() -> String {
     json!({
         "status":"blocked", "requires":"user", "notification":"direct",
         "headline":tr("Résultat non vérifié.", "Result not verified."),
-        "blocker":tr("La mission n’a pas fourni de preuve vérifiable.", "The mission provided no verifiable evidence."),
-        "next_action":tr("Vérifiez les fichiers concernés avant de poursuivre.", "Check the affected files before continuing.")
+        "blocker":tr("Le bilan ne permet pas de confirmer le résultat.", "The report does not establish the result."),
+        "next_action":tr("Demandez à Albert de vérifier le résultat de la mission.", "Ask Albert to verify the mission result.")
     }).to_string()
 }
 
@@ -254,6 +258,27 @@ pub(super) fn request(text: &str, lang: Language) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_reply_is_checked_locally_without_claiming_an_external_action() {
+        let raw = json!({"status":"done", "requires":"none", "headline":"Salut !", "summary":"Salut !"}).to_string();
+        let task = "Dis simplement « Salut ! » dans ta réponse finale sans outil ni fichier.";
+        let mut checks = Checks::default();
+        checks.check_first_reply(task, &raw);
+        assert!(checks.verified());
+        let (state, _, brief) = checked_outcome(task, Ok(raw.clone()), checks.verified());
+        assert_eq!(state, State::Done);
+        assert_eq!(brief.headline, "Salut !");
+        checks.pending.insert([1; 32]);
+        assert!(!checks.verified(), "un effet incertain reste prioritaire");
+        assert!(report::requested_reply("Reply only with \"Salut !\" without tools.", &raw));
+        for other in ["Crée le fichier « Salut ! ».", "Réponds « Bonjour » sans outil.", "Confirme que le dossier a été créé."] {
+            assert!(!report::requested_reply(other, &raw));
+        }
+        assert!(!report::requested_reply(task, &raw.replace("done", "blocked")));
+        assert!(!report::requested_reply(task, &raw.replace("none", "user")));
+        assert!(!report::requested_reply(task, "Done"));
+    }
 
     #[tokio::test]
     async fn restore_skips_even_reordered_edits_after_compaction_and_needs_new_evidence() {
@@ -316,6 +341,15 @@ mod tests {
         let outside = json!({"path":"../outside.txt", "content":"no"});
         {
             let mut denied = Box::pin(run.execute(&sub, "file_write", &outside, &tools, &ctx));
+            assert!(matches!(futures::poll!(&mut denied), std::task::Poll::Ready(Err(_))));
+        }
+        assert!(!root.join("outside.txt").exists());
+        assert!(ctx.blocked() && !confirm.is_pending() && sub.memo.lock().unwrap().is_empty());
+        // Un vrai refus de confirmation ne doit pas non plus laisser de reçu en suspens.
+        let ctx = Ctx::background(sub.cancel.clone(), confirm.clone());
+        let skill = json!({"path":"skills/demo.md", "content":"no"});
+        {
+            let mut denied = Box::pin(run.execute(&sub, "file_write", &skill, &tools, &ctx));
             assert!(futures::poll!(&mut denied).is_pending());
             confirm.answer(confirm.simulated_press(), Some(false));
             assert!(denied.await.is_err());

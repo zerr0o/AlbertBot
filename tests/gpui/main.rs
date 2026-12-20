@@ -19,6 +19,7 @@ mod transcription {
 mod i18n;
 mod theme;
 mod ui;
+mod pages { include!("tools_view.rs"); }
 use config::{Config, Provider};
 use i18n::{tr, Language};
 use theme::*;
@@ -43,7 +44,13 @@ mod config {
     #[derive(Default)]
     pub struct Brain { pub provider: String, pub effort: String }
     #[derive(Default)]
+    pub struct Files {
+        pub allowed_dirs: Vec<String>, pub allowed_only: bool, pub no_confirmations: bool,
+        pub ask_powershell: bool, pub shell_timeout_s: Option<u64>,
+    }
+    #[derive(Default)]
     pub struct Config {
+        pub files: Files,
         pub language: Language, pub brain: Brain, pub providers: BTreeMap<String, Provider>,
         pub keys: install::Keys, pub audio: install::Audio, pub voice: install::Voice,
     }
@@ -73,6 +80,7 @@ mod claude {
 }
 
 pub struct Settings {
+    tools: pages::Tools,
     voice: install::Preview, model: model::Model, note: String, cfg: Config, compact: bool, external: bool, changed: bool,
     path: std::path::PathBuf, page: Page, nav_scroll: ScrollHandle,
     focus: FocusHandle, page_focus: FocusHandle, page_scroll: ScrollHandle,
@@ -306,6 +314,40 @@ fn keyboard(cx: &mut VisualTestContext, view: &Entity<Settings>) {
     assert!(cx.update(|w, _| menu.is_focused(w)), "F6 did not return to the menu");
 }
 
+fn folder_scope(cx: &mut VisualTestContext, view: &Entity<Settings>) {
+    let width = 1120.;
+    cx.simulate_resize(size(px(width), px(900.)));
+    view.update_in(cx, |v, w, cx| {
+        v.page = Page::Tools;
+        v.page_scroll.set_offset(Point::default());
+        v.cfg.files.allowed_dirs = vec!["D:/demo".into()];
+        v.cfg.files.no_confirmations = true;
+        set(&v.tools.new_dir, "D:/next", w, cx);
+        cx.notify();
+    });
+    let press = |cx: &mut VisualTestContext, label: &str| {
+        let (scene, words) = observe(cx, view);
+        click(cx, find(&scene, &words, label, width, None).center());
+    };
+    let limited = tr("Dossiers autorisés uniquement", "Allowed folders only");
+    let all = tr("Tous les dossiers", "All folders");
+    let add = tr("Ajouter le dossier", "Add folder");
+    let remove = tr("Retirer le dossier", "Remove folder");
+    for label in [remove, add, limited, all, remove, add, limited] {
+        press(cx, label);
+        cx.update(|_, cx| {
+            let files = &view.read(cx).cfg.files;
+            assert_eq!(files.allowed_only, label == limited);
+            assert_eq!(files.allowed_dirs, ["D:/demo"]);
+            assert!(files.no_confirmations);
+        });
+    }
+    press(cx, remove);
+    cx.update(|_, cx| assert!(view.read(cx).cfg.files.allowed_dirs.is_empty()));
+    press(cx, add);
+    cx.update(|_, cx| assert_eq!(view.read(cx).cfg.files.allowed_dirs, ["D:/next"]));
+}
+
 fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
     LANGUAGE.set(lang);
     let mut view = None;
@@ -320,6 +362,7 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
             }
             cfg.brain.provider = "chatgpt".into();
             let mut s = Settings {
+                tools: pages::Tools::new(window, cx),
                 voice: Default::default(), model: model::Model::new(window, cx), note: String::new(), cfg, compact: false,
                 path: "test.toml".into(), page: Page::Model, nav_scroll: ScrollHandle::new(),
                 focus: cx.focus_handle(), page_focus: cx.focus_handle(), page_scroll: ScrollHandle::new(),
@@ -398,6 +441,7 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
     }
     keyboard(cx, &view);
     install::check(cx, &view);
+    folder_scope(cx, &view);
     count
 }
 
