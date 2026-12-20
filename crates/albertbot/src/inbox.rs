@@ -139,6 +139,21 @@ struct Queue {
 }
 
 impl Queue {
+    fn restore_mission(&mut self, key: &str, kind: Kind, brief: Brief) -> bool {
+        let Some(i) = self.alerts.iter().position(|a| a.key == key && a.brief.is_none()) else { return false };
+        // Bilan automatique retiré, sans réponse récupérable. Pas de faux « entendu ».
+        if kind == Kind::Blocked && brief.spoken().is_empty() {
+            self.alerts.remove(i);
+            self.heard.retain(|k| k != key);
+            return true;
+        }
+        let a = &mut self.alerts[i];
+        let changed = a.kind != kind;
+        a.kind = kind;
+        a.brief = Some(Arc::new(brief));
+        changed
+    }
+
     // Même file que les surveillances, sans texte provenant de GitHub.
     fn add_release(&mut self, tag: &str, t: i64) -> bool {
         let key = format!("release:{}:{tag}", env!("CARGO_PKG_VERSION"));
@@ -156,6 +171,7 @@ impl Queue {
     /// Le choix du sous-agent reste indicatif. Une erreur ou une action en
     /// attente ne peut pas être masquée par une suggestion de silence.
     fn add_mission(&mut self, key: String, kind: Kind, t: i64, mut brief: Brief) -> Option<Arc<Brief>> {
+        if brief.obsolete_notice() { return None; }
         if brief.notification == Mode::Silent {
             if kind == Kind::Done && brief.requires == Requires::None && brief.blocker.is_empty()
                 && brief.next_action.is_empty() { return None; }
@@ -501,13 +517,13 @@ pub fn configure(full: &config::Config) {
     let missing: Vec<_> = q.alerts.iter().filter(|a| a.brief.is_none() && a.expires > t)
         .filter_map(|a| a.mission_ref().map(|(id,run)| (a.key.clone(),id.to_owned(),run,a.kind))).collect();
     drop(q);
+    let mut changed = false;
     for (key,id,run,kind) in missing {
-        if let Some(brief) = crate::subagents::brief_for(&id, run, kind) {
-            if let Some(a) = lock().alerts.iter_mut().find(|a| a.key == key && a.brief.is_none()) {
-                a.brief = Some(Arc::new(brief));
-            }
+        if let Some((kind, brief)) = crate::subagents::brief_for(&id, run, kind) {
+            changed |= lock().restore_mission(&key, kind, brief);
         }
     }
+    if changed { save(&lock()); }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -796,6 +812,23 @@ mod tests {
         assert!(rest > 0 && rest < 80);
         consult(&mut q, 153, &json!({}), Language::Fr).unwrap();
         assert!(summary(&q, 154, Language::Fr).is_none());
+    }
+
+    #[test]
+    fn pending_obsolete_notices_are_not_read_or_marked_heard() {
+        let old = Brief { headline:"Result not verified.".into(), requires:Requires::User,
+            blocker:"The report does not establish the result.".into(),
+            next_action:"Ask Albert to verify the mission result.".into(), ..Brief::default() };
+        let mut q = Queue { visible:true, ..Default::default() };
+        assert!(q.add_mission("s1:1".into(), Kind::Blocked, 100, old.clone()).is_none());
+        for k in ["s1:1", "s1:2"] { assert!(q.add(k.into(), Kind::Blocked, 100, 200)); }
+        assert!(q.restore_mission("s1:1", Kind::Blocked, old));
+        assert!(q.restore_mission("s1:2", Kind::Done, Brief { headline:"Hello!".into(), ..Brief::default() }));
+        let reading = summary(&q, 100, Language::En).unwrap();
+        assert_eq!(reading.text, "Hello!");
+        assert_eq!(reading.keys, ["s1:2"]);
+        assert!(reading.context.contains("Hello!") && !reading.context.contains("blocked"));
+        assert!(q.heard.is_empty() && q.alerts[0].read.is_none());
     }
 
     #[test]

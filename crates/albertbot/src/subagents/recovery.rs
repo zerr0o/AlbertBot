@@ -20,6 +20,29 @@ fn effect(name: &str, args: &Value, tools: &Registry) -> Option<Key> {
     }))
 }
 
+/// Le bilan explique le fait manquant, jamais une autorisation supposée.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Gap { Missing, Pending, Changed, Command, Tool, Reply }
+
+impl Gap {
+    pub(super) fn details(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Missing => (tr("Aucun résultat d’outil ne confirme l’action annoncée.", "No tool result confirms the reported action."),
+                tr("Il faut contrôler le résultat sur la cible, sans répéter l’action.", "Check the target without repeating the action.")),
+            Self::Pending => (tr("Une opération a été interrompue sans reçu de fin. Son effet reste inconnu.", "An operation was interrupted without a receipt. Its effect is unknown."),
+                tr("Vérifiez son effet avant toute nouvelle tentative.", "Check its effect before any further attempt.")),
+            Self::Changed => (tr("Au moins un fichier modifié est différent ou n’a pas pu être relu.", "At least one changed file differs or could not be read back."),
+                tr("Il faut comparer les fichiers concernés avant de continuer.", "Compare the affected files before continuing.")),
+            Self::Command => (tr("PowerShell n’a pas renvoyé de code de réussite.", "PowerShell did not return a successful exit code."),
+                tr("Il faut vérifier la commande et son résultat avant de poursuivre.", "Check the command and its result before proceeding.")),
+            Self::Tool => (tr("L’outil a signalé un échec sans résultat vérifiable.", "The tool failed without a verifiable result."),
+                tr("Contrôlez l’état de la cible avant de reprendre.", "Check the target state before resuming.")),
+            Self::Reply => (tr("La réponse ne correspond pas au texte attendu ou est incomplète.", "The reply is incomplete or does not match the requested text."),
+                tr("Il faut corriger la réponse, sans exécuter d’action.", "Correct the reply without performing an action.")),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Checks {
     paths: Vec<String>,
@@ -28,6 +51,8 @@ pub(super) struct Checks {
     /// Dernier état attendu par cible, et preuve obtenue pendant cette exécution.
     targets: HashMap<Key, (Expected, bool)>,
     observed: bool,
+    reply_only: bool,
+    failure: Option<Gap>,
 }
 
 impl Checks {
@@ -117,6 +142,21 @@ impl Checks {
 
     pub(super) async fn execute(&mut self, sub: &Sub, name: &str, args: &Value, tools: &Arc<Registry>, ctx: &Ctx) -> Result<String> {
         ensure!(!ctx.stopped(), tr("Mission arrêtée.", "Mission stopped."));
+        let result = self.run_tool(sub, name, args, tools, ctx).await;
+        match &result {
+            Err(_) => self.failure = Some(Gap::Tool),
+            Ok(text) if name == "shell" && !proves(name, text) => self.failure = Some(Gap::Command),
+            Ok(_) if name.starts_with("file_") && self.failure == Some(Gap::Command) => (),
+            Ok(text) if name.starts_with("file_") || proves(name, text) => {
+                self.observed = true;
+                self.failure = None;
+            }
+            _ => (),
+        }
+        result
+    }
+
+    async fn run_tool(&mut self, sub: &Sub, name: &str, args: &Value, tools: &Arc<Registry>, ctx: &Ctx) -> Result<String> {
         let checkpoint = |key: Key, result: &str, targets: &[(Key, Expected)]| {
             record_at(sub, json!({"kind":"effect", "key":key, "result":result, "targets":targets}), &dir(), keep())
         };
@@ -140,7 +180,6 @@ impl Checks {
                 self.pending.remove(&key);
             }
             let (Output::Text(text) | Output::Image(text, _)) = result?;
-            self.observed |= !listing && proves(name, &text);
             return Ok(text);
         }
         let key = effect(name, args, tools);
@@ -191,19 +230,34 @@ impl Checks {
                 }
             }
         }
-        self.observed = true;
         Ok(text)
     }
 
-    fn ready(&self) -> bool {
-        self.pending.is_empty() && self.targets.values().all(|(_, ok)| *ok)
+    pub(super) fn gap(&self) -> Option<Gap> {
+        if !self.pending.is_empty() { return Some(Gap::Pending); }
+        // Les anciens fichiers restent à contrôler pour les actions, jamais pour un simple texte.
+        if !self.reply_only && self.targets.values().any(|(_, ok)| !ok) { return Some(Gap::Changed); }
+        self.failure.or_else(|| (!self.observed).then_some(Gap::Missing))
     }
 
-    pub(super) fn check_first_reply(&mut self, task: &str, raw: &str) {
-        self.observed |= report::requested_reply(task, raw);
+    pub(super) fn next_request(&mut self) {
+        self.observed = false;
+        self.reply_only = false;
+        self.failure = None;
     }
 
-    pub(super) fn verified(&self) -> bool { self.observed && self.ready() }
+    pub(super) fn check_reply(&mut self, task: &str, raw: &str) -> Option<String> {
+        let answer = report::requested_reply(task, raw);
+        self.reply_only = true;
+        self.observed = answer.is_some();
+        self.failure = answer.is_none().then_some(Gap::Reply);
+        answer
+    }
+
+    pub(super) fn verified(&self) -> bool { self.gap().is_none() }
+
+    #[cfg(test)]
+    fn ready(&self) -> bool { !matches!(self.gap(), Some(Gap::Pending | Gap::Changed)) }
 }
 
 /// Preuve sans fichier : commande réellement exécutée avec le code 0, ou appel MCP réussi.
@@ -215,18 +269,9 @@ fn proves(name: &str, text: &str) -> bool {
             let expected = if name == "process_start" { "running" } else { "stopped" };
             serde_json::from_str::<Value>(text).is_ok_and(|v| v["status"] == expected)
         }
-        "reminder" => true,
+        "reminder" | "process_list" | "agent_read" | "agent_list" | "notifications_read" | "journal_read" => !text.trim().is_empty(),
         _ => name.contains("__"),
     }
-}
-
-pub(super) fn unchecked() -> String {
-    json!({
-        "status":"blocked", "requires":"user", "notification":"direct",
-        "headline":tr("Résultat non vérifié.", "Result not verified."),
-        "blocker":tr("Le bilan ne permet pas de confirmer le résultat.", "The report does not establish the result."),
-        "next_action":tr("Demandez à Albert de vérifier le résultat de la mission.", "Ask Albert to verify the mission result.")
-    }).to_string()
 }
 
 /// Une phrase reconnue ne déclenche jamais une nouvelle mission via le modèle.
@@ -260,24 +305,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn current_reply_does_not_inherit_file_checks_or_clear_an_interrupted_effect() {
+        let mut checks = Checks::default();
+        checks.targets.insert([3; 32], (Expected::Content([4; 32]), false));
+        let instruction = Instruction::new("Greet the user.", &json!({"reply_only":true}));
+        let raw = json!({"status":"done", "requires":"none", "headline":"Answer", "summary":"Hello! Welcome back."}).to_string();
+        assert!(instruction.reply_only);
+        let answer = checks.check_reply(&instruction.text, &raw).unwrap();
+        assert_eq!(checks.gap(), None);
+        let spoken = Brief { headline:answer, ..Brief::default() }.spoken();
+        assert_eq!(spoken, "Hello! Welcome back.");
+        checks.next_request();
+        assert_eq!(checks.gap(), Some(Gap::Changed));
+        checks.pending.insert([5; 32]);
+        assert!(checks.check_reply(&instruction.text, &raw).is_some());
+        assert_eq!(checks.gap(), Some(Gap::Pending));
+    }
+
+    #[test]
     fn literal_reply_is_checked_locally_without_claiming_an_external_action() {
         let raw = json!({"status":"done", "requires":"none", "headline":"Salut !", "summary":"Salut !"}).to_string();
         let task = "Dis simplement « Salut ! » dans ta réponse finale sans outil ni fichier.";
         let mut checks = Checks::default();
-        checks.check_first_reply(task, &raw);
+        assert_eq!(checks.check_reply(task, &raw).as_deref(), Some("Salut !"));
         assert!(checks.verified());
-        let (state, _, brief) = checked_outcome(task, Ok(raw.clone()), checks.verified());
+        let (state, _, brief) = checked_outcome(task, Ok(raw.clone()), checks.gap());
         assert_eq!(state, State::Done);
         assert_eq!(brief.headline, "Salut !");
         checks.pending.insert([1; 32]);
         assert!(!checks.verified(), "un effet incertain reste prioritaire");
-        assert!(report::requested_reply("Reply only with \"Salut !\" without tools.", &raw));
+        assert!(report::requested_reply("Reply only with \"Salut !\" without tools.", &raw).is_some());
         for other in ["Crée le fichier « Salut ! ».", "Réponds « Bonjour » sans outil.", "Confirme que le dossier a été créé."] {
-            assert!(!report::requested_reply(other, &raw));
+            assert!(!report::reply_only(other) || report::requested_reply(other, &raw).is_none());
         }
-        assert!(!report::requested_reply(task, &raw.replace("done", "blocked")));
-        assert!(!report::requested_reply(task, &raw.replace("none", "user")));
-        assert!(!report::requested_reply(task, "Done"));
+        assert!(report::requested_reply(task, &raw.replace("done", "blocked")).is_none());
+        assert!(report::requested_reply(task, &raw.replace("none", "user")).is_none());
+        assert!(report::requested_reply(task, "Done").is_none());
     }
 
     #[tokio::test]
@@ -301,7 +364,7 @@ mod tests {
         assert!(resumed.execute(&sub, "file_edit", &again, &tools, &ctx).await.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "AB");
         assert!(!resumed.verified());
-        let (state, _, brief) = checked_outcome("test", Ok("Done".into()), resumed.verified());
+        let (state, _, brief) = checked_outcome("test", Ok("Done".into()), resumed.gap());
         assert_eq!(state, State::Blocked);
         assert_eq!(brief.requires, report::Requires::User);
         let read = json!({"path":"note.txt"});
@@ -503,7 +566,7 @@ mod tests {
             assert_eq!(choose(&candidates, &id).unwrap(), id);
             assert_eq!(choose(&candidates, "").is_ok(), n == 1);
         }
-        let (_, text, brief) = checked_outcome("demo", Ok("Done".into()), false);
+        let (_, text, brief) = checked_outcome("demo", Ok("Done".into()), Some(Gap::Missing));
         let disk = format!("{}\n{}", json!({"kind":"meta","id":"s3","task":"demo"}),
             brief_line(5, Kind::Blocked, &State::Blocked, &brief, &text));
         let item = info(&load(&disk).unwrap());

@@ -77,6 +77,22 @@ pub(crate) struct Brief {
 const FIELD: usize = 200;
 
 impl Brief {
+    fn obsolete_title(&self) -> bool {
+        matches!(self.headline.trim().trim_end_matches('.'), "Résultat non vérifié" | "Result not verified")
+    }
+
+    /// Les anciennes alertes sont réhydratées depuis le journal. Ce texte
+    /// automatique n’apporte aucune information sur la mission ni sa demande.
+    pub(crate) fn obsolete_notice(&self) -> bool {
+        self.obsolete_title() && self.summary.is_empty()
+            && matches!(self.blocker.as_str(),
+                "Le bilan ne permet pas de confirmer le résultat." | "The report does not establish the result."
+                | "La mission n’a pas fourni de preuve vérifiable." | "The mission provided no verifiable evidence.")
+            && matches!(self.next_action.as_str(),
+                "Demandez à Albert de vérifier le résultat de la mission." | "Ask Albert to verify the mission result."
+                | "Vérifiez les fichiers concernés avant de poursuivre." | "Check the affected files before continuing.")
+    }
+
     /// Lecture directe : accroche et résultat, puis ce qui est fait, puis
     /// cause et suite utile. Deux ou trois phrases courtes, sans détail technique.
     pub(crate) fn spoken(&self) -> String {
@@ -84,10 +100,15 @@ impl Brief {
     }
 
     pub(crate) fn spoken_in(&self, lang: Language) -> String {
+        if self.obsolete_notice() { return String::new(); }
         let sep = t(lang, " ; ", "; ");
         let mut parts = Vec::new();
-        let headline = sentence(&first_sentence(&safe_line(&self.headline, 140)));
-        if !headline.is_empty() {
+        let headline = if self.summary.is_empty() && self.requires == Requires::None && self.blocker.is_empty() {
+            sentence(&safe_line(&self.headline, FIELD))
+        } else {
+            sentence(&first_sentence(&safe_line(&self.headline, 140)))
+        };
+        if !headline.is_empty() && !self.obsolete_title() {
             parts.push(headline);
         }
         // Les deux phrases du résumé peuvent porter des faits distincts.
@@ -96,8 +117,9 @@ impl Brief {
         if !summary.is_empty() && !parts.contains(&summary) {
             parts.push(summary);
         }
-        let blocker = first_sentence(&safe_line(&self.blocker, 140));
-        let next = first_sentence(&safe_line(&self.next_action, 120));
+        // Une cause ou une question peut être dans la seconde phrase.
+        let blocker = safe_line(&self.blocker, FIELD);
+        let next = safe_line(&self.next_action, FIELD);
         let next = match self.requires {
             r if next.is_empty() => default_next(r, lang).to_string(),
             Requires::MainAgent
@@ -111,15 +133,12 @@ impl Brief {
             _ => next,
         };
         let last = match (blocker.is_empty(), next.is_empty()) {
-            (false, false) => format!("{}{sep}{}", blocker.trim_end_matches(['.', ';', ' ']), lower_first(&next)),
-            (false, true) => blocker,
-            (true, false) => next,
-            (true, true) => String::new(),
+            (false, false) if blocker != next => format!("{}{sep}{}", blocker.trim_end_matches('.'), next),
+            (false, _) => blocker,
+            _ => next,
         };
         let last = sentence(&last);
-        if !last.is_empty() && !parts.contains(&last) {
-            parts.push(last);
-        }
+        if !last.is_empty() && !parts.contains(&last) { parts.push(last); }
         parts.join(" ")
     }
 }
@@ -145,7 +164,7 @@ pub(crate) fn decode_in(outcome: anyhow::Result<String>, task: &str, lang: Langu
         Ok(text) => text,
     };
     if text.trim().is_empty() {
-        let report = t(lang, "Aucun compte rendu : résultat non vérifié.", "No report: result not verified.").to_string();
+        let report = t(lang, "Le sous-agent n’a envoyé aucun bilan.", "The subagent did not send a report.").to_string();
         return (State::Failed, report.clone(), legacy_in(Kind::Failed, task, &report, lang));
     }
     if let Some(map) = parse_json(&text) {
@@ -154,7 +173,7 @@ pub(crate) fn decode_in(outcome: anyhow::Result<String>, task: &str, lang: Langu
     // Une réponse structurée tronquée ne doit devenir ni « terminé », ni du JSON lu à haute voix.
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with("```json") {
-        let msg = t(lang, "Compte rendu incomplet : résultat non vérifié.", "Incomplete report: result not verified.");
+        let msg = t(lang, "Le compte rendu du sous-agent est incomplet.", "The subagent report is incomplete.");
         let mut brief = legacy_in(Kind::Failed, task, msg, lang);
         brief.blocker = msg.into();
         return (State::Failed, text, brief);
@@ -261,24 +280,31 @@ pub(super) fn complete_handoff(original: &str, fix: &str) -> Option<String> {
     Some(Value::Object(map).to_string())
 }
 
-/// Une réponse littérale explicitement demandée sans outil est son propre résultat.
-/// Ne pas accepter une simple affirmation de réussite pour une opération externe.
-pub(super) fn requested_reply(task: &str, raw: &str) -> bool {
-    let Some(map) = parse_json(raw) else { return false };
+/// Repli pour les anciennes délégations qui n’indiquaient pas reply_only.
+pub(super) fn reply_only(task: &str) -> bool {
+    let t = norm(task);
+    has_any(&t, &["sans outil", "sans utiliser d'outil", "aucun outil", "sans fichier", "uniquement en réponse",
+        "without tools", "without using tools", "no tools", "without files", "reply only"])
+        && has_any(&t, &["réponse finale", "réponds", "répondre", "en réponse", "dis ", "final answer", "final reply", "reply with", "reply only"])
+}
+
+/// Seuls les champs publics peuvent livrer le texte. Jamais le rapport privé.
+pub(super) fn requested_reply(task: &str, raw: &str) -> Option<String> {
+    let map = parse_json(raw)?;
     if field(&map, "status") != "done" || field(&map, "requires") != "none"
-        || !field(&map, "blocker").is_empty() || !field(&map, "next_action").is_empty() { return false; }
-    let headline = field(&map, "headline");
-    let summary = field(&map, "summary");
-    let answer = if headline.is_empty() { &summary } else { &headline };
-    if answer.is_empty() || (!summary.is_empty() && &summary != answer) || safe_line(answer, FIELD) != *answer {
-        return false;
+        || !field(&map, "blocker").is_empty() || !field(&map, "next_action").is_empty() { return None; }
+    let answer = ["summary", "headline"].iter().find_map(|k| map.get(*k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))?;
+    if safe_line(answer, FIELD) != answer { return None; }
+    for (open, close) in [('«', '»'), ('“', '”'), ('"', '"')] {
+        if let Some((_, rest)) = task.split_once(open) {
+            if let Some((literal, _)) = rest.split_once(close) {
+                return (literal.trim() == answer).then(|| answer.to_string());
+            }
+        }
     }
-    let Some((before, after)) = task.split_once(answer.as_str()) else { return false };
-    let quoted = [('«', '»'), ('“', '”'), ('"', '"')].iter().any(|&(open, close)|
-        before.trim_end().ends_with(open) && after.trim_start().starts_with(close));
-    let instruction = norm(&format!("{before} {after}"));
-    quoted && has_any(&instruction, &["sans outil", "sans utiliser d'outil", "without tools", "without using tools", "no tools"])
-        && has_any(&instruction, &["réponse finale", "réponds", "répondre", "final answer", "final reply", "reply with", "reply only"])
+    if matches!(norm(answer).trim_end_matches(['.', '!', ' ']),
+        "ok" | "terminé" | "fait" | "c'est fait" | "mission terminée" | "done" | "completed" | "mission complete") { return None; }
+    Some(answer.to_string())
 }
 
 fn user_handoff(raw: &str) -> Option<bool> {
@@ -291,7 +317,7 @@ pub(super) fn needs_handoff_detail(raw: &str) -> bool { user_handoff(raw) == Som
 pub(super) fn valid_handoff(raw: &str) -> bool { user_handoff(raw) == Some(true) }
 
 pub(super) fn handoff_reason(raw: &str) -> String {
-    parse_json(raw).map(|map| first_sentence(&safe_line(&field(&map, "handoff_reason"), 120))).unwrap_or_default()
+    parse_json(raw).map(|map| safe_line(&field(&map, "handoff_reason"), FIELD)).unwrap_or_default()
 }
 
 fn parse_json(text: &str) -> Option<Map<String, Value>> {
@@ -367,7 +393,7 @@ fn from_json(map: &Map<String, Value>, task: &str, raw: &str, lang: Language) ->
         full.push(report.clone());
     }
     if !status_is_valid(&status) {
-        full.push(format!("{}\n{raw}", t(lang, "Statut final illisible : résultat non vérifié.", "Unreadable final status: result not verified.")));
+        full.push(format!("{}\n{raw}", t(lang, "Statut final illisible.", "Unreadable final status.")));
     }
     let full = full.join("\n");
 
@@ -403,20 +429,14 @@ fn from_json(map: &Map<String, Value>, task: &str, raw: &str, lang: Language) ->
     };
     if !status_is_valid(&status) {
         // Statut illisible : on ne lit pas une accroche qui pourrait annoncer un succès.
-        let name = safe_line(task, 60);
-        brief.headline = match (lang, name.is_empty()) {
-            (Language::Fr, true) => "La mission se termine sans résultat vérifié.".into(),
-            (Language::Fr, false) => format!("La mission « {name} » se termine sans résultat vérifié."),
-            (Language::En, true) => "The mission ends without a verified result.".into(),
-            (Language::En, false) => format!("The mission \"{name}\" ends without a verified result."),
-        };
+        brief.headline = t(lang, "Le bilan de la mission est incomplet.", "The mission report is incomplete.").into();
         brief.summary.clear();
         if blocker.is_empty() {
             brief.blocker = t(lang, "Le compte rendu final n'indique pas clairement le résultat.", "The final report does not state the result clearly.").into();
         }
     }
-    // Un blocage ou un échec n'est jamais silencieux.
-    if brief.notification == Mode::Silent && state != State::Done {
+    // Le motif et la question ne doivent pas être reformulés par un second modèle.
+    if state != State::Done || brief.requires != Requires::None {
         brief.notification = Mode::Direct;
     }
     (state, full, brief)
@@ -470,13 +490,19 @@ fn cause(first: &str, all: &str, body: &str, lang: Language) -> (String, String,
 }
 
 fn failure(low: &str, lang: Language) -> String {
-    let text = if has_any(low, &["aucun compte rendu", "no report"]) {
-        ("Aucun compte rendu n'a été produit : le résultat n'est pas vérifié.", "No report was produced: the result is not verified.")
+    let text = if has_any(low, &["aucun compte rendu", "no report", "aucun bilan", "did not send a report"]) {
+        ("Le sous-agent n’a pas produit de compte rendu.", "The subagent did not produce a report.")
     } else if (low.contains("limite de") && low.contains("étapes")) || low.contains("step limit") {
         ("Le travail a dépassé la limite d'étapes sans conclusion.", "The work went past the step limit without a conclusion.")
     } else if has_any(low, &["timeout", "timed out", "délai", "expiré"]) {
         ("Le délai a expiré avant la fin du travail.", "The time limit expired before the work was finished.")
-    } else if has_any(low, &["http", "réseau", "connexion", "connection", "network", "401", "403", "429", "500", "503"]) {
+    } else if has_any(low, &["401", "403", "authentication"]) {
+        ("Le fournisseur du modèle a refusé la connexion. Vérifiez le compte configuré.", "The model provider rejected the connection. Check the configured account.")
+    } else if has_any(low, &["429", "quota", "rate limit"]) {
+        ("Le fournisseur a atteint une limite de requêtes ou de quota.", "The provider reached a request or quota limit.")
+    } else if has_any(low, &["répétitions malgré", "repetitions despite"]) {
+        ("Le sous-agent a répété une étape sans progresser malgré une correction.", "The subagent repeated a step without progress after a correction.")
+    } else if has_any(low, &["http", "réseau", "connexion", "connection", "network", "500", "503"]) {
         ("Le service du modèle n'a pas répondu correctement.", "The model service did not respond correctly.")
     } else {
         ("Une erreur technique a interrompu le travail.", "A technical error stopped the work.")
@@ -661,6 +687,17 @@ mod tests {
     }
 
     #[test]
+    fn a_real_blocker_survives_an_obsolete_heading() {
+        for (lang, title) in [(Language::Fr, "Résultat non vérifié."), (Language::En, "Result not verified.")] {
+            let b = Brief { headline:title.into(), blocker:"PowerShell: code 5.".into(),
+                next_action:"Read the log. Check access.".into(), requires:Requires::User, ..Brief::default() };
+            let spoken = b.spoken_in(lang);
+            assert!(!spoken.contains(title));
+            assert!(spoken.contains("PowerShell") && spoken.contains("Check access"));
+        }
+    }
+
+    #[test]
     fn old_screen_blocker_becomes_a_clear_sentence() {
         check_screen_blocker(OLD_BLOCKED, "CrystalDiskMark");
         // Aucun nom de logiciel codé en dur : même résultat avec un autre outil.
@@ -684,7 +721,7 @@ mod tests {
     fn missing_or_bad_status_is_never_success() {
         let (state, report, brief) = decode(Ok("{\"headline\":\"Tout va bien.\",\"report\":\"détail\"}".into()), "t");
         assert_eq!(state, State::Failed);
-        assert!(report.contains("non vérifié") && report.contains("détail"));
+        assert!(report.contains("Statut final illisible") && report.contains("détail"));
         assert!(!brief.blocker.is_empty());
         let (state, _, brief) = decode(Ok("{\"status\":\"peut-être\",\"blocker\":\"Mot de passe requis.\",\"requires\":\"user\"}".into()), "t");
         assert_eq!(state, State::Blocked);
@@ -766,8 +803,8 @@ mod tests {
             // Statut illisible : jamais un succès, dans les deux langues.
             let (state, report, brief) = decode_in(Ok("{\"headline\":\"Ok.\"}".into()), "t", lang);
             assert_eq!(state, State::Failed);
-            assert_eq!(report.contains("non vérifié"), fr);
-            assert_eq!(brief.headline.contains("verified result"), !fr);
+            assert_eq!(report.contains("Statut final illisible"), fr);
+            assert_eq!(brief.headline.contains("report"), !fr);
         }
         // Mots-clés anglais reconnus même quand la langue active est le français.
         let (state, _, brief) = decode_in(Ok("BLOCKED: access denied for the folder.".into()), "t", Language::Fr);

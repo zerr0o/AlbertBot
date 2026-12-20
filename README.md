@@ -84,7 +84,7 @@ With **Computer use** on, select text in another app and hold the talk key. Say 
 
 **Sans confirmation** est actif sur les profils neufs. Les autres profils conservent leurs choix. Pour valider chaque commande, désactivez cette option, activez **Confirmer chaque commande PowerShell**, puis cliquez sur **Appliquer**. La liste de dossiers n’est pas un bac à sable : PowerShell, Python et les outils MCP activés peuvent agir hors de la liste, avec vos droits Windows ou ceux du service. Une liste d’outils vide autorise tous les outils du serveur MCP.
 
-Les **missions de fond** ont les mêmes outils et autorisations qu’Albert, sauf Computer Use. Elles peuvent consulter le journal si l’historique est activé. Modifier les droits interrompt les missions en cours ; reprenez-les dans Sous-agent. Pour une réponse littérale demandée sans outil, le texte fourni peut être vérifié localement. Une simple déclaration de réussite ne valide pas une action externe.
+Les **missions de fond** ont les mêmes outils et autorisations qu’Albert, sauf Computer Use. Elles peuvent consulter le journal si l’historique est activé. Modifier les droits interrompt les missions en cours ; reprenez-les dans Sous-agent. Quand la mission demande uniquement une réponse, Albert la donne directement, y compris après une reprise. Un sous-agent peut consulter le modèle principal en arrière-plan (deux conseils au maximum par exécution, sans outil ni autorisation supplémentaire). Une simple déclaration de réussite ne valide pas une action externe.
 
 **English.** Read the action and target in the overlay before answering with the talk key. A “yes” applies **once**, to the displayed operation. A move shows both paths. Reading a file never approves deleting it. “No”, an unclear answer, silence or expiry (45 s) stops the rest of the request. `Esc` cancels the turn. A late answer cannot approve another question. Completed actions are not undone.
 
@@ -96,7 +96,7 @@ Les **missions de fond** ont les mêmes outils et autorisations qu’Albert, sau
 
 **No confirmations** is on for new profiles. Existing profiles keep their choice. To approve each command, turn it off, enable **Confirm each PowerShell command** and click **Apply**. The folder list is not a sandbox: PowerShell, Python and enabled MCP tools can operate outside it with your Windows or service permissions. An empty MCP tool list enables all tools on that server.
 
-**Background missions** share Albert’s tools and permissions except Computer Use. They can consult the journal when history is enabled. Changing permissions interrupts active missions; resume them in Subagent. An exact reply requested without tools can be verified locally. A success claim alone does not establish an external action.
+**Background missions** share Albert’s tools and permissions except Computer Use. They can consult the journal when history is enabled. Changing permissions interrupts active missions; resume them in Subagent. When the task calls only for a reply, Albert gives it directly, even on resume. A subagent can consult the main model in the background (up to two consultations per run, without tools or additional permissions). A success claim alone does not establish an external action.
 
 ## Processus de fond et Sous-agent / Background processes and Subagent
 
