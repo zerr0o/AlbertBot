@@ -19,7 +19,7 @@ const PRESETS: [(&str, &str, &str, &str, &str); 7] = [
     ("basalt", "basalt", "basalt", "http://127.0.0.1:8080/v1", ""),
     ("ollama", "Ollama", "Ollama", "http://127.0.0.1:11434/v1", ""),
     ("openai", "OpenAI", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-    ("openrouter", "OpenRouter", "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    ("openrouter", "OpenRouter", "OpenRouter", crate::config::OPENROUTER, "OPENROUTER_API_KEY"),
     ("groq", "Groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
 ];
 
@@ -69,6 +69,7 @@ pub struct Model {
     /// Mis en cache : lire le gestionnaire d'identifiants à chaque rendu serait inutile.
     key_stored: bool,
     models: Lookup,
+    pub(super) picker: super::decision_picker::Picker,
     lookup_id: u64,
     results_scroll: ScrollHandle,
     /// Filtre de la liste des modèles.
@@ -104,6 +105,7 @@ impl Model {
             url: field(window, cx, url, line, |s, v| {
                 if let Some(p) = current(s).filter(|p| p.base_url != v.trim()) {
                     p.base_url = v.trim().to_string();
+                    if !p.openrouter() && s.cfg.decision.provider == s.model.selected { s.cfg.decision.provider.clear(); }
                     s.model.models = Lookup::Idle;
                 }
             }),
@@ -125,6 +127,7 @@ impl Model {
             }),
             key_stored: false,
             models: Lookup::Idle,
+            picker: Default::default(),
             lookup_id: 0,
             results_scroll: ScrollHandle::new(),
             search: field_on(window, cx, search, line, |s, ev, _, _, _| {
@@ -175,6 +178,7 @@ fn rename(s: &mut Settings, new: &str, window: &mut Window, cx: &mut Context<Set
     }
     let p = s.cfg.providers.remove(&old).unwrap_or_default();
     s.cfg.providers.insert(new.to_string(), p);
+    if s.cfg.decision.provider == old { s.cfg.decision.provider = new.into(); }
     if s.cfg.brain.provider == old {
         s.cfg.brain.provider = new.to_string();
     }
@@ -195,6 +199,7 @@ fn add(s: &mut Settings, base: &str, url: &str, env: &str, window: &mut Window, 
 }
 
 fn remove(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
+    if s.cfg.decision.provider == s.model.selected { s.cfg.decision.provider.clear(); }
     s.cfg.providers.remove(&s.model.selected);
     // Sans fournisseur actif valide, AlbertBot ne démarrerait pas : on bascule sur un restant.
     if !s.cfg.providers.contains_key(&s.cfg.brain.provider) {
@@ -423,6 +428,7 @@ pub fn render(s: &Settings, _window: &mut Window, cx: &mut Context<Settings>) ->
                 )),
             ).child(effort.w_full().flex_wrap()),
         )
+        .child(super::decision_picker::render(s, cx))
 }
 
 fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {

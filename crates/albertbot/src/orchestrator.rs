@@ -670,8 +670,8 @@ impl Orchestrator {
         let receipt = reading.clone();
         let focus = self.question.take();
         let (replied, reply) = tokio::sync::oneshot::channel();
-        let reply = (matches!(input, Input::HandsFree(_) | Input::Speech(..))
-            && !self.free_paused && hands_free::enabled(&config::get())).then_some(reply);
+        let voice_request = matches!(input, Input::HandsFree(_) | Input::Speech(..));
+        let reply = (voice_request && !self.free_paused && hands_free::enabled(&config::get())).then_some(reply);
         let look = self.look_target.take().filter(|_| ptt);
         let desktop = self.deps.desktop.clone();
         let voice = self.deps.voice.clone();
@@ -760,7 +760,7 @@ impl Orchestrator {
                 return;
             }
             if agent.look(&text, look, desktop, turn_cancel.clone()).await { return; }
-            if let Some(outcome) = agent.turn(text, turn_cancel).await {
+            if let Some(outcome) = agent.turn_from(text, turn_cancel, voice_request).await {
                 let _ = replied.send(outcome);
             }
         });

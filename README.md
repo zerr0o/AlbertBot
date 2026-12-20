@@ -49,6 +49,16 @@ Ou votre abonnement ChatGPT, par la connexion de Codex.
 
 **Claude · subscription**: Claude Desktop and the native Claude Code command are separate. If `claude auth status` already confirms a Claude.ai sign-in, there is no need to reinstall or sign in again. Otherwise use `claude auth login` once the CLI is available. Under Settings → Model, list models to query Claude Code without sending a user message. The picker shows versions reported by the CLI (`resolvedModel` on 2.1.197 or later when available) and preserves the selected ID. Aliases may change versions. Requests, supplied history and any attached images go through Claude Code and count against your quota. No token access or fallback API key. Replies arrive at the end of each call; AlbertBot handles tool execution.
 
+### Filtre vocal OpenRouter / OpenRouter voice filter
+
+**Désactivé par défaut.** Dans Réglages → Modèle, ajoutez OpenRouter (`https://openrouter.ai/api/v1`) et enregistrez une clé ou utilisez `OPENROUTER_API_KEY`. Dans **Filtre vocal**, sélectionnez cette configuration, puis **Appliquer**. Le modèle principal reste indépendant. **Modèles et tarifs** interroge le catalogue public sans clé : modèles de décision acceptant texte et image, prix en USD par million de tokens, plus les frais unitaires éventuels. **Par défaut** restaure `perplexity/pplx-decider-v1.3:free`. Les tarifs, quotas et disponibilités peuvent changer.
+
+Après les commandes locales, le filtre envoie seulement la transcription finale admissible (touche de parole ou conversation mains libres) à l’[API Decisions](https://openrouter.ai/docs/guides/features/decisions). Aucun son, image, historique, aperçu, texte de veille, dictée ou confirmation. Une probabilité de réponse nécessaire ≤ 10 % termine le tour sans réponse ni outil. Un doute, un refus, une erreur ou un délai dépassé (900 ms) laisse passer la demande normalement. Le filtre peut se tromper : ce n’est ni une autorisation, ni un dispositif de sécurité.
+
+**Off by default.** In Settings → Model, add OpenRouter, save a key or set `OPENROUTER_API_KEY`, then select that configuration under **Voice filter** and click **Apply**. This does not change your main model. **Models and pricing** fetches the public catalog without a key: decision models with text and image input, USD per million tokens and any unit fees. **Default** restores `perplexity/pplx-decider-v1.3:free`. Prices, quotas and availability may change.
+
+After local commands, the filter sends only the eligible final push-to-talk or hands-free transcript to OpenRouter Decisions. No audio, images, history, previews, standby speech, dictation or confirmations. If the probability that a reply is needed is at most 10%, the turn ends without speech or tools. Uncertainty, refusal, error or timeout (900 ms) keeps the normal path. The filter can make mistakes and never grants permission.
+
 ## Les touches
 
 | | |

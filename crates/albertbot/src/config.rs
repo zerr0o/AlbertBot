@@ -14,6 +14,7 @@ pub struct Config {
     /// Vérification GitHub au démarrage, uniquement sur consentement.
     pub check_updates: bool,
     pub brain: Brain,
+    pub decision: Decision,
     /// Fournisseurs OpenAI-compatibles, par nom. `brain.provider` choisit l'actif.
     pub providers: BTreeMap<String, Provider>,
     pub hud: Hud,
@@ -198,6 +199,27 @@ pub struct Provider {
     pub api_key_env: String,
 }
 
+pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_DECISION: &str = "perplexity/pplx-decider-v1.3:free";
+
+impl Provider {
+    pub fn openrouter(&self) -> bool {
+        self.base_url.trim().trim_end_matches('/') == OPENROUTER
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Decision {
+    /// Vide : désactivé. Jamais de bascule implicite vers une autre clé.
+    pub provider: String,
+    pub model: String,
+}
+
+impl Default for Decision {
+    fn default() -> Self { Self { provider: String::new(), model: DEFAULT_DECISION.into() } }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Hud {
@@ -362,7 +384,8 @@ impl Config {
     pub fn same_protected_settings(&self, live: &Self) -> bool {
         self.audio.hands_free == live.audio.hands_free && self.audio.wake_word == live.audio.wake_word
             && self.files == live.files && self.mcp == live.mcp && self.agent == live.agent
-            && self.providers == live.providers && self.brain == live.brain && self.voice == live.voice
+            && self.providers == live.providers && self.brain == live.brain && self.decision == live.decision
+            && self.voice == live.voice
             && self.notifications == live.notifications && self.subagents == live.subagents
     }
 
@@ -757,6 +780,26 @@ mod tests {
         fs::write(&path, "language = 'en'").unwrap();
         assert_eq!(Config::load(&path).unwrap().unwrap().language, Language::En);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn decision_is_opt_in_protected_and_independent_of_chat_and_missions() {
+        let old = Config::parse("").unwrap();
+        assert_eq!(old.decision, Decision::default());
+        assert!(new_installation().decision.provider.is_empty());
+        let mut cfg = old.clone();
+        cfg.decision.provider = "other".into();
+        assert!(!cfg.same_protected_settings(&old));
+        assert!(!cfg.interrupts_missions(&old));
+        cfg.decision.model = "example/model".into();
+        let saved = Config::parse(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.decision, cfg.decision);
+        assert_eq!(saved.brain, old.brain);
+        for (url, ok) in [(OPENROUTER, true), ("https://openrouter.ai/api/v1/", true),
+            ("https://openrouter.ai.example/api/v1", false), ("http://openrouter.ai/api/v1", false),
+            ("https://openrouter.ai/api/v1?x", false)] {
+            assert_eq!(Provider { base_url: url.into(), ..Default::default() }.openrouter(), ok);
+        }
     }
 
     #[test]

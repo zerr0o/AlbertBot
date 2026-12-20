@@ -38,6 +38,8 @@ thread_local! {
 
 mod config {
     use super::*;
+    use serde::{Serialize, Deserialize};
+    include!("decision_config.rs");
     pub const WAKE_WORD: &str = "Albert";
     pub fn language() -> Language { LANGUAGE.get() }
     #[derive(Default, Clone)]
@@ -51,6 +53,7 @@ mod config {
     }
     #[derive(Default)]
     pub struct Config {
+        pub decision: Decision,
         pub files: Files,
         pub language: Language, pub brain: Brain, pub providers: BTreeMap<String, Provider>,
         pub keys: install::Keys, pub audio: install::Audio, pub voice: install::Voice,
@@ -59,7 +62,14 @@ mod config {
         pub fn provider(&self) -> Option<&Provider> { self.providers.get(&self.brain.provider) }
     }
 }
+mod decision {
+    use super::Config;
+    use serde_json::Value;
+    include!("decision_api.rs");
+}
+mod decision_picker;
 mod secrets {
+    pub fn api_key(name: &str, _: &str) -> Option<String> { (name == "router").then(|| "mock".to_string()) }
     pub fn stored(_: &str) -> Option<String> { None }
     pub fn store(_: &str, _: &str) { panic!("no real secret") }
 }
@@ -315,6 +325,48 @@ fn keyboard(cx: &mut VisualTestContext, view: &Entity<Settings>) {
     assert!(cx.update(|w, _| menu.is_focused(w)), "F6 did not return to the menu");
 }
 
+fn voice_filter(cx: &mut VisualTestContext, view: &Entity<Settings>) {
+    let width = 1120.;
+    cx.simulate_resize(size(px(width), px(770.)));
+    view.update_in(cx, |v, w, cx| {
+        v.page = Page::Model;
+        v.external = false;
+        v.save_error = None;
+        v.load_error = None;
+        for name in ["router", "no-key"] {
+            v.cfg.providers.insert(name.into(), Provider { base_url: config::OPENROUTER.into(), ..Default::default() });
+        }
+        model::select(v, Some("chatgpt".into()), w, cx);
+        v.model.picker.models = Some(vec![
+            decision::Model { id: config::DEFAULT_DECISION.into(), pricing: serde_json::json!({"prompt":"0","completion":"0"}) },
+            decision::Model { id: "sample/vision".into(), pricing: serde_json::json!({"prompt":"0.000000021","completion":"0.000001"}) },
+        ]);
+        v.page_scroll.set_offset(point(px(0.), px(-10000.)));
+        cx.notify();
+    });
+    let off = tr("Désactivé", "Off");
+    let (scene, words) = observe(cx, view);
+    let row = find(&scene, &words, off, width, None);
+    find(&scene, &words, tr("Gratuit", "Free"), width, None);
+    find(&scene, &words, tr("Entrée 0.021 · sortie 1", "Input 0.021 · output 1"), width, None);
+    for (name, expected) in [("no-key", ""), ("router", "router")] {
+        let (scene, words) = observe(cx, view);
+        click(cx, find(&scene, &words, name, width, Some(row)).center());
+        cx.update(|_, cx| assert_eq!(view.read(cx).cfg.decision.provider, expected));
+    }
+    for (label, expected) in [("sample/vision", "sample/vision"), (tr("Par défaut", "Default"), config::DEFAULT_DECISION)] {
+        let (scene, words) = observe(cx, view);
+        click(cx, find(&scene, &words, label, width, None).center());
+        cx.update(|_, cx| assert_eq!(view.read(cx).cfg.decision.model, expected));
+    }
+    click(cx, row.center());
+    cx.update(|_, cx| {
+        let cfg = &view.read(cx).cfg;
+        assert!(cfg.decision.provider.is_empty());
+        assert_eq!(cfg.brain.provider, "chatgpt");
+    });
+}
+
 fn folder_scope(cx: &mut VisualTestContext, view: &Entity<Settings>) {
     let width = 1120.;
     cx.simulate_resize(size(px(width), px(900.)));
@@ -443,6 +495,7 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
     keyboard(cx, &view);
     install::check(cx, &view);
     folder_scope(cx, &view);
+    voice_filter(cx, &view);
     count
 }
 

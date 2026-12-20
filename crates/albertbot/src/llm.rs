@@ -633,6 +633,18 @@ impl MockProvider {
     /// Accepte une requête, vérifie l'absence d'`Authorization`, répond
     /// `status` + `body` bruts (SSE si 200, sinon JSON) et renvoie le JSON reçu.
     pub(crate) async fn reply(&self, status: u16, body: &str) -> Value {
+        self.respond(status, body, false).await
+    }
+
+    pub(crate) fn decision_url(&self) -> String {
+        format!("http://{}/api/v1/decisions", self.0.local_addr().unwrap())
+    }
+
+    pub(crate) async fn decision(&self, status: u16, body: &str) -> Value {
+        self.respond(status, body, true).await
+    }
+
+    async fn respond(&self, status: u16, body: &str, decision: bool) -> Value {
         use crate::i18n::tr;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let exchange = async {
@@ -647,9 +659,14 @@ impl MockProvider {
                 buf.extend_from_slice(&chunk[..n]);
             };
             let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
-            assert!(head.starts_with("post ") && head.lines().next().unwrap_or("").contains("/chat/completions"),
-                "{}", tr("requête inattendue", "unexpected request"));
-            assert!(!head.lines().any(|l| l.starts_with("authorization:")), "{}", tr("en-tête Authorization présent", "Authorization header present"));
+            if decision {
+                assert!(head.starts_with("post /api/v1/decisions "));
+                assert!(head.lines().any(|l| l == "authorization: bearer mock-token"));
+            } else {
+                assert!(head.starts_with("post ") && head.lines().next().unwrap_or("").contains("/chat/completions"),
+                    "{}", tr("requête inattendue", "unexpected request"));
+                assert!(!head.lines().any(|l| l.starts_with("authorization:")), "{}", tr("en-tête Authorization présent", "Authorization header present"));
+            }
             let len: usize = head
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length:"))
@@ -662,7 +679,7 @@ impl MockProvider {
                 buf.extend_from_slice(&chunk[..n]);
             }
             let request: Value = serde_json::from_slice(&buf[head_end..head_end + len]).expect(tr("JSON de la requête", "request JSON"));
-            let kind = if status == 200 { "text/event-stream" } else { "application/json" };
+            let kind = if !decision && status == 200 { "text/event-stream" } else { "application/json" };
             let response = format!(
                 "HTTP/1.1 {status} Mock\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()

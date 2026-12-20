@@ -6,6 +6,7 @@
 mod install;
 mod journal;
 mod keys;
+mod decision_picker;
 mod model;
 mod notifications;
 mod pages;
@@ -349,6 +350,12 @@ impl Settings {
         if let Some(e) = voice::dictionary_error(&self.cfg.voice.pronunciations) {
             self.note.clear();
             self.save_error = Some(e);
+            return;
+        }
+        if !self.cfg.decision.provider.is_empty() && crate::decision::key(&self.cfg, &self.cfg.decision.provider).is_none() {
+            self.note.clear();
+            self.save_error = Some(tr("Modèle : ajoutez une clé OpenRouter ou désactivez le filtre vocal.",
+                "Model: add an OpenRouter key or turn off the voice filter."));
             return;
         }
         self.cfg.hud.remember_display(&self.behavior.monitors);

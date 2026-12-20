@@ -10,6 +10,7 @@ pub mod config;
 pub mod confirm;
 mod conversation;
 mod cuda;
+mod decision;
 pub mod desktop;
 pub mod hud;
 pub mod i18n;

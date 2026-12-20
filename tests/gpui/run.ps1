@@ -113,6 +113,15 @@ function Prepare-Form {
     $page = Replace-One $page '.items_end()' '.items_end().on_children_prepainted(|b,_,_|crate::COLUMN.set(Some(b[0].union(&b[1]))))'
     $page = Replace-One $page 'div().flex().gap(px(8.)).child(' 'div().flex().gap(px(8.)).on_children_prepainted(|b,_,_|crate::BUTTON.set(Some(b[1]))).child('
     Save-Probe 'provider.rs' $page
+    $profile = Read-Source (Join-Path $src 'config.rs')
+    $decision = Slice $profile 'pub const OPENROUTER:' 'pub struct Hud {'
+    Save-Probe 'decision_config.rs' ($decision.Substring(0, $decision.LastIndexOf('#[derive(')))
+    $api = Read-Source (Join-Path $src 'decision.rs')
+    Save-Probe 'decision_api.rs' ((Slice $api 'pub(crate) fn key(' '#[derive(Clone)]') +
+        (Slice $api 'pub(crate) struct Model {' '/// Catalogue public'))
+    $picker = Read-Source (Join-Path $src 'settings/decision_picker.rs')
+    Save-Probe 'decision_picker.rs' (Replace-One $picker (Slice $picker 'fn load(' 'fn price(') 'fn load(_: &mut Settings, _: &mut Context<Settings>) { panic!("no real list") }')
+
 
     $s = Read-Source (Join-Path $src 'settings/mod.rs')
     $fields = (Slice $s 'pub fn field_on(' '/// Enregistre une clé') + (Slice $s 'pub fn key_block(' '/// Affiche une page')
