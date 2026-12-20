@@ -1,13 +1,27 @@
-//! « Albert » seul ou réponse finale jouée, bip, une seule phrase puis bip de fin.
+//! Mot de réveil isolé ou réponse finale jouée, bip, une seule phrase puis bip de fin.
 //! La veille ne transmet jamais le texte ambiant au modèle.
 use super::{Deps, Input, LiveText, Orchestrator, config, hud, stt, utterance::{Kind, Segment, Utterance}};
+use crate::i18n::tr;
+#[cfg(test)]
 use crate::i18n::Language;
 use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::oneshot;
 
-const LISTEN: &str = "Micro actif · dites « Albert » seul";
-const SPEAK: &str = "Parlez · touche de parole pour annuler";
-const PAUSED: &str = "Mains libres suspendu · touche de parole disponible";
+fn listen_hint() -> String {
+    let cfg = config::get();
+    let name = cfg.audio.wake_word.trim();
+    crate::tr_fmt!("Micro actif · dites « {name} » seul", "Mic on · say “{name}” on its own")
+}
+
+fn speak_hint() -> &'static str {
+    tr("Parlez · touche de parole pour annuler", "Speak · talk key to cancel")
+}
+
+fn is_wake(text: &str) -> bool {
+    let cfg = config::get();
+    cfg.audio.valid_wake_word() && crate::confirm::safe_text(text.trim())
+        && super::spoken_words(text) == super::spoken_words(&cfg.audio.wake_word)
+}
 const START_LIMIT: Duration = Duration::from_secs(5);
 const GAP: Duration = Duration::from_millis(450);
 
@@ -61,10 +75,12 @@ pub(super) fn ends_exchange(text: &str, phrases: &[String]) -> bool {
 fn command(text: &str, follow_up: bool, end_phrases: &[String]) -> Action {
     let body = text.trim();
     if ends_exchange(body, end_phrases) { return Action::End; }
+    if is_wake(body) { return Action::Reset; }
     match words(body).as_str() {
-        "arrête l'écoute" | "arrête l’écoute" | "suspends l'écoute" | "suspends l’écoute" => Action::Suspend,
-        "" | "albert" | "annule" | "annuler" => Action::Reset,
-        "non" | "oui" if !follow_up => Action::Reset,
+        "arrête l'écoute" | "arrête l’écoute" | "suspends l'écoute" | "suspends l’écoute"
+        | "pause listening" | "stop listening" => Action::Suspend,
+        "" | "annule" | "annuler" | "cancel" => Action::Reset,
+        "non" | "oui" | "yes" | "no" if !follow_up => Action::Reset,
         // La durée borne déjà la demande. Seul l’affichage du HUD est abrégé.
         _ if !body.chars().any(char::is_alphabetic) || !crate::confirm::safe_text(body) => Action::Reset,
         _ => Action::Send(body.into()),
@@ -74,9 +90,9 @@ fn command(text: &str, follow_up: bool, end_phrases: &[String]) -> Action {
 impl Session {
     fn new(hud: &hud::Handle, now: Instant, follow_up: bool) -> Self {
         let (phase, shown) = if follow_up {
-            (Phase::Cue, hud.listen(hud::Face::Strip, SPEAK))
+            (Phase::Cue, hud.listen(hud::Face::Strip, speak_hint()))
         } else {
-            (Phase::Wake, hud.listen(hud::Face::Standby, LISTEN))
+            (Phase::Wake, hud.listen(hud::Face::Standby, &listen_hint()))
         };
         Self {
             phase, follow_up, shown, issued: now,
@@ -124,7 +140,7 @@ impl Session {
         if self.shown.load(Ordering::Acquire) { self.arm(d, now); } else {
             d.audio_state.lock().expect("audio").hands_free = None;
             self.listening = None;
-            self.shown = d.hud.listen(hud::Face::Standby, LISTEN);
+            self.shown = d.hud.listen(hud::Face::Standby, &listen_hint());
         }
         Action::Wait
     }
@@ -132,8 +148,9 @@ impl Session {
     /// N'enregistrer que la catégorie, jamais les mots ni un extrait audio.
     fn rejected(&self, d: &Deps, text: &str, now: Instant) {
         let reason = match words(text).as_str() {
-            "annule" | "annuler" => "hf_cancel",
-            "albert" | "non" | "oui" => "hf_rejected",
+            "annule" | "annuler" | "cancel" => "hf_cancel",
+            "non" | "oui" | "yes" | "no" => "hf_rejected",
+            _ if is_wake(text) => "hf_rejected",
             _ if !crate::confirm::safe_text(text.trim()) => "hf_filtered",
             _ => "hf_unclear",
         };
@@ -142,9 +159,9 @@ impl Session {
 
     fn decoded(&mut self, text: &str, hud: &hud::Handle, now: Instant) -> Action {
         match self.phase {
-            Phase::Wake if words(text) == "albert" => {
+            Phase::Wake if is_wake(text) => {
                 self.phase = Phase::Cue;
-                self.shown = hud.listen(hud::Face::Strip, SPEAK);
+                self.shown = hud.listen(hud::Face::Strip, speak_hint());
                 self.issued = now;
                 Action::Wait
             }
@@ -164,7 +181,7 @@ impl Session {
         self.listening = None;
         if self.awake() {
             if config::get().audio.cues { d.voice.cue(false); }
-            d.hud.status(hud::State::Thinking, "Transcription · touche de parole pour annuler");
+            d.hud.status(hud::State::Thinking, tr("Transcription · touche de parole pour annuler", "Transcribing · talk key to cancel"));
         }
     }
 
@@ -290,10 +307,8 @@ impl Session {
                 self.follow_up = false;
                 self.listening = None;
                 self.issued = now;
-                self.shown = d.hud.present(hud::State::Listening, super::tr(
-                    "Plus de 60 s · rien envoyé. Utilisez la touche. Micro actif · « Albert »",
-                    "Over 60 s · nothing sent. Hold the talk key to speak longer. Mic on · “Albert”",
-                ));
+                self.shown = d.hud.present(hud::State::Listening, &format!("{} · {}", tr(
+                    "Plus de 60 s · rien envoyé. Utilisez la touche", "Over 60 s · nothing sent. Hold the talk key"), listen_hint()));
                 Action::Wait
             }
             Segment::Discard if wake => Action::Wait,
@@ -313,7 +328,7 @@ impl Session {
 }
 
 pub(super) fn enabled(cfg: &config::Config) -> bool {
-    cfg.language == Language::Fr && cfg.audio.hands_free
+    cfg.audio.hands_free && cfg.audio.valid_wake_word()
 }
 
 impl Orchestrator {
@@ -335,7 +350,8 @@ impl Orchestrator {
     fn suspend_listener(&mut self) {
         self.drop_listener();
         self.free_paused = true;
-        if self.idle() { self.deps.hud.status(hud::State::Ready, PAUSED); }
+        if self.idle() { self.deps.hud.status(hud::State::Ready, tr("Mains libres suspendu · touche de parole disponible",
+            "Hands-free paused · talk key available")); }
     }
 
     pub(super) fn listen_idle(&mut self) {
@@ -404,23 +420,23 @@ mod tests {
     use crate::{agent::TurnReply, audio, rawinput::PtEvent};
 
     #[test]
-    fn french_opt_in_only_and_no_spoken_approvals() {
+    fn both_languages_respect_opt_in_and_no_spoken_approvals() {
         let mut cfg = config::Config::default();
         assert!(!enabled(&cfg));
         cfg.audio.hands_free = true;
         cfg.language = Language::En;
-        assert!(!enabled(&cfg));
+        assert!(enabled(&cfg));
         cfg.language = Language::Fr;
         assert!(enabled(&cfg));
         let ends = &cfg.audio.end_phrases;
-        assert_eq!(*ends, ["OK", "Merci", "Stop", "OK, merci"]);
+        assert_eq!(*ends, config::END_PHRASES);
         for text in ["", "Albert !", "Annule !", "annuler", "oui", "Non.", "password=fake-private-1234", "a\u{202e}bc"] {
             assert_eq!(command(text, false, ends), Action::Reset);
             if !matches!(text, "oui" | "Non.") { assert_eq!(command(text, true, ends), Action::Reset); }
         }
         assert_eq!(command("arrête l’écoute", true, ends), Action::Suspend);
         for text in ["merci", " Merci ! ", "OK", "ok.", "Okay", "O.K.", "« O. K. »", "STOP", "Stop…", "stop !",
-            "OK, merci", "ok merci.", "Okay, merci !", "O.K. Merci"] {
+            "OK, merci", "ok merci.", "Okay, merci !", "O.K. Merci", "Thanks!", "Thank you.", "Okay, thanks!"] {
             assert!(ends_exchange(text, ends), "{text}");
             assert_eq!(command(text, false, ends), Action::End);
             assert_eq!(command(text, true, ends), Action::End);
@@ -539,6 +555,37 @@ mod tests {
             assert!(detail.contains("60 s") && detail.contains(super::super::tr("rien envoyé", "nothing sent")));
             let log = std::fs::read_to_string(d.lat.path()).unwrap();
             assert!(log.contains("hf_too_long") && !log.contains("hf_captured"));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn english_wake_is_local_exact_customizable_and_never_approves() {
+        Deps::simulated(async |d, queue, _| {
+            let mut cfg = (*config::get()).clone();
+            cfg.language = Language::En;
+            cfg.audio.hands_free = true;
+            cfg.audio.wake_word = "Hey Nova".into();
+            config::TEST_CONFIG.scope(cfg.into(), async {
+                let now = Instant::now();
+                let mut s = ready(&d, now);
+                assert!(enabled(&config::get()) && listen_hint().contains("Hey Nova"));
+                for ambient in ["Albert", "Hey Nova, start", "Nova", "Hey Novaaaa", "Hey \u{202e}Nova", "Hey Nova please"] {
+                    assert_eq!(s.decoded(ambient, &d.hud, now), Action::Wait);
+                    assert_eq!(s.phase, Phase::Wake);
+                }
+                assert!(queue.lock().unwrap().chunks.is_empty());
+                assert_eq!(s.decoded("HEY, Nova!", &d.hud, now), Action::Wait);
+                assert_eq!(s.phase, Phase::Cue);
+                let ends = &config::get().audio.end_phrases;
+                for word in ["yes", "no"] {
+                    assert_eq!(command(word, false, ends), Action::Reset);
+                    assert_eq!(command(word, true, ends), Action::Send(word.into()));
+                }
+                assert_eq!(command("Cancel.", true, ends), Action::Reset);
+                assert_eq!(command("Hey Nova", true, ends), Action::Reset);
+                assert_eq!(command("Pause listening!", false, ends), Action::Suspend);
+                assert_eq!(super::super::plain_request("Hey Nova, what time is it?"), "what time is it");
+            }).await;
         }).await;
     }
 
@@ -983,10 +1030,11 @@ mod tests {
 
     #[tokio::test]
     async fn only_delivered_replies_reopen_once_after_echo_and_accept_conversational_yes_no() {
+        for lang in [Language::Fr, Language::En] {
         Deps::simulated(async |d, queue, _| {
             let mut orch = Orchestrator::new(d, tokio::sync::mpsc::unbounded_channel().0);
             let mut cfg = (*config::get()).clone();
-            cfg.language = Language::Fr;
+            cfg.language = lang;
             cfg.audio.hands_free = true;
             cfg.audio.cues = true;
             config::TEST_CONFIG.scope(cfg.into(), async {
@@ -1019,20 +1067,21 @@ mod tests {
                 orch.listen_at(now);
                 assert!(orch.deps.audio_state.lock().unwrap().hands_free.is_some());
                 let s = orch.listener.as_mut().unwrap();
-                for text in ["Oui !", "Non.", "Je préfère demain matin."] {
+                for text in ["Oui !", "Non.", "Je préfère demain matin.", "Yes!", "No.", "Tomorrow."] {
                     assert_eq!(s.decoded(text, &orch.deps.hud, now), Action::Send(text.into()));
                 }
                 let tx = s.begin_decode(&orch.deps, now);
                 orch.listen_at(now);
                 assert!(orch.listener.is_some() && orch.deps.voice.quiet_for_listening(false));
                 assert!(queue.lock().unwrap().chunks.is_empty());
-                tx.send(Some("Oui".into())).unwrap();
+                tx.send(Some(if lang == Language::Fr { "Oui" } else { "Yes" }.into())).unwrap();
                 orch.listen_at(now);
                 assert!(orch.turn.is_some() && orch.listener.is_none());
                 assert_eq!(queue.lock().unwrap().chunks.len(), 1, "le bip de fin n'est pas tronqué");
                 orch.cancel_turn("test", None);
             }).await;
         }).await;
+        }
     }
 
     #[tokio::test]

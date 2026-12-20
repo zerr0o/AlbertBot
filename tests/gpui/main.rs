@@ -38,6 +38,7 @@ thread_local! {
 
 mod config {
     use super::*;
+    pub const WAKE_WORD: &str = "Albert";
     pub fn language() -> Language { LANGUAGE.get() }
     #[derive(Default, Clone)]
     pub struct Provider { pub base_url: String, pub model: String, pub api_key_env: String }

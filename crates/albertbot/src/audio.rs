@@ -66,6 +66,7 @@ pub struct Playback {
     pub(crate) timing: SpeechTiming,
     // Y compris bips et aperçus, même s'ils tiennent entre deux ticks.
     pub(crate) last_output: Option<Instant>,
+    last_voice: Option<Instant>,
     // Garder le segment en tête pendant la marge de sortie : playing(), wake_pending()
     // et l’aperçu voient la fin réelle, même si le dernier échantillon a déjà été copié.
     tail_frames: usize,
@@ -85,7 +86,15 @@ impl Playback {
         if !matches!(id, CUE | PREVIEW | WAKE_CUE | THINKING) {
             self.timing.queued.get_or_insert_with(Instant::now);
         }
+        if self.chunks.is_empty() { self.last_voice = None; }
         self.chunks.push_back((id, samples));
+    }
+
+    /// Seulement la parole déjà rendue, jamais la synthèse, le silence initial
+    /// ou un bip. La marge de 200 ms couvre les fins de blocs de la même voix.
+    pub(crate) fn speaking(&self) -> bool {
+        !self.faults.failed() && self.chunks.front().is_some_and(|(id, _)| !matches!(*id, CUE | WAKE_CUE))
+            && self.last_voice.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250))
     }
 
     /// Premier échantillon de voix à au moins -60 dBFS copié vers CPAL.
@@ -93,16 +102,18 @@ impl Playback {
     pub(crate) fn render(&mut self, data: &mut [f32], channels: usize) {
         if self.faults.failed() { data.fill(0.); return; }
         let mut output = false;
+        let mut voice = false;
         for frame in data.chunks_mut(channels) {
             let sample = loop {
                 let Some((id, samples)) = self.chunks.front_mut() else { break 0.0 };
                 if let Some(value) = samples.pop_front() {
                     output |= *id != WAKE_CUE;
                     if samples.is_empty() { self.remaining = self.tail_frames; }
-                    if self.timing.callback.is_none() && !matches!(*id, CUE | PREVIEW | WAKE_CUE | THINKING)
-                        && value.is_finite() && value.abs() >= 0.001
-                    {
-                        self.timing.callback = Some(Instant::now());
+                    if !matches!(*id, CUE | WAKE_CUE) && value.is_finite() && value.abs() >= 0.001 {
+                        voice = true;
+                        if self.timing.callback.is_none() && !matches!(*id, PREVIEW | THINKING) {
+                            self.timing.callback = Some(Instant::now());
+                        }
                     }
                     break value;
                 }
@@ -121,6 +132,7 @@ impl Playback {
         }
         // La protection anti-écho court dès la fin du son, pas après le silence ajouté.
         if output { self.last_output = Some(Instant::now()); }
+        if voice { self.last_voice = self.last_output; }
     }
 }
 
@@ -141,6 +153,8 @@ pub struct Audio {
     pub queue: PlaybackQueue,
     pub native_rate: u32,
     pub device_rate: u32,
+    #[cfg(not(test))]
+    _duck: Option<crate::sysaudio::duck::Duck>,
     _out_stream: cpal::Stream,
 }
 
@@ -233,6 +247,8 @@ pub fn start() -> Result<Audio> {
     if let Some(message) = faults.message() { anyhow::bail!(message); }
 
     Ok(Audio {
+        #[cfg(not(test))]
+        _duck: crate::sysaudio::duck::Duck::start(queue.clone()),
         state,
         queue,
         native_rate,
@@ -280,6 +296,31 @@ mod tests {
         q.chunks.clear();
         q.render(&mut [0.; 4], 1);
         assert!(q.timing.callback.is_none());
+    }
+
+    #[test]
+    fn duck_only_rendered_voice_and_release_on_end_interrupt_or_fault() {
+        for id in [CUE, WAKE_CUE, THINKING, PREVIEW, 1] {
+            let mut queue = Playback::at_rate(16_000);
+            queue.push(id, vec![0., 0.1, 0.2].into());
+            assert!(!queue.speaking());
+            queue.render(&mut [0.], 1);
+            assert!(!queue.speaking());
+            queue.render(&mut [0.; 2], 1);
+            assert_eq!(queue.speaking(), !matches!(id, CUE | WAKE_CUE));
+            queue.render(&mut [0.; 3200], 1);
+            assert!(!queue.speaking());
+        }
+        let mut queue = Playback::at_rate(48_000);
+        queue.push(1, vec![0.4; 32].into());
+        queue.render(&mut [0.; 8], 1);
+        assert!(queue.speaking());
+        queue.chunks.clear();
+        assert!(!queue.speaking());
+        queue.push(2, vec![0.4; 32].into());
+        queue.render(&mut [0.; 8], 1);
+        queue.faults.on_error(Stream::Output, cpal::StreamError::DeviceNotAvailable);
+        assert!(!queue.speaking());
     }
 
     #[test]

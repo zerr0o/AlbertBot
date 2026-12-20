@@ -1,5 +1,6 @@
 //! Sourdine pendant la capture (dictée, parole ou mains libres) : ne jamais agir sur une
 //! nouvelle sortie par défaut, ne rétablir que ce qu’on a coupé.
+pub(crate) mod duck;
 use std::time::Duration;
 use windows::core::HSTRING;
 #[cfg(not(test))]

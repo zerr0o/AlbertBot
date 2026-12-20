@@ -339,6 +339,13 @@ impl Settings {
     fn apply(&mut self) {
         self.journal.confirm = None;
         if self.load_error.is_some() { return; }
+        if !self.cfg.audio.valid_wake_word() {
+            self.note.clear();
+            self.save_error = Some(tr("Touches : choisissez un mot de réveil de 2 lettres minimum, 3 mots et 32 caractères maximum.",
+                "Shortcuts: choose a wake word with at least 2 letters, up to 3 words and 32 characters."));
+            return;
+        }
+        self.cfg.audio.wake_word = self.cfg.audio.wake_word.trim().to_owned();
         if let Some(e) = voice::dictionary_error(&self.cfg.voice.pronunciations) {
             self.note.clear();
             self.save_error = Some(e);

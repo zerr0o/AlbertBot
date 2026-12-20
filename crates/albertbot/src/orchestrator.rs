@@ -38,10 +38,15 @@ const TAP: Duration = Duration::from_millis(250);
 /// Erreur de fin de tour lisible avant le retour de la veille « Albert ».
 const ERROR_HOLD: Duration = Duration::from_secs(4);
 
-/// Demande directe sans ponctuation, sans « Albert » ni formule de politesse.
+pub(super) fn spoken_words(text: &str) -> String {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Demande directe sans ponctuation, mot de réveil ni formule de politesse.
 fn plain_request(text: &str) -> String {
-    let words = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-    let request = words.strip_prefix("albert ").unwrap_or(&words);
+    let words = spoken_words(text);
+    let wake = spoken_words(&config::get().audio.wake_word);
+    let request = words.strip_prefix(&wake).and_then(|tail| tail.strip_prefix(' ')).unwrap_or(&words);
     let request = request.strip_prefix("please ").unwrap_or(request);
     let request = request.strip_suffix(" please").unwrap_or(request);
     request.strip_suffix(" s il te plaît").or_else(||request.strip_suffix(" s il te plait")).unwrap_or(request).to_string()

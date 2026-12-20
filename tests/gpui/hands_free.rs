@@ -12,13 +12,15 @@ thread_local! {
     static PHRASES: Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>> = Cell::new(None);
 }
 
-pub struct Audio { pub hands_free: bool }
+pub struct Audio { pub hands_free: bool, pub wake_word: String }
 pub struct Cfg { pub language: Language, pub audio: Audio }
-pub struct Settings { cfg: Cfg }
+pub struct Keys { wake_word: Entity<InputState> }
+pub struct Settings { cfg: Cfg, keys: Keys }
 include!("keys_view.rs");
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(hands_free(self, cx).on_children_prepainted(|b, _, _| ROW.set(Some((b[0], b[1])))))
+            .child(wake_word(self, cx))
     }
 }
 
@@ -86,14 +88,26 @@ fn toggle(cx: &mut VisualTestContext, view: &Entity<Settings>) -> bool {
 }
 
 pub fn check(test: &mut TestAppContext) -> usize {
-    let cfg = Cfg { language: Language::Fr, audio: Audio { hands_free: false } };
-    let (view, cx) = test.add_window_view(|_, _| Settings { cfg });
-    let title = tr("Mains libres (français)", "Hands-free (French only)");
+    let cfg = Cfg { language: Language::Fr, audio: Audio { hands_free: false, wake_word: "Nova".into() } };
+    let (view, cx) = test.add_window_view(|window, cx| {
+        let wake_word = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&wake_word, |this: &mut Settings, field, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev { this.cfg.audio.wake_word = field.read(cx).value().to_string(); }
+        }).detach();
+        Settings { cfg, keys: Keys { wake_word } }
+    });
+    let title = tr("Mains libres", "Hands-free");
     let mut clicks = 0;
     for width in [760., 520.] {
         cx.simulate_resize(size(px(width), px(600.)));
         for lang in [Language::Fr, Language::En] {
-            view.update_in(cx, |v, _, _| { v.cfg.language = lang; v.cfg.audio.hands_free = false; });
+            view.update_in(cx, |v, window, cx| {
+                v.cfg.language = lang;
+                v.cfg.audio.hands_free = false;
+                v.keys.wake_word.update(cx, |s, cx| s.set_value("Nova", window, cx));
+            });
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| view.read(cx).cfg.audio.wake_word == "Nova"));
             let (scene, texts) = observe(cx, &view);
             let (text, control) = ROW.get().unwrap();
             assert!(control.left() >= text.right() && control.right() <= px(width), "switch outside row: {control:?}");
@@ -103,42 +117,34 @@ pub fn check(test: &mut TestAppContext) -> usize {
             assert_eq!(help.len(), 1, "expected one help text");
             let (about, b) = help[0];
             readable(&scene, *b, about, control.left());
-            if lang == Language::Fr {
-                for word in ["« Albert »", tr("bip d'appui", "press beep"), tr("Sons d'appui", "Press sounds"), tr("une seule demande", "one request"),
-                    tr("0,5 s de silence", "0.5 s of silence"), tr("sous 5 s", "within 5 s"), tr("veille", "standby"), tr("Touche de parole", "Talk key"),
-                    "« Annule »", tr("droits de l'agent", "agent's rights"), tr("Toute voix audible", "Any audible voice"),
-                    tr("Reconnaissance locale", "Local recognition"), tr("Activé par défaut", "On by default"),
-                    tr("Échap annule sans couper la veille", "Esc cancels without turning off standby"),
-                    "« Suspends l’écoute »", tr("Appliquer", "Apply"), tr("touche", "key")] {
-                    assert!(about.contains(word), "help lacks {word:?}");
-                }
-                // Bip de fin, réponse directe après toute réponse jouée (même affirmation), retour au mot après silence,
-                // protections : pas après erreur, interruption ou notification ; confirmations sensibles à la touche.
-                for word in [tr("bip de fin", "end beep"), tr("Après chaque réponse vocale jouée", "After each spoken reply played"),
-                    tr("action réussie sans annonce", "successful silent action"),
-                    tr("sans redire « Albert »", "without saying « Albert » again"), tr("« oui » ou « non »", "« oui » or « non »"),
-                    tr("veille, « Albert » requis", "standby, « Albert » needed"), tr("attendez le bandeau", "wait for the banner"),
-                    tr("erreur, interruption ou notification", "error, interruption or notification"),
-                    tr("Confirmations sensibles : touche seulement", "Sensitive confirmations: key only")] {
-                    assert!(about.contains(word), "help lacks {word:?}");
-                }
-                // Ancien aperçu retiré : ni « Corrige », ni délai de 2 s, ni « Albert, … », ni « relance » au sens de redémarrage,
-                // ni question finale obligatoire.
-                for old in ["Corrige", "2 s", "« Albert, … »", tr("Appliquer ou relance", "Confirmations: key only"),
-                    tr("question", "question"), tr("relance", "follow-up")] {
-                    assert!(!about.contains(old), "help keeps obsolete {old:?}");
-                }
-                // Français : activer puis désactiver le brouillon.
-                assert!(toggle(cx, &view) && !toggle(cx, &view), "French switch must follow clicks");
-            } else {
-                assert!(about.contains(tr("anglais", "English")), "help lacks the English limit");
-                // Anglais : jamais activer, toujours pouvoir désactiver.
-                assert!(!toggle(cx, &view), "English switch must stay off");
-                view.update_in(cx, |v, _, _| v.cfg.audio.hands_free = true);
-                observe(cx, &view);
-                assert!(!toggle(cx, &view) && !toggle(cx, &view), "English switch must only turn off");
+            for word in [tr("mot de réveil seul", "wake word alone"), tr("bip d'appui", "press beep"), tr("Sons d'appui", "Press sounds"),
+                tr("une seule demande", "one request"), tr("0,5 s de silence", "0.5 s of silence"), tr("sous 5 s", "within 5 s"),
+                tr("veille", "standby"), tr("Touche de parole", "Talk key"), tr("« Annule »", "“Cancel”"),
+                tr("droits de l'agent", "agent's rights"), tr("Toute voix audible", "Any audible voice"),
+                tr("Reconnaissance locale", "Local recognition"), tr("Activé par défaut", "On by default"),
+                tr("Échap annule sans couper la veille", "Esc cancels without turning off standby"),
+                tr("« Suspends l’écoute »", "“Pause listening”"), tr("Appliquer", "Apply"), tr("bip de fin", "end beep"),
+                tr("Après chaque réponse vocale jouée", "After each spoken reply played"), tr("action réussie sans annonce", "successful silent action"),
+                tr("sans répéter le mot", "without repeating the word"), tr("« oui » ou « non »", "“yes” or “no”"),
+                tr("attendez le bandeau", "wait for the banner"), tr("erreur, interruption ou notification", "error, interruption or notification"),
+                tr("Confirmations sensibles : touche seulement", "Sensitive confirmations: key only")] {
+                assert!(about.contains(word), "help lacks {word:?}");
             }
-            clicks += 3 - (lang == Language::Fr) as usize;
+            for old in ["Corrige", "2 s", "« Albert, … »", "French only", "Inactive in English", "question", "follow-up"] {
+                assert!(!about.contains(old), "help keeps obsolete {old:?}");
+            }
+            assert!(toggle(cx, &view) && !toggle(cx, &view), "switch must follow clicks in {lang:?}");
+            let (scene, texts) = observe(cx, &view);
+            let reset = tr("Par défaut", "Default");
+            let b = texts.iter().find(|(t, _)| t == reset).expect("default wake word button").1;
+            readable(&scene, b, reset, px(width));
+            click(cx, b.center());
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| {
+                let settings = view.read(cx);
+                settings.cfg.audio.wake_word == "Albert" && settings.keys.wake_word.read(cx).value().as_ref() == "Albert"
+            }));
+            clicks += 3;
         }
     }
     clicks + check_phrases(test)

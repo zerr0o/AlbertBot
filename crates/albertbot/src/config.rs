@@ -237,9 +237,10 @@ pub struct Agent {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Audio {
-    /// En français seulement. Ne vaut jamais réponse à une confirmation.
+    /// Veille locale, indépendante de la langue. Ne vaut jamais confirmation.
     #[serde(rename = "hands_free_opt_in")]
     pub hands_free: bool,
+    pub wake_word: String,
     pub preroll_s: f64,
     /// Petit son à l'appui et au relâchement d'une touche de déclenchement.
     pub cues: bool,
@@ -251,8 +252,21 @@ pub struct Audio {
     pub end_phrases: Vec<String>,
 }
 
+pub const WAKE_WORD: &str = "Albert";
+
+impl Audio {
+    /// Courte expression prononçable ; un fichier modifié à la main ne doit
+    /// jamais armer la veille avec un mot vide ou des caractères invisibles.
+    pub(crate) fn valid_wake_word(&self) -> bool {
+        let word = self.wake_word.trim_matches(' ');
+        word.chars().count() <= 32 && word.split_whitespace().count() <= 3
+            && word.chars().filter(|c| c.is_alphabetic()).count() >= 2
+            && word.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’'))
+    }
+}
+
 /// Expressions de fin par défaut. Les variantes (okay, O.K.) relèvent de la reconnaissance.
-pub const END_PHRASES: [&str; 4] = ["OK", "Merci", "Stop", "OK, merci"];
+pub const END_PHRASES: [&str; 7] = ["OK", "Merci", "Stop", "OK, merci", "Thanks", "Thank you", "OK, thanks"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -317,7 +331,7 @@ impl Default for Agent {
 }
 impl Default for Audio {
     fn default() -> Self {
-        Self { hands_free: false, preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into(),
+        Self { hands_free: false, wake_word: WAKE_WORD.into(), preroll_s: 0.48, cues: true, transcription: crate::models::AUTO.into(),
             end_phrases: END_PHRASES.map(String::from).to_vec() }
     }
 }
@@ -346,7 +360,7 @@ impl Config {
     /// Seul Appliquer peut changer ces droits ou destinations. Recontrôler
     /// aussi à la réception d’un rechargement différé : il peut être périmé.
     pub fn same_protected_settings(&self, live: &Self) -> bool {
-        self.audio.hands_free == live.audio.hands_free
+        self.audio.hands_free == live.audio.hands_free && self.audio.wake_word == live.audio.wake_word
             && self.files == live.files && self.mcp == live.mcp && self.agent == live.agent
             && self.providers == live.providers && self.brain == live.brain && self.voice == live.voice
             && self.notifications == live.notifications && self.subagents == live.subagents
@@ -842,11 +856,30 @@ mod tests {
     }
 
     #[test]
+    fn wake_word_survives_language_changes_and_requires_a_real_phrase() {
+        let mut cfg = Config::parse("[audio]\nhands_free_opt_in = true").unwrap();
+        let original = cfg.clone();
+        for bad in ["", "---", "1", "a", "one two three four", "he\u{200b}llo", "a\nword", "abcdefghijklmnopqrstuvwxyz1234567"] {
+            cfg.audio.wake_word = bad.into();
+            assert!(!cfg.audio.valid_wake_word(), "{bad:?}");
+        }
+        cfg.audio.wake_word = "Hé Nova".into();
+        assert!(cfg.audio.valid_wake_word());
+        assert!(!cfg.same_protected_settings(&original));
+        assert!(!cfg.interrupts_missions(&original));
+        cfg.language = Language::En;
+        let saved = Config::parse(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.audio.wake_word, "Hé Nova");
+        assert!(saved.audio.hands_free);
+    }
+
+    #[test]
     fn thinking_phrases_and_end_phrases_keep_old_profiles_and_round_trip() {
         // Ancien fichier : annonce désactivée, expressions de fin par défaut.
         let old = Config::parse("[voice]\nnatural_phrasing = true\n[audio]\ncues = false\n").unwrap();
         assert!(!old.voice.thinking_phrases && old.voice.natural_phrasing && !old.audio.cues);
-        assert_eq!(old.audio.end_phrases, ["OK", "Merci", "Stop", "OK, merci"]);
+        assert_eq!(old.audio.end_phrases, END_PHRASES);
+        assert_eq!(old.audio.wake_word, WAKE_WORD);
         let mut c = Config::parse("[voice]\nthinking_phrases = true\n[audio]\nend_phrases = []\n").unwrap();
         assert!(c.voice.thinking_phrases && c.audio.end_phrases.is_empty(), "explicit choices are kept");
         c.audio.end_phrases = vec!["Ça ira".into(), "OK, merci".into()];

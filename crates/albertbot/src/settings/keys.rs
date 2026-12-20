@@ -3,7 +3,7 @@ use super::pages::{num, number};
 use super::ui::{self, c, Kind};
 use super::{field, line, Page, Settings};
 use crate::keys;
-use crate::i18n::{tr, Language};
+use crate::i18n::tr;
 use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 pub struct Keys {
     silence: Entity<InputState>,
+    wake_word: Entity<InputState>,
     type_delay: Entity<InputState>,
     /// Expressions de fin, une par ligne ou séparées par « ; ».
     end_phrases: Entity<InputState>,
@@ -24,6 +25,7 @@ impl Keys {
         Self {
             silence: field(window, cx, "450", line, |s, v| num(v, &mut s.cfg.dictation.silence_ms)),
             type_delay: field(window, cx, "2", line, |s, v| num(v, &mut s.cfg.dictation.type_delay_ms)),
+            wake_word: field(window, cx, crate::config::WAKE_WORD, line, |s, v| s.cfg.audio.wake_word = v.to_owned()),
             end_phrases: field(window, cx, "OK; Merci; Stop", phrase_lines, |s, v| s.cfg.audio.end_phrases = phrases(v)),
             recording: None,
         }
@@ -39,6 +41,7 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
     let d = s.cfg.dictation.clone();
     super::set(&s.keys.silence, d.silence_ms.to_string(), window, cx);
     super::set(&s.keys.type_delay, d.type_delay_ms.to_string(), window, cx);
+    super::set(&s.keys.wake_word, s.cfg.audio.wake_word.clone(), window, cx);
     super::set(&s.keys.end_phrases, s.cfg.audio.end_phrases.join("\n"), window, cx);
 }
 
@@ -146,30 +149,31 @@ fn group(s: &Settings, cx: &mut Context<Settings>, title: &'static str, dictatio
     ui::section(title, None).child(div().flex().flex_col().children(rows)).child(div().pt(px(8.)).flex().child(action))
 }
 
-/// Mains libres : « Albert » seul, bip d'appui, une demande, bip de fin ; après chaque réponse vocale jouée, bip puis réponse directe sans « Albert » ; français seulement. Pris en compte par Appliquer.
-/// En anglais, l'interrupteur reste utilisable pour désactiver, jamais pour activer.
+/// Mains libres : même activation et même mot en français et en anglais.
 fn hands_free(s: &Settings, cx: &mut Context<Settings>) -> Div {
-    let on = s.cfg.audio.hands_free;
-    let french = s.cfg.language == Language::Fr;
-    let about = if french {
-        tr(
-            "Activé par défaut ; désactivez puis appliquez pour couper l'écoute. Au repos, bandeau vert : dites « Albert » seul, attendez le bip d'appui, puis dites une seule demande. Après 0,5 s de silence, bip de fin : elle part avec les droits de l'agent. Après chaque réponse vocale jouée ou action réussie sans annonce, bip : répondez sans redire « Albert » ; « oui » ou « non » suffit. Sans parole sous 5 s : retour en veille, « Albert » requis. Touche de parole ou « Annule » : annulation. Expression de fin dite seule, réglable ci-dessous : fin de l'échange, retour en veille. Bips si Sons d'appui est actif, sinon attendez le bandeau. Toute voix audible peut déclencher une demande. Reconnaissance locale. Échap annule sans couper la veille. « Suspends l’écoute » suspend le mode jusqu’à Appliquer ou redémarrage. Pas de réponse directe après erreur, interruption ou notification. Confirmations sensibles : touche seulement, jamais « oui » ou « non ».",
-            "On by default; turn off and apply to stop listening. At rest, green banner: say « Albert » alone, wait for the press beep, then say one request. After 0.5 s of silence, end beep: it runs with the agent's rights. After each spoken reply played or successful silent action, beep: answer without saying « Albert » again; « oui » or « non » is enough. No speech within 5 s: back to standby, « Albert » needed. Talk key or « Annule »: cancel. End phrase said alone, set below: ends the exchange, back to standby. Beeps if Press sounds is on, otherwise wait for the banner. Any audible voice can trigger a request. Local recognition. Esc cancels without turning off standby. « Suspends l’écoute » pauses the mode until Apply or restart. No direct reply after an error, interruption or notification. Sensitive confirmations: key only, never « oui » or « non ».",
-        )
-    } else {
-        tr(
-            "Inactif en anglais : passez l'interface en français pour l'utiliser. Vous pouvez le désactiver ici.",
-            "Inactive in English: switch the interface to French to use it. You can turn it off here.",
-        )
-    };
     ui::setting_row(
-        tr("Mains libres (français)", "Hands-free (French only)"),
-        about,
-        ui::toggle("hands-free", on, !french && !on, cx.listener(|this, checked: &bool, _, cx| {
+        tr("Mains libres", "Hands-free"),
+        tr("Activé par défaut. Dites le mot de réveil seul, attendez le bip d'appui puis dites une seule demande. Après 0,5 s de silence, bip de fin. Après chaque réponse vocale jouée ou action réussie sans annonce, répondez sans répéter le mot ; « oui » ou « non » suffit. Sans parole sous 5 s : retour en veille. Sans Sons d'appui, attendez le bandeau. Touche de parole ou « Annule » : annulation. Échap annule sans couper la veille. « Suspends l’écoute » suspend jusqu’à Appliquer ou redémarrage. Pas de réponse directe après erreur, interruption ou notification. Reconnaissance locale. Toute voix audible peut déclencher une demande avec les droits de l'agent. Confirmations sensibles : touche seulement.",
+           "On by default. Say the wake word alone, wait for the press beep, then say one request. After 0.5 s of silence, end beep. After each spoken reply played or successful silent action, answer without repeating the word; “yes” or “no” is enough. No speech within 5 s: back to standby. With Press sounds off, wait for the banner. Talk key or “Cancel” cancels. Esc cancels without turning off standby. “Pause listening” pauses until Apply or restart. No direct reply after an error, interruption or notification. Local recognition. Any audible voice can trigger a request with the agent's rights. Sensitive confirmations: key only."),
+        ui::toggle("hands-free", s.cfg.audio.hands_free, false, cx.listener(|this, checked: &bool, _, cx| {
             this.cfg.audio.hands_free = *checked;
             cx.notify();
         })),
     )
+}
+
+fn wake_word(s: &Settings, cx: &mut Context<Settings>) -> Div {
+    ui::section(tr("Mot de réveil", "Wake word"), Some(tr(
+        "Choisissez une expression courte et distinctive (1 à 3 mots, 32 caractères maximum). Par défaut : Albert. Cliquez sur Appliquer.",
+        "Choose a short, distinctive phrase (1 to 3 words, up to 32 characters). Default: Albert. Click Apply.")))
+        .child(div().flex().items_center().gap(px(8.))
+            .child(div().flex_1().min_w(px(0.)).child(ui::input_target(gpui_component::input::Input::new(&s.keys.wake_word).h(px(CONTROL_H)).text_size(px(TEXT_READ)))))
+            .child(ui::button("wake-default", tr("Par défaut", "Default"), ui::Kind::Secondary)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cfg.audio.wake_word = crate::config::WAKE_WORD.into();
+                    this.keys.wake_word.update(cx, |input, cx| input.set_value(crate::config::WAKE_WORD, window, cx));
+                    cx.notify();
+                }))))
 }
 
 /// Expressions de fin : séparateurs « ; » et retours à la ligne, jamais la virgule
@@ -201,7 +205,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
         .child(ui::page_title(tr("Touches", "Shortcuts"), tr("Mode agent · mode dictée", "Agent mode · dictation mode")))
         .child(div().pb(px(14.)).child(ui::help(tr(
             "Maintenir la touche ou la combinaison pour parler. Les touches ne sont pas bloquées : elles arrivent aussi à l'application active. Échap interrompt l’action en cours. Une expression de fin dite seule, comme « Merci » ou « OK », termine l'échange vocal, sans requête au modèle. Une combinaison est active quand toutes ses touches sont tenues.",
-            "Hold the key or combination to speak. Keys are not blocked: they also reach the active app. Esc cancels the current action. An end phrase said alone, such as “Merci” or “OK”, ends the voice exchange, with no model request. A combination is active when all its keys are held.",
+            "Hold the key or combination to speak. Keys are not blocked: they also reach the active app. Esc cancels the current action. An end phrase said alone, such as “Stop” or “OK”, ends the voice exchange, with no model request. A combination is active when all its keys are held.",
         ))))
         .child(group(s, cx, tr("Mode agent · la demande va au modèle", "Agent mode · the request goes to the model"), false))
         .child(group(
@@ -251,6 +255,7 @@ pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {
             })),
         ))
         .child(hands_free(s, cx))
+        .child(wake_word(s, cx))
         .child(end_phrases(&s.keys.end_phrases))
 }
 
