@@ -126,7 +126,7 @@ impl Agent {
         let messages = [json!({"role":"system", "content":instruction}), data, json!({"role":"user", "content":request})];
         super::announce_thinking(&self.voice, &crate::config::get());
         // Aucun outil, aucun réessai implicite après un changement de fenêtre.
-        match self.ask_once(&messages, &[], Instant::now(), &AtomicBool::new(true)).await {
+        match self.ask_once(&messages, &[], Instant::now(), &AtomicBool::new(true), None).await {
             Err(e) => self.fail(&llm::failure(&e)),
             Ok((_, false)) => self.voice.say(tr("Je n’ai pas pu l’analyser.", "I couldn’t analyze it.")),
             _ => ()

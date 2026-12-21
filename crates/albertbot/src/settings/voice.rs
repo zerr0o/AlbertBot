@@ -216,22 +216,28 @@ fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
                 },
             )),
         ))
-        .child(thinking(v.thinking_phrases, cx))
+        .children(announcements(v, cx))
 }
 
-/// Annonce de réflexion : interrupteur seul, pris en compte par Appliquer.
-fn thinking(on: bool, cx: &mut Context<Settings>) -> Div {
-    ui::setting_row(
-        tr("Annoncer la réflexion", "Announce thinking"),
-        tr(
+/// Annonces vocales : deux interrupteurs indépendants, pris en compte par Appliquer.
+fn announcements(v: &VoiceCfg, cx: &mut Context<Settings>) -> [Div; 2] {
+    fn row(id: &'static str, (title, about): (&'static str, &'static str), on: bool,
+        apply: fn(&mut VoiceCfg, bool), cx: &mut Context<Settings>) -> Div {
+        ui::setting_row(title, about, ui::toggle(id, on, false, cx.listener(move |this, checked: &bool, _, cx| {
+            apply(&mut this.cfg.voice, *checked);
+            cx.notify();
+        })))
+    }
+    [
+        row("thinking-phrases", (tr("Annoncer la réflexion", "Announce thinking"), tr(
             "Désactivé par défaut. Albert dit une phrase courte, comme « Je regarde ça. », quand il commence à réfléchir. La réflexion ne l’attend pas.",
             "Off by default. Albert says a short phrase, such as “Let me check.”, when he starts thinking. Thinking does not wait for it.",
-        ),
-        ui::toggle("thinking-phrases", on, false, cx.listener(|this, checked: &bool, _, cx| {
-            this.cfg.voice.thinking_phrases = *checked;
-            cx.notify();
-        })),
-    )
+        )), v.thinking_phrases, |v, on| v.thinking_phrases = on, cx),
+        row("model-progress", (tr("Lire les points d’avancement", "Speak progress updates"), tr(
+            "Désactivé par défaut. Pendant les outils, Albert lit les courts messages publics du modèle, s’il en écrit. Jamais la réflexion cachée. Une voix en ligne reçoit ces phrases. La mission ne les attend pas.",
+            "Off by default. During tool use, Albert reads the model’s short public messages, if it writes any. Never hidden reasoning. An online voice receives these phrases. The task does not wait for them.",
+        )), v.model_progress, |v, on| v.model_progress = on, cx),
+    ]
 }
 
 pub fn render(s: &Settings, cx: &mut Context<Settings>) -> Div {

@@ -545,6 +545,90 @@ fn offers_silence(body: &Value) -> bool {
     body["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "finish_silently"))
 }
 
+#[test]
+fn a_long_answer_resumes_streaming_without_waiting_for_completion() {
+    let mut prefix = Some(String::new());
+    let mut chunker = Chunker::new(true);
+    let first = "Voici les résultats.";
+    assert!(push_text(&mut prefix, &mut chunker, first).is_empty());
+    let next = format!(" {}", "é".repeat(MAX_PROGRESS - first.chars().count() - 1));
+    assert!(push_text(&mut prefix, &mut chunker, &next).is_empty());
+    assert_eq!(push_text(&mut prefix, &mut chunker, "é"), [first]);
+    assert!(prefix.is_none());
+    assert!(push_text(&mut prefix, &mut chunker, " suite").is_empty());
+    assert_eq!(chunker.flush().into_iter().collect::<Vec<_>>().join(" "), format!("{}é suite", next.trim()));
+}
+
+#[tokio::test]
+async fn public_updates_are_not_a_reply_or_a_second_tool_call() {
+    bilingual(async |case| {
+        let mut cfg = (*crate::config::get()).clone();
+        cfg.voice.model_progress = true;
+        let progress = tr("Je vérifie la note.", "I'm checking the note.");
+        crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+            let chat = async {
+                let update = json!({"content":progress,"reasoning_content":"private-marker", "tool_calls":[edit(0)]});
+                case.send(update).await;
+                let next = case.send(json!({"tool_calls":[action(0, "finish_silently", "{}")]})).await;
+                assert!(offers_silence(&next));
+                assert!(!next.to_string().contains(progress) && !next.to_string().contains("private-marker"));
+            };
+            let (out, ()) = tokio::join!(case.agent.turn("Test".into(), Arc::default()), chat);
+            assert!(matches!(out, Some(TurnReply::SilentAction)));
+            assert_eq!(case.note(), "AB");
+            assert_eq!((case.events("model_progress"), case.events("llm_first_clause")), (1, 0));
+            assert_eq!((case.events("llm_request"), case.events("narration_killed")), (2, 0));
+            assert!(!case.agent.conversation.messages().iter().any(|m| m.to_string().contains(progress)));
+            assert!(!fs::read_to_string(case.agent.lat.path()).unwrap().contains(progress));
+        }).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn only_public_updates_are_optional_and_the_answer_is_delivered_once() {
+    for enabled in [false, true] {
+        bilingual(async |case| {
+            let mut cfg = (*crate::config::get()).clone();
+            cfg.voice.model_progress = enabled;
+            crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+                let chat = async {
+                    case.send(json!({"content":"Je vérifie.", "tool_calls":[edit(0)]})).await;
+                    case.send(json!({"content":"Fini.", "reasoning":"private-marker"})).await;
+                };
+                let (out, ()) = tokio::join!(case.agent.turn("Test".into(), Arc::default()), chat);
+                assert!(matches!(out, Some(TurnReply::Spoken)));
+                assert_eq!(case.events("model_progress"), usize::from(enabled));
+                assert_eq!(case.events("llm_first_clause"), 1);
+                assert_eq!(case.agent.conversation.messages().last().unwrap()["content"], "Fini.");
+                assert_eq!(case.hud.try_iter().filter(|m| matches!(m, hud::AppMsg::Status { detail, .. } if detail == "Fini.")).count(), 1);
+            }).await;
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn progress_filters_sensitive_repeated_or_cancelled_messages() {
+    bilingual(async |case| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = Ctx::new(cancel.clone(), case.agent.confirm.clone());
+        let mut updates = Progress { ctx:&ctx, last:None };
+        for bad in ["", "<think>private</think>", "password=private-marker", "C:\\private.txt", "OK ?", "`whoami`", "{\"tool\":1}", &"x".repeat(MAX_PROGRESS + 1)] {
+            updates.say(&case.agent, bad);
+        }
+        assert_eq!(case.events("model_progress"), 0);
+        updates.say(&case.agent, "Première étape.");
+        updates.say(&case.agent, "Trop tôt.");
+        updates.last.as_mut().unwrap().0 -= Duration::from_secs(8);
+        updates.say(&case.agent, "Première étape.");
+        assert_eq!(case.events("model_progress"), 1);
+        updates.say(&case.agent, "Deuxième étape.");
+        updates.last.as_mut().unwrap().0 -= Duration::from_secs(8);
+        cancel.store(true, Ordering::Release);
+        updates.say(&case.agent, "Trop tard.");
+        assert_eq!(case.events("model_progress"), 2);
+    }).await;
+}
+
 #[tokio::test]
 async fn an_obvious_successful_edit_can_end_silently_without_another_request() {
     bilingual(async |c| {

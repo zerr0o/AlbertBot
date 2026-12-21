@@ -178,6 +178,8 @@ function Prepare-Form {
     # Vraie option « Mains libres » de la page Touches, brouillon factice dans hands_free.rs.
     Save-Probe 'keys_view.rs' (Slice (Read-Source (Join-Path $src 'settings/keys.rs')) '/// Mains libres' 'pub fn render(')
     Save-Probe 'hands_free.rs' (Read-Source (Join-Path $PSScriptRoot 'hands_free.rs'))
+    # Vrais interrupteurs d'annonces de la page Voix, brouillon factice dans main.rs.
+    Save-Probe 'voice_view.rs' (Slice (Read-Source (Join-Path $src 'settings/voice.rs')) '/// Annonces vocales' 'pub fn render(')
     Save-Probe 'samples.rs' ("fn failure() -> (u32, &'static str) { $failure }`n" +
         "fn mission() -> Div { div().flex().items_center().h(px(ROW_H))$badge }")
     Save-Probe 'main.rs' (Read-Source (Join-Path $PSScriptRoot 'main.rs'))

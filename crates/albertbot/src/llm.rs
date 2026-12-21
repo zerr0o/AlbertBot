@@ -94,10 +94,18 @@ impl Client {
 
     /// Envoie `messages` et lit la réponse en flux. `on_text` reçoit chaque
     /// fragment de texte dès son arrivée.
-    pub async fn stream(&self, messages: &[Value], tools: &[Value], mut on_text: impl FnMut(&str)) -> Result<Reply> {
+    pub async fn stream(&self, messages: &[Value], tools: &[Value], on_text: impl FnMut(&str)) -> Result<Reply> {
+        self.stream_with_progress(messages, tools, on_text, None).await
+    }
+
+    pub(crate) fn separate_progress(&self) -> bool { self.codex }
+
+    pub(crate) async fn stream_with_progress(&self, messages: &[Value], tools: &[Value], mut on_text: impl FnMut(&str),
+        mut progress: Option<&mut (dyn FnMut(&str) + Send)>) -> Result<Reply> {
+        let classify = progress.is_some() && !tools.is_empty();
         if crate::claude::is_claude(&self.url) {
             let reply = crate::claude::ask(&self.model, messages, tools).await?;
-            if !reply.content.is_empty() { on_text(&reply.content); }
+            if !reply.content.is_empty() && (!classify || reply.calls.is_empty()) { on_text(&reply.content); }
             return Ok(reply);
         }
         if self.codex {
@@ -109,7 +117,9 @@ impl Client {
                 resp = send(codex::refresh(&self.http).await?).await.context("requête à ChatGPT")?;
             }
             let mut parser = codex::Parser::default();
-            read_sse(resp, |line| parser.line(line, &mut on_text)).await?;
+            read_sse(resp, |line| parser.line_with_progress(line, &mut on_text, &mut |text| {
+                if let Some(send) = &mut progress { send(text); }
+            })).await?;
             return parser.finish();
         }
         let mut body = json!({
@@ -138,7 +148,7 @@ impl Client {
             req = req.bearer_auth(key);
         }
         let resp = req.send().await.context("requête au fournisseur")?;
-        let mut sse = SseParser::default();
+        let mut sse = SseParser { hide_tool_text: classify, ..Default::default() };
         read_sse(resp, |line| sse.line(line, &mut on_text)).await?;
         sse.finish()
     }
@@ -409,6 +419,7 @@ async fn read_sse(resp: reqwest::Response, mut on_line: impl FnMut(&str) -> bool
 /// fragments arrivent par index), usage.
 #[derive(Default)]
 struct SseParser {
+    hide_tool_text: bool,
     content: String,
     calls: Vec<ToolCall>,
     prompt_tokens: Option<u64>,
@@ -446,7 +457,9 @@ impl SseParser {
         let delta = &v["choices"][0]["delta"];
         if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
             self.content.push_str(text);
-            on_text(text);
+            if !self.hide_tool_text || (self.calls.is_empty() && delta["tool_calls"].as_array().is_none_or(Vec::is_empty)) {
+                on_text(text);
+            }
         }
         for tc in delta["tool_calls"].as_array().into_iter().flatten() {
             let idx = tc["index"].as_u64().unwrap_or(0) as usize;

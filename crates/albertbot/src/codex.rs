@@ -4,6 +4,7 @@
 //! traduit dans les deux sens.
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::llm::{ProviderError, Reply, ToolCall};
@@ -178,18 +179,84 @@ pub struct Parser {
     reply: Reply,
     completed: bool,
     error: Option<ProviderError>,
+    /// Messages publics `phase = commentary` en cours, distincts du texte final.
+    commentary: HashMap<String, String>,
+    /// Messages déjà signalés comme progrès (protège d'un `output_item.done` répété).
+    reported: HashSet<String>,
+    /// Messages dont des deltas ont déjà été transmis comme texte ordinaire.
+    streamed: HashSet<String>,
+    /// Dernier `sequence_number` vu : un événement répété est ignoré.
+    last_seq: Option<u64>,
+}
+
+/// Texte public d'un message terminé (`output_text` seulement).
+fn message_text(item: &Value) -> String {
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["type"] == "output_text")
+        .filter_map(|p| p["text"].as_str())
+        .collect()
+}
+
+fn is_commentary(item: &Value) -> bool {
+    item["type"] == "message" && item["role"] == "assistant" && item["phase"] == "commentary"
 }
 
 impl Parser {
     /// Traite une ligne ; renvoie `true` quand la réponse est terminée.
+    #[cfg(test)]
     pub fn line(&mut self, line: &str, on_text: &mut impl FnMut(&str)) -> bool {
+        self.line_with_progress(line, on_text, &mut |_| {})
+    }
+
+    /// Comme `line`, mais transmet à `on_progress` chaque message public de
+    /// progression (`phase = commentary`) une seule fois, dès qu'il est complet.
+    /// Ce texte ne passe jamais par `on_text` ni par `Reply.content`.
+    /// Le raisonnement caché et ses résumés sont ignorés.
+    pub fn line_with_progress(&mut self, line: &str, on_text: &mut impl FnMut(&str), on_progress: &mut impl FnMut(&str)) -> bool {
         let Some(data) = line.trim().strip_prefix("data:") else { return false };
         let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { return false };
+        if let Some(seq) = v["sequence_number"].as_u64() {
+            if self.last_seq.is_some_and(|last| seq <= last) {
+                return false;
+            }
+            self.last_seq = Some(seq);
+        }
+        let item_id = |v: &Value| v["item_id"].as_str().or(v["item"]["id"].as_str()).map(str::to_string);
         match v["type"].as_str() {
+            Some("response.output_item.added") if is_commentary(&v["item"]) => {
+                if let Some(id) = item_id(&v) {
+                    self.commentary.entry(id).or_default();
+                }
+            }
             Some("response.output_text.delta") => {
                 if let Some(text) = v["delta"].as_str() {
-                    self.reply.content.push_str(text);
-                    on_text(text);
+                    match item_id(&v).and_then(|id| self.commentary.get_mut(&id)) {
+                        Some(buffer) => buffer.push_str(text),
+                        None => {
+                            if let Some(id) = item_id(&v) {
+                                self.streamed.insert(id);
+                            }
+                            self.reply.content.push_str(text);
+                            on_text(text);
+                        }
+                    }
+                }
+            }
+            Some("response.output_item.done") if is_commentary(&v["item"]) => {
+                // Sans identifiant, impossible de savoir si le texte a déjà été lu.
+                let Some(id) = item_id(&v) else { return false };
+                let buffered = self.commentary.remove(&id);
+                // Sans `added`, des deltas éventuels ont déjà été lus : ne pas les répéter.
+                if self.streamed.contains(&id) || !self.reported.insert(id) {
+                    return false;
+                }
+                let text = message_text(&v["item"]);
+                let text = if text.trim().is_empty() { buffered.unwrap_or_default() } else { text };
+                if !text.trim().is_empty() {
+                    on_progress(&text);
                 }
             }
             Some("response.output_item.done") if v["item"]["type"] == "function_call" => {
@@ -235,6 +302,12 @@ impl Parser {
             Some(e) => Err(e.into()),
             None if !self.completed => {
                 Err(ProviderError::new("stream_interrupted", None, "flux ChatGPT interrompu avant la fin").into())
+            }
+            // Une annonce seule ne constitue jamais une réponse. Utiliser la
+            // reprise bornée du client, sans inventer de résultat ni d’appel.
+            None if (!self.reported.is_empty() || !self.commentary.is_empty())
+                && self.reply.content.trim().is_empty() && self.reply.calls.is_empty() => {
+                Err(ProviderError::new("incomplete", None, "commentary without a final answer").into())
             }
             None => Ok(self.reply),
         }
@@ -295,6 +368,73 @@ mod tests {
         let mut failed = Parser::default();
         assert!(failed.line(r#"data: {"type":"response.failed","response":{"error":{"message":"quota"}}}"#, &mut |_: &str| {}));
         assert!(failed.finish().unwrap_err().to_string().contains("quota"));
+    }
+
+    fn progress_run(lines: &[&str]) -> (String, Vec<String>, Reply) {
+        let mut p = Parser::default();
+        let (mut heard, mut progress) = (String::new(), Vec::new());
+        for l in lines {
+            p.line_with_progress(l, &mut |t| heard.push_str(t), &mut |t| progress.push(t.to_string()));
+        }
+        (heard, progress, p.finish().unwrap())
+    }
+
+    #[test]
+    fn commentary_is_progress_not_reply_and_reasoning_stays_hidden() {
+        let (heard, progress, r) = progress_run(&[
+            r#"data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"rs"}}"#,
+            r#"data: {"type":"response.reasoning_summary_text.delta","item_id":"rs","delta":"secret"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"secret"}]}}"#,
+            r#"data: {"type":"response.output_item.added","item":{"type":"message","id":"m1","role":"assistant","phase":"commentary"}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"m1","delta":"Je cherche "}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"m1","delta":"l'heure."}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","id":"m1","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Je cherche l'heure."}]}}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","id":"m1","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Je cherche l'heure."}]}}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"get_time","arguments":"{}"}}"#,
+            r#"data: {"type":"response.output_item.added","item":{"type":"message","id":"m2","role":"assistant","phase":"final_answer"}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"m2","delta":"Il est "}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"m2","delta":"21 h."}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","id":"m2","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Il est 21 h."}]}}"#,
+            r#"data: {"type":"response.completed","response":{}}"#,
+        ]);
+        assert_eq!(progress, ["Je cherche l'heure."]);
+        assert_eq!((heard.as_str(), r.content.as_str()), ("Il est 21 h.", "Il est 21 h."));
+        assert!(!heard.contains("secret") && !heard.contains("cherche"));
+        assert_eq!(r.calls.len(), 1);
+    }
+
+    #[test]
+    fn progress_survives_duplicates_and_missing_added() {
+        let (heard, progress, r) = progress_run(&[
+            // Delta répété (même numéro de séquence) : ignoré.
+            r#"data: {"type":"response.output_item.added","sequence_number":1,"item":{"type":"message","id":"m1","role":"assistant","phase":"commentary"}}"#,
+            r#"data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"m1","delta":"Un"}"#,
+            r#"data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"m1","delta":"Un"}"#,
+            r#"data: {"type":"response.output_item.done","sequence_number":3,"item":{"type":"message","id":"m1","role":"assistant","phase":"commentary","content":[]}}"#,
+            // `added` absent, texte seulement dans `done` : signalé une fois.
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","id":"m2","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Deux"}]}}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","id":"m2","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Deux"}]}}"#,
+            // `added` absent mais deltas déjà lus : jamais répétés comme progrès.
+            r#"data: {"type":"response.output_text.delta","item_id":"m3","delta":"Trois"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","id":"m3","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Trois"}]}}"#,
+            // Sortie sans phase : comportement d'origine.
+            r#"data: {"type":"response.output_text.delta","delta":" fin"}"#,
+            r#"data: {"type":"response.completed","response":{}}"#,
+        ]);
+        assert_eq!(progress, ["Un", "Deux"]);
+        assert_eq!((heard.as_str(), r.content.as_str()), ("Trois fin", "Trois fin"));
+    }
+
+    #[test]
+    fn plain_line_never_leaks_commentary() {
+        let mut p = Parser::default();
+        let mut heard = String::new();
+        p.line(r#"data: {"type":"response.output_item.added","item":{"type":"message","id":"m1","role":"assistant","phase":"commentary"}}"#, &mut |t| heard.push_str(t));
+        p.line(r#"data: {"type":"response.output_text.delta","item_id":"m1","delta":"privé"}"#, &mut |t| heard.push_str(t));
+        p.line(r#"data: {"type":"response.completed","response":{}}"#, &mut |t| heard.push_str(t));
+        assert!(heard.is_empty());
+        let error = p.finish().err().expect("une annonce ne vaut pas réponse");
+        assert_eq!(crate::llm::failure(&error).code, "incomplete");
     }
 
     fn ends_with(line: &str) -> crate::llm::Failure {

@@ -128,6 +128,9 @@ pub struct VoiceCfg {
     pub pronunciations: String,
     /// Courte annonce au début de la réflexion, sans la retarder. Désactivée par défaut et si absente.
     pub thinking_phrases: bool,
+    /// Lire les courts messages publics du modèle pendant les outils, jamais la réflexion cachée.
+    /// Indépendant de `thinking_phrases`. Désactivé par défaut et si absent.
+    pub model_progress: bool,
     pub api_base_url: String,
     pub api_model: String,
     pub api_voice: String,
@@ -167,6 +170,7 @@ impl Default for VoiceCfg {
             natural_phrasing: false,
             pronunciations: String::new(),
             thinking_phrases: false,
+            model_progress: false,
             api_base_url: "https://api.openai.com/v1".into(),
             api_model: "gpt-4o-mini-tts".into(),
             api_voice: "alloy".into(),
@@ -905,7 +909,7 @@ mod tests {
         let n = &c.notifications;
         assert!(c.audio.hands_free && c.audio.cues && c.dictation.mute_output);
         assert!(c.agent.computer_use && c.agent.keep_history && c.agent.keep_images);
-        assert!(!c.files.allowed_only && c.files.no_confirmations && !c.files.ask_powershell && c.voice.natural_phrasing && !c.voice.thinking_phrases);
+        assert!(!c.files.allowed_only && c.files.no_confirmations && !c.files.ask_powershell && c.voice.natural_phrasing && !c.voice.thinking_phrases && !c.voice.model_progress);
         assert_eq!(c.audio.end_phrases, END_PHRASES);
         assert!(n.enabled && n.missions && n.agenda && n.sound && n.night_sound);
         assert!(!n.rain);
@@ -1002,6 +1006,22 @@ mod tests {
         assert!(c.voice.thinking_phrases && c.audio.end_phrases.is_empty(), "explicit choices are kept");
         c.audio.end_phrases = vec!["Ça ira".into(), "OK, merci".into()];
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap(), c);
+    }
+
+    #[test]
+    fn model_progress_is_off_for_old_profiles_independent_and_round_trips() {
+        // Ancien fichier : réglage absent, autres choix vocaux conservés.
+        let old = Config::parse("[voice]\nthinking_phrases = true\nnatural_phrasing = true\n").unwrap();
+        assert!(!old.voice.model_progress && old.voice.thinking_phrases && old.voice.natural_phrasing);
+        assert!(!Config::default().voice.model_progress);
+        for (thinking, progress) in [(false, true), (true, false), (true, true)] {
+            let text = format!("[voice]\nthinking_phrases = {thinking}\nmodel_progress = {progress}\n");
+            let c = Config::parse(&text).unwrap();
+            assert_eq!((c.voice.thinking_phrases, c.voice.model_progress), (thinking, progress), "independent choices");
+            let saved = toml::to_string_pretty(&c).unwrap();
+            assert!(saved.contains(&format!("model_progress = {progress}")));
+            assert_eq!(Config::parse(&saved).unwrap(), c);
+        }
     }
 
     #[test]
