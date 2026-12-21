@@ -560,6 +560,38 @@ fn a_long_answer_resumes_streaming_without_waiting_for_completion() {
 }
 
 #[tokio::test]
+async fn tool_updates_are_optional_private_and_yield_to_model_updates() {
+    for (model, tools, comment) in [(false,false,false),(false,true,false),(true,true,false),(true,true,true)] {
+        bilingual(async |case| {
+            let mut cfg = (*crate::config::get()).clone();
+            cfg.voice.model_progress = model;
+            cfg.voice.tool_progress = tools;
+            let message = tr("Je vérifie la note.", "I’m checking the note.");
+            crate::config::TEST_CONFIG.scope(Arc::new(cfg), async {
+                let chat = async {
+                    case.send(json!({"content":if comment {message} else {""},"tool_calls":[edit(0)]})).await;
+                    case.send(json!({"content":"OK."})).await;
+                };
+                let (out, ()) = tokio::join!(case.agent.turn("Test".into(), Arc::default()), chat);
+                assert!(matches!(out, Some(TurnReply::Spoken)));
+                assert_eq!(case.events("tool_progress"), usize::from(tools && !comment));
+                assert_eq!(case.events("model_progress"), usize::from(comment));
+                assert_eq!(case.events("llm_request"), 2);
+                assert_eq!(case.note(), "AB");
+                let details: Vec<_> = case.hud.try_iter().filter_map(|m| match m {
+                    hud::AppMsg::Status { detail, .. } => Some(detail), _ => None,
+                }).collect();
+                if tools {
+                    let expected = if comment { message } else { activity("file_edit") };
+                    assert!(details.iter().any(|d| d == expected));
+                    assert!(!details.iter().any(|d| d.contains("note.txt") || d.contains("file_edit")));
+                }
+            }).await;
+        }).await;
+    }
+}
+
+#[tokio::test]
 async fn public_updates_are_not_a_reply_or_a_second_tool_call() {
     bilingual(async |case| {
         let mut cfg = (*crate::config::get()).clone();
@@ -611,7 +643,7 @@ async fn progress_filters_sensitive_repeated_or_cancelled_messages() {
     bilingual(async |case| {
         let cancel = Arc::new(AtomicBool::new(false));
         let ctx = Ctx::new(cancel.clone(), case.agent.confirm.clone());
-        let mut updates = Progress { ctx:&ctx, last:None };
+        let mut updates = Progress { ctx:&ctx, last:None, shown:false };
         for bad in ["", "<think>private</think>", "password=private-marker", "C:\\private.txt", "OK ?", "`whoami`", "{\"tool\":1}", &"x".repeat(MAX_PROGRESS + 1)] {
             updates.say(&case.agent, bad);
         }

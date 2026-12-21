@@ -375,6 +375,7 @@ fn push_text(prefix: &mut Option<String>, chunker: &mut Chunker, text: &str) -> 
 struct Progress<'a> {
     ctx: &'a Ctx,
     last: Option<(Instant, String)>,
+    shown: bool,
 }
 
 impl Progress<'_> {
@@ -382,12 +383,35 @@ impl Progress<'_> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > MAX_PROGRESS || text.contains(['<', '>', '{', '}', '[', ']', '`', '@', '/', '\\', '?'])
             || !projects::safe(text) || crate::mission_report::safe_line(text, MAX_PROGRESS) != text || clean_for_tts(text) != text
-            || self.last.as_ref().is_some_and(|(at, prev)| at.elapsed().as_secs() < 6 || prev == text)
-            || self.ctx.stopped() || !agent.confirm.available() || agent.confirm.is_pending()
+            || self.ctx.stopped() || !agent.confirm.available() || agent.confirm.is_pending() { return; }
+        self.shown = true;
+        self.show(agent, text, "model_progress");
+    }
+
+    fn show(&mut self, agent: &Agent, text: &str, event: &'static str) {
+        agent.hud.status(hud::State::Thinking, text);
+        if self.last.as_ref().is_some_and(|(at, prev)| at.elapsed().as_secs() < 6 || prev == text)
             || agent.voice.synthesizing() || agent.voice.playing() { return; }
         agent.voice.say_thinking(text);
-        agent.lat.event("model_progress", json!({}));
+        agent.lat.event(event, json!({}));
         self.last = Some((Instant::now(), text.into()));
+    }
+}
+
+// Décrire la catégorie de l’appel, jamais sa cible, ses paramètres ou son succès.
+fn activity(name: &str) -> &'static str {
+    match name {
+        n if n.contains("__") => tr("Je consulte un service connecté.", "I’m checking a connected service."),
+        "file_read" | "file_list" => tr("Je consulte les fichiers.", "I’m checking the files."),
+        "shell" => tr("Je traite la commande.", "I’m processing the command."),
+        n if n.starts_with("file_") => tr("Je traite les fichiers.", "I’m working on the files."),
+        n if n.starts_with("computer_") => tr("Je vérifie l’écran.", "I’m checking the screen."),
+        n if n.starts_with("process_") => tr("Je vérifie les programmes.", "I’m checking the programs."),
+        n if n.starts_with("agent_") => tr("Je fais le point sur les missions.", "I’m checking on the missions."),
+        "journal_read" | "log_read" | "mem_search" => tr("Je consulte l’historique.", "I’m checking the history."),
+        "reminder" | "notifications_read" => tr("Je vérifie les notifications.", "I’m checking notifications."),
+        "get_time" => tr("Je vérifie l’heure.", "I’m checking the time."),
+        _ => tr("Je vérifie le résultat de l’outil.", "I’m checking the tool result."),
     }
 }
 
@@ -618,7 +642,7 @@ impl Agent {
 
     /// Exécute un appel d'outil ; renvoie son résultat et, s'il y en a une, la
     /// capture d'écran à joindre.
-    async fn run_tool(&self, call: &llm::ToolCall, key: [u8; 32], ctx: &Ctx, request: &str, requested: i64) -> (String, Option<Value>, bool) {
+    async fn run_tool(&self, call: &llm::ToolCall, key: [u8; 32], ctx: &Ctx, request: &str, requested: i64, keep_status: bool) -> (String, Option<Value>, bool) {
         if ctx.stopped() { return (tr("Annulé.", "Cancelled.").into(), None, false); }
         let args = serde_json::from_str::<Value>(&call.arguments);
         let target = args.as_ref().ok().and_then(|a| local_target(&call.name, a, key));
@@ -630,7 +654,7 @@ impl Agent {
         // Aucune donnée de l’action avant consentement ; le détail utile est
         // affiché uniquement par la question liée à cet appel.
         self.lat.event("tool_start", json!({}));
-        self.hud.status(hud::State::Tool, &call.name);
+        if !keep_status { self.hud.status(hud::State::Tool, &call.name); }
         let started = Instant::now();
         let result = match args {
             Ok(args) => Self::dispatch(&self.tools, &call.name, args, ctx, request, requested).await,
@@ -779,7 +803,7 @@ impl Agent {
             };
             let key = signature(&call);
             let known = self.conversation.effect_done(&key, &key);
-            let (result, _, _) = self.run_tool(&call, key, &ctx, &text, requested).await;
+            let (result, _, _) = self.run_tool(&call, key, &ctx, &text, requested, false).await;
             if ctx.stopped() { return None; }
             if let Some(log) = &mut tape { log.messages.push(llm::assistant_calls(&Reply { calls: vec![call.clone()], ..Default::default() })); }
             if let Some(log) = &mut tape { log.messages.push(llm::tool_result(&call, &result)); }
@@ -817,7 +841,9 @@ impl Agent {
         let mut hidden_frame = false;
         let mut window_ready = false;
         let mut retried_tools = false;
-        let mut progress = (regular_turn && policy.voice.model_progress).then_some(Progress { ctx: &ctx, last: None });
+        let mut progress = Progress { ctx: &ctx, last: None, shown: false };
+        let model_updates = regular_turn && policy.voice.model_progress;
+        let tool_updates = regular_turn && policy.voice.tool_progress;
         let first_clause = AtomicBool::new(true);
         let mut guard = RepeatGuard::default();
         let mut tool_count = 0u32;
@@ -839,7 +865,8 @@ impl Agent {
             } else { schemas };
             self.lat.event("llm_request", json!({ "iter": iter, "ms": t0.elapsed().as_millis(),
                 "estimated_tokens": llm::estimate(&messages) + self.estimate_tools(tools) }));
-            let (reply, spoke) = match self.ask(&mut messages, tools, t0, &first_clause, progress.as_mut()).await {
+            progress.shown = false;
+            let (reply, spoke) = match self.ask(&mut messages, tools, t0, &first_clause, model_updates.then_some(&mut progress)).await {
                 Ok(r) => r,
                 Err(e) => { self.fail(&e); return None; }
             };
@@ -934,7 +961,13 @@ impl Agent {
                     (tr("erreur : capture non utilisable, appelle computer_observe avant d’agir",
                         "erreur : unavailable frame, call computer_observe before acting").to_string(), None, false)
                 } else {
-                    self.run_tool(call, key, &ctx, &text, requested).await
+                    let result = self.run_tool(call, key, &ctx, &text, requested, tool_updates || progress.shown).await;
+                    if tool_updates && result.2 && !progress.shown && !ctx.stopped()
+                        && self.confirm.available() && !self.confirm.is_pending() {
+                        progress.shown = true;
+                        progress.show(self, activity(&call.name), "tool_progress");
+                    }
+                    result
                 };
                 let before = proof;
                 proof.observe(&call.name, ok, &text);
@@ -983,7 +1016,7 @@ impl Agent {
             if !reply.calls.iter().any(|c| c.name.starts_with("computer_")) {
                 self.tools.release_desktop();
             }
-            self.hud.status(hud::State::Thinking, "");
+            if !progress.shown { self.hud.status(hud::State::Thinking, ""); }
             if guard.stuck() {
                 self.lat.event("loop_stopped", json!({ "iter": iter }));
                 break;

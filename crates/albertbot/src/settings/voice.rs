@@ -219,8 +219,8 @@ fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
         .children(announcements(v, cx))
 }
 
-/// Annonces vocales : deux interrupteurs indépendants, pris en compte par Appliquer.
-fn announcements(v: &VoiceCfg, cx: &mut Context<Settings>) -> [Div; 2] {
+/// Annonces vocales : trois interrupteurs indépendants, pris en compte par Appliquer.
+fn announcements(v: &VoiceCfg, cx: &mut Context<Settings>) -> [Div; 3] {
     fn row(id: &'static str, (title, about): (&'static str, &'static str), on: bool,
         apply: fn(&mut VoiceCfg, bool), cx: &mut Context<Settings>) -> Div {
         ui::setting_row(title, about, ui::toggle(id, on, false, cx.listener(move |this, checked: &bool, _, cx| {
@@ -237,6 +237,10 @@ fn announcements(v: &VoiceCfg, cx: &mut Context<Settings>) -> [Div; 2] {
             "Désactivé par défaut. Pendant les outils, Albert lit les courts messages publics du modèle, s’il en écrit. Jamais la réflexion cachée. Une voix en ligne reçoit ces phrases. La mission ne les attend pas.",
             "Off by default. During tool use, Albert reads the model’s short public messages, if it writes any. Never hidden reasoning. An online voice receives these phrases. The task does not wait for them.",
         )), v.model_progress, |v, on| v.model_progress = on, cx),
+        row("tool-progress", (tr("Annoncer l’activité des outils", "Announce tool activity"), tr(
+            "Désactivé par défaut. Quand Albert utilise vraiment un outil, le HUD et la voix en donnent une description générique, comme « Je consulte les fichiers. », sans ses arguments. Repli si le modèle ne commente pas. Fonctionne aussi seul. La mission ne l’attend pas.",
+            "Off by default. When Albert actually uses a tool, the HUD and the voice give a generic description of it, such as “I’m checking the files.”, without its arguments. Fallback if the model does not comment. Also works on its own. The task does not wait for it.",
+        )), v.tool_progress, |v, on| v.tool_progress = on, cx),
     ]
 }
 

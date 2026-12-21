@@ -35,7 +35,7 @@ fn event_name(s: &str) -> &str {
         | "stt_load" | "stt_error" | "reload_error" | "stt_end" | "inject" | "ptt_down" | "ptt_up" | "dictation_down"
         | "dictation" | "confirm_answer" | "barge_in" | "escape_stop" | "audio_stop" | "notification_interrompue" | "orch_stop"
         | "llm_request" | "llm_first_token" | "llm_first_clause" | "llm_reply" | "llm_end" | "llm_retry" | "llm_error"
-        | "tool_start" | "tool_exec" | "repeat_guard" | "loop_stopped" | "forced_response" | "narration_killed" | "model_progress"
+        | "tool_start" | "tool_exec" | "repeat_guard" | "loop_stopped" | "forced_response" | "narration_killed" | "model_progress" | "tool_progress"
         | "voice_decision" | "listen_decision" | "fragment_decision" | "memory_decision" | "method_decision"
         | "turn_decision" | "tools_decision" | "vision_decision" | "hands_free" | "microphone" | "turn_done" | "subagent_start" | "subagent_end" | "subagent_tool"
         | "subagent_compact" | "subagent_recovery" => s,

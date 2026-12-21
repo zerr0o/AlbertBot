@@ -600,13 +600,14 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
     count
 }
 
-/// Vrais interrupteurs « Annoncer la réflexion » et « Lire les points d'avancement » de la page Voix,
+/// Vrais interrupteurs « Annoncer la réflexion », « Lire les points d'avancement » et
+/// « Annoncer l'activité des outils » de la page Voix,
 /// sur un brouillon factice : ni moteur, ni voix, ni profil.
 mod announcements {
     use super::{click, observe, painted, tr, ui, SWITCHES};
     use gpui::{prelude::*, *};
     #[derive(Clone, Copy, PartialEq, Debug)]
-    pub struct VoiceCfg { pub thinking_phrases: bool, pub model_progress: bool }
+    pub struct VoiceCfg { pub thinking_phrases: bool, pub model_progress: bool, pub tool_progress: bool }
     pub struct Cfg { pub voice: VoiceCfg }
     pub struct Settings { pub cfg: Cfg }
     include!("voice_view.rs");
@@ -619,15 +620,16 @@ mod announcements {
 
     /// Chaque interrupteur ne change que sa propre option, dans les deux sens.
     pub fn check(test: &mut TestAppContext) -> usize {
-        let off = VoiceCfg { thinking_phrases: false, model_progress: false };
+        let off = VoiceCfg { thinking_phrases: false, model_progress: false, tool_progress: false };
         let (view, cx) = test.add_window_view(|_, _| Settings { cfg: Cfg { voice: off } });
         let thinking = tr("Annoncer la réflexion", "Announce thinking");
         let progress = tr("Lire les points d’avancement", "Speak progress updates");
+        let tools = tr("Annoncer l’activité des outils", "Announce tool activity");
         let mut clicks = 0;
         for width in [760., 520.] {
             cx.simulate_resize(size(px(width), px(600.)));
             let (scene, texts) = observe(cx, &view);
-            for title in [thinking, progress] {
+            for title in [thinking, progress, tools] {
                 let hits: Vec<_> = texts.iter().filter(|(t, _)| t == title).collect();
                 assert!(hits.len() == 1 && painted(&scene, hits[0].1, title), "unreadable {title:?}");
                 let at = SWITCHES.with(|r| r.borrow()[title]);
@@ -638,14 +640,25 @@ mod announcements {
                 tr("Jamais la réflexion cachée", "Never hidden reasoning"), tr("Une voix en ligne reçoit ces phrases", "An online voice receives these phrases")] {
                 assert!(about.contains(word), "help lacks {word:?}");
             }
+            let tool_about = texts.iter().map(|(t, _)| t.as_str()).find(|t| t.contains(tr("utilise vraiment un outil", "actually uses a tool"))).expect("tool help");
+            for word in [tr("Désactivé par défaut", "Off by default"), tr("le HUD et la voix", "the HUD and the voice"),
+                tr("description générique", "generic description"), tr("sans ses arguments", "without its arguments"),
+                tr("Repli si le modèle ne commente pas", "Fallback if the model does not comment"),
+                tr("Fonctionne aussi seul", "Also works on its own"), tr("La mission ne l’attend pas", "The task does not wait for it")] {
+                assert!(tool_about.contains(word), "tool help lacks {word:?}");
+            }
             let state = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).cfg.voice);
-            for (title, flip) in [(thinking, (true, false)), (progress, (true, true)), (thinking, (false, true)), (progress, (false, false))] {
+            // Outils seuls d'abord, puis chaque interrupteur ne bascule que sa propre option.
+            for (title, flip) in [(tools, (false, false, true)), (thinking, (true, false, true)), (progress, (true, true, true)),
+                (tools, (true, true, false)), (thinking, (false, true, false)), (progress, (false, false, false))] {
                 observe(cx, &view);
                 click(cx, SWITCHES.with(|r| r.borrow()[title]).center());
-                assert_eq!(state(cx), VoiceCfg { thinking_phrases: flip.0, model_progress: flip.1 }, "{title}");
+                let want = VoiceCfg { thinking_phrases: flip.0, model_progress: flip.1, tool_progress: flip.2 };
+                assert_eq!(state(cx), want, "{title}");
                 clicks += 1;
             }
         }
+
         clicks
     }
 }
@@ -666,7 +679,7 @@ fn main() {
         let methods = skills::check(&mut probe());
         let watches = watches::check(&mut probe());
         let hands_free = hands_free::check(&mut probe());
-        assert_eq!(announcements::check(&mut probe()), 8);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits, 8 voice announcement clicks OK");
+        assert_eq!(announcements::check(&mut probe()), 12);
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits, 12 voice announcement clicks OK");
     }
 }
