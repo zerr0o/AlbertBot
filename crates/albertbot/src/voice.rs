@@ -1,8 +1,7 @@
-//! Voix de l'assistant. Deux moteurs :
-//! - piper, dans le processus (`tts`) : local, très rapide ;
-//! - un service compatible avec l'API OpenAI `/audio/speech` : voix plus
-//!   naturelles, au prix d'un délai réseau.
-//! Dans les deux cas l'audio arrive dans la file de lecture, clause par clause.
+//! Voix locales et distantes : même file de lecture, clause par clause.
+mod realtime;
+#[cfg(test)]
+mod realtime_tests;
 use futures::StreamExt;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -19,6 +18,9 @@ use crate::i18n::{tr, Language};
 
 /// Réglages du service vérifiés sans connexion. Le message ne cite ni l'adresse ni la clé.
 fn check_api(cfg: &VoiceCfg) -> Result<(), &'static str> {
+    if cfg.is_realtime() && (cfg.api_base_url.trim().trim_end_matches('/') != "https://api.openai.com/v1" || cfg.api_sample_rate != 24_000) {
+        return Err(tr("OpenAI Realtime : utilisez l’adresse officielle et 24 000 Hz.", "OpenAI Realtime: use the official URL and 24,000 Hz."));
+    }
     let url = reqwest::Url::parse(cfg.api_base_url.trim());
     if !url.is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some()) {
         return Err(tr("voix distante : adresse invalide, attendue en http:// ou https://", "remote voice: invalid URL, expected http:// or https://"));
@@ -188,7 +190,11 @@ impl Voice {
         }
         self.silence();
         let (engine, error) = if cfg.provider == "api" {
-            let start = || Api::start(cfg, crate::secrets::api_key("voice", &cfg.api_key_env), self.queue.clone(), self.device_rate, &self.runtime);
+            let start = || {
+                // Realtime relit le secret uniquement au moment de la lecture.
+                let key = if cfg.is_realtime() { None } else { crate::secrets::api_key("voice", &cfg.api_key_env) };
+                Api::start(cfg, key, self.queue.clone(), self.device_rate, &self.runtime)
+            };
             match check_api(cfg).and_then(|()| start()) {
                 Ok(api) => (Engine::Api(api), None),
                 Err(e) => (Engine::None, Some(e.to_string())),
@@ -427,28 +433,27 @@ impl Api {
             let url = format!("{}/audio/speech", cfg.api_base_url.trim().trim_end_matches('/'));
             while let Some((generation, text, id)) = rx.recv().await {
                 if !faults.failed() && alive(&current.borrow(), generation, id) {
-                    let mut body = json!({ "model": cfg.api_model, "voice": cfg.api_voice, "input": text, "response_format": "pcm" });
-                    if speed != 1.0 {
-                        body["speed"] = json!((speed as f64 * 100.0).round() / 100.0);
-                    }
-                    let mut req = http.post(&url).json(&body);
-                    if let Some(key) = &key {
-                        req = req.bearer_auth(key);
-                    }
-                    let stream = stream_pcm(req, &queue, &current, generation, id, cfg.api_sample_rate, device_rate);
+                    let mut pcm = Pcm { queue: &queue, current: &current, generation, id, rate: cfg.api_sample_rate,
+                        device_rate, odd: None, heard: false };
                     let mut cancel = current.clone();
-                    tokio::select! {
-                        result = stream => {
-                            // L'annonce n'est pas la réponse : son échec ne la condamne pas.
-                            if result.is_err() && id != THINKING {
-                                if alive(&current.borrow(), generation, id) {
-                                    error.store(true, Ordering::Release);
-                                    crate::note!(TtsService);
-                                }
-                            }
+                    let cancelled = async { let _ = cancel.wait_for(|g| !alive(g, generation, id)).await; };
+                    let result = if cfg.is_realtime() {
+                        realtime::speak(&cfg, &text, key.as_deref(), &mut pcm, cancelled).await
+                    } else {
+                        let mut body = json!({ "model": cfg.api_model, "voice": cfg.api_voice, "input": text, "response_format": "pcm" });
+                        if speed != 1.0 { body["speed"] = json!((speed as f64 * 100.0).round() / 100.0); }
+                        let mut req = http.post(&url).json(&body);
+                        if let Some(key) = &key { req = req.bearer_auth(key); }
+                        tokio::select! {
+                            biased;
+                            _ = cancelled => Ok(()),
+                            result = stream_pcm(req, &mut pcm) => result,
                         }
-                        // Annulation, ou moteur remplacé : la requête est abandonnée.
-                        _ = cancel.wait_for(|g| !alive(g, generation, id)) => {}
+                    };
+                    // L'annonce n'est pas la réponse : son échec ne la condamne pas.
+                    if result.is_err() && id != THINKING && alive(&current.borrow(), generation, id) {
+                        error.store(true, Ordering::Release);
+                        crate::note!(TtsService);
                     }
                 }
                 left.fetch_sub(1, Ordering::Release);
@@ -462,6 +467,7 @@ impl Api {
     }
 
     fn send(&self, text: &str, id: u64) {
+        if text.trim().is_empty() { return; }
         self.pending.fetch_add(1, Ordering::Relaxed);
         if self.tx.send((self.generation.borrow().0, text.to_string(), id)).is_err() {
             self.pending.fetch_sub(1, Ordering::Release);
@@ -482,37 +488,45 @@ fn alive(state: &(u64, u64), generation: u64, id: u64) -> bool {
     crate::tts::live(state.0, state.1, generation, id == THINKING)
 }
 
-/// Lit le PCM 16 bits mono au fil de l'eau. Une réponse vide, refusée ou
-/// coupée est un échec ; l'erreur ne contient ni adresse, ni clé, ni corps.
-async fn stream_pcm(req: reqwest::RequestBuilder, queue: &PlaybackQueue, current: &watch::Receiver<(u64, u64)>, generation: u64, id: u64, rate: u32, device_rate: u32) -> Result<(), String> {
-    let resp = req.send().await.map_err(http_failure)?;
-    if !resp.status().is_success() {
-        return Err(format!("statut HTTP {}", resp.status().as_u16()));
-    }
-    let mut stream = resp.bytes_stream();
-    // Un échantillon de 16 bits peut être coupé entre deux paquets.
-    let (mut odd, mut heard) = (None::<u8>, false);
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(http_failure)?;
-        let bytes: Vec<u8> = odd.take().into_iter().chain(chunk.iter().copied()).collect();
-        let pairs = bytes.chunks_exact(2);
-        odd = pairs.remainder().first().copied();
-        let samples: Vec<f32> = pairs.map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-        if samples.is_empty() { continue; }
-        let out = resample(&samples, rate, device_rate);
-        if out.is_empty() { continue; }
-        heard = true;
-        let mut audio = queue.lock().expect("file de lecture");
-        if !alive(&current.borrow(), generation, id) { return Ok(()); }
-        audio.push(id, VecDeque::from(out));
-    }
-    if odd.is_some() { return Err("échantillon PCM incomplet".into()); }
-    if heard { Ok(()) } else { Err("réponse vide".into()) }
+/// Décode le PCM16 mono des deux transports. Une trame peut finir au milieu d'un échantillon.
+struct Pcm<'a> {
+    queue: &'a PlaybackQueue,
+    current: &'a watch::Receiver<(u64, u64)>,
+    generation: u64,
+    id: u64,
+    rate: u32,
+    device_rate: u32,
+    odd: Option<u8>,
+    heard: bool,
 }
 
-fn http_failure(e: reqwest::Error) -> String {
-    let why = if e.is_timeout() { "délai dépassé" } else if e.is_connect() { "connexion impossible" } else if e.is_body() || e.is_decode() { "réponse interrompue" } else { "requête impossible" };
-    why.into()
+impl Pcm<'_> {
+    fn push(&mut self, data: &[u8]) -> Result<(), ()> {
+        let bytes: Vec<u8> = self.odd.take().into_iter().chain(data.iter().copied()).collect();
+        let pairs = bytes.chunks_exact(2);
+        self.odd = pairs.remainder().first().copied();
+        let samples: Vec<f32> = pairs.map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let out = resample(&samples, self.rate, self.device_rate);
+        if out.is_empty() { return Ok(()); }
+        let mut audio = self.queue.lock().expect("file de lecture");
+        if audio.faults.failed() || !alive(&self.current.borrow(), self.generation, self.id) { return Err(()); }
+        audio.push(self.id, out.into());
+        self.heard = true;
+        Ok(())
+    }
+
+    fn complete(&self) -> bool { self.heard && self.odd.is_none() }
+}
+
+/// Les erreurs des services restent opaques : ni adresse, ni clé, ni corps.
+async fn stream_pcm(req: reqwest::RequestBuilder, pcm: &mut Pcm<'_>) -> Result<(), ()> {
+    let resp = req.send().await.map_err(|_| ())?;
+    if !resp.status().is_success() { return Err(()); }
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        pcm.push(&chunk.map_err(|_| ())?)?;
+    }
+    pcm.complete().then_some(()).ok_or(())
 }
 
 #[cfg(test)]

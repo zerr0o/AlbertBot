@@ -107,12 +107,14 @@ impl Default for Notifications {
     }
 }
 
+pub(crate) const REALTIME_MINI: &str = "gpt-realtime-2.1-mini";
+
 /// Voix de l'assistant.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VoiceCfg {
     /// Moteur local (`piper`, `kokoro`, `supertonic`), ou `api` : service
-    /// compatible avec l'API OpenAI `/audio/speech`.
+    /// compatible avec `/audio/speech` ou synthèse OpenAI Realtime.
     pub provider: String,
     /// Voix du moteur local, parmi celles installées dans `models/<moteur>`.
     #[serde(alias = "piper_voice")]
@@ -137,6 +139,10 @@ pub struct VoiceCfg {
 }
 
 impl VoiceCfg {
+    pub(crate) fn is_realtime(&self) -> bool {
+        matches!(self.api_model.trim(), REALTIME_MINI | "gpt-realtime-mini")
+    }
+
     pub fn speed_for(&self, engine: &str) -> f32 {
         match self.speed_percent.get(engine) {
             Some(speed) => (*speed).clamp(80, 125) as f32 / 100.0,

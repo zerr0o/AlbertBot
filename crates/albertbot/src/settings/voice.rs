@@ -12,11 +12,28 @@ use gpui_component::input::{InputEvent, InputState};
 /// Entrée du gestionnaire d'identifiants qui porte la clé du service de voix.
 const SECRET: &str = "voice";
 
-/// Préréglages : libellé, URL de base, modèle, voix, variable d'environnement.
-const PRESETS: [(&str, &str, &str, &str, &str); 2] = [
-    ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini-tts", "alloy", "OPENAI_API_KEY"),
-    ("Serveur local", "http://127.0.0.1:8880/v1", "kokoro", "ff_siwis", ""),
+/// Préréglage : libellé, URL de base, modèle, voix, variable d'environnement,
+/// fréquence imposée (`0` : garder la fréquence actuelle).
+type Preset = (&'static str, &'static str, &'static str, &'static str, &'static str, u32);
+
+/// Libellé du préréglage OpenAI Realtime Mini (voix générée par IA, en option).
+const REALTIME: &str = "OpenAI Realtime Mini";
+
+/// Préréglages. Aucun ne change le moteur actif : ils ne remplissent que les
+/// champs du service en ligne.
+const PRESETS: [Preset; 3] = [
+    ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini-tts", "alloy", "OPENAI_API_KEY", 0),
+    ("Serveur local", "http://127.0.0.1:8880/v1", "kokoro", "ff_siwis", "", 0),
+    (REALTIME, "https://api.openai.com/v1", crate::config::REALTIME_MINI, "cedar", "OPENAI_API_KEY", 24000),
 ];
+
+/// Explication affichée quand le modèle Realtime est choisi.
+fn realtime_note() -> &'static str {
+    tr(
+        "Voix générée par IA, pas une voix humaine. OpenAI Realtime ouvre une connexion WebSocket seulement quand Albert parle et n'envoie que le texte à lire à ce moment : ni micro, ni historique de conversation. PCM à 24 000 Hz. Clé de la voix, sinon variable de repli.",
+        "AI-generated voice, not a human voice. OpenAI Realtime opens a WebSocket connection only when Albert speaks and sends only the current text to read: no microphone, no conversation history. 24,000 Hz PCM. Uses the saved voice key or the fallback environment variable.",
+    )
+}
 
 pub struct Voice {
     pub(super) speaker: std::sync::Arc<crate::voice::Voice>,
@@ -123,12 +140,20 @@ fn keep(engine: &str, current: &str, voices: &[String], lang: Language) -> Optio
     if voices.iter().any(|v| v == current) { None } else { crate::tts::pick(engine, "", voices, lang).or_else(|| voices.first().cloned()) }
 }
 
-/// Remplit URL, modèle, voix et variable d'un préréglage.
-fn preset(v: &mut VoiceCfg, (_, url, model, voice, env): (&str, &str, &str, &str, &str)) {
+/// Remplit URL, modèle, voix, variable et, si imposée, fréquence d'un préréglage.
+/// Ne touche ni au moteur actif, ni aux voix locales, ni aux vitesses.
+/// Realtime garde une variable personnalisée déjà utilisée pour OpenAI.
+fn preset(v: &mut VoiceCfg, (label, url, model, voice, env, rate): Preset) {
+    let keep_env = label == REALTIME && v.api_base_url == url && !v.api_key_env.trim().is_empty();
     v.api_base_url = url.into();
     v.api_model = model.into();
     v.api_voice = voice.into();
-    v.api_key_env = env.into();
+    if !keep_env {
+        v.api_key_env = env.into();
+    }
+    if rate != 0 {
+        v.api_sample_rate = rate;
+    }
 }
 
 /// Enregistre la clé saisie, ou l'efface. La valeur n'est jamais réaffichée.
@@ -335,18 +360,20 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
                 set(&f.model, v.api_model, window, cx);
                 set(&f.voice, v.api_voice, window, cx);
                 set(&f.env, v.api_key_env, window, cx);
+                set(&f.rate, v.api_sample_rate.to_string(), window, cx);
                 cx.notify();
             }))
     }));
     ui::section(
         tr("Service en ligne", "Online service"),
         Some(tr(
-            "Tout service compatible avec l'API OpenAI /audio/speech (réponse PCM 16 bits mono). Le service reçoit les phrases à lire, notes de projet comprises, sans confirmation.",
-            "Any service compatible with the OpenAI /audio/speech API (16-bit mono PCM response). The service receives text to read, including project notes, without further approval.",
+            "Service compatible OpenAI /audio/speech ou OpenAI Realtime Mini. Le service reçoit les phrases à lire, notes de projet comprises, sans confirmation.",
+            "OpenAI-compatible /audio/speech service or OpenAI Realtime Mini. The service receives text to read, including project notes, without further approval.",
         )),
     )
     .gap(px(18.))
     .child(ui::block(tr("Préréglages", "Presets")).child(presets))
+    .when(s.cfg.voice.is_realtime(), |d| d.child(ui::status(AMBER, realtime_note())))
     .child(ui::base_url(input(&f.url, true)))
     .child(
         div()
@@ -361,18 +388,82 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
             .child(input(&f.env, true))
             .child(ui::help(tr("Lue seulement si aucune clé n'est enregistrée. Vide : sans clé.", "Read only if no key is saved. Empty: no key."))),
     )
-    .child(
+    .when(!s.cfg.voice.is_realtime(), |d| d.child(
         ui::block(tr("Fréquence d'échantillonnage", "Sample rate"))
             .child(number(&f.rate, "Hz"))
             .child(ui::help(tr("Fréquence du son renvoyé par le service. OpenAI : 24000.", "Sample rate of the audio returned by the service. OpenAI: 24000."))),
-    )
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{dictionary_error, keep, language_note, preset, PRESETS};
+    use super::{dictionary_error, keep, language_note, preset, PRESETS, REALTIME};
     use crate::i18n::Language;
-    use crate::config::VoiceCfg;
+    use crate::config::{Config, VoiceCfg, REALTIME_MINI};
+
+    #[test]
+    fn realtime_preset_is_optional_and_keeps_other_settings() {
+        // Configuration synthétique : aucune clé réelle, aucun fichier personnel.
+        let text = "[voice]\nprovider = \"kokoro\"\nvoice = \"ff_siwis\"\napi_sample_rate = 22050\n\n[voice.speed_percent]\nkokoro = 110\n";
+        let mut cfg = Config::parse(text).unwrap();
+        let before = cfg.voice.clone();
+        let realtime = PRESETS.into_iter().find(|p| p.0 == REALTIME).unwrap();
+        preset(&mut cfg.voice, realtime);
+        let v = &cfg.voice;
+        assert!(v.is_realtime());
+        assert_eq!(
+            (v.api_base_url.as_str(), v.api_model.as_str(), v.api_voice.as_str(), v.api_key_env.as_str(), v.api_sample_rate),
+            ("https://api.openai.com/v1", REALTIME_MINI, "cedar", "OPENAI_API_KEY", 24000)
+        );
+        // Jamais activé d'office : moteur, voix locale et vitesses inchangés.
+        assert_eq!((v.provider.as_str(), v.voice.as_str()), ("kokoro", "ff_siwis"));
+        assert_eq!(v.speed_percent, before.speed_percent);
+
+        // Véritable sauvegarde dans un dossier jetable, hors du profil actif.
+        let dir = std::env::temp_dir().join(format!("ab-voice-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("albertbot.toml");
+        let mut selected = cfg.clone();
+        selected.voice.provider = "api".into();
+        selected.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().unwrap().voice, selected.voice);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        let voice = toml::to_string(&cfg.voice).unwrap();
+        let keys: Vec<&str> = voice.lines().filter_map(|l| l.split_once('=')).map(|(k, _)| k.trim()).collect();
+        assert!(keys.iter().all(|k| !matches!(*k, "api_key" | "key" | "secret" | "token")), "{voice}");
+        assert!(!voice.contains("sk-") && !voice.contains("Bearer"), "{voice}");
+        let back = Config::parse(&saved).unwrap();
+        assert_eq!(back.voice, cfg.voice);
+        assert!(back.voice.is_realtime());
+
+        // Retour au préréglage OpenAI classique.
+        let mut v = back.voice.clone();
+        preset(&mut v, PRESETS[0]);
+        assert!(!v.is_realtime());
+        assert_eq!((v.api_model.as_str(), v.api_voice.as_str(), v.provider.as_str()), ("gpt-4o-mini-tts", "alloy", "kokoro"));
+
+        // Les défauts ne changent pas.
+        let d = VoiceCfg::default();
+        assert!(!d.is_realtime());
+        assert_eq!((d.provider.as_str(), d.api_model.as_str(), d.api_voice.as_str()), ("piper", "gpt-4o-mini-tts", "alloy"));
+    }
+
+    #[test]
+    fn realtime_detection_and_custom_openai_env() {
+        for (model, realtime) in [(REALTIME_MINI, true), ("gpt-realtime-mini", true), ("gpt-4o-mini-tts", false), ("kokoro", false)] {
+            let v = VoiceCfg { api_model: model.into(), ..VoiceCfg::default() };
+            assert_eq!(v.is_realtime(), realtime, "{model}");
+        }
+        let realtime = PRESETS.into_iter().find(|p| p.0 == REALTIME).unwrap();
+        let mut v = VoiceCfg { api_key_env: "MY_OPENAI_KEY".into(), ..VoiceCfg::default() };
+        preset(&mut v, realtime);
+        assert_eq!(v.api_key_env, "MY_OPENAI_KEY");
+        let mut v = VoiceCfg { api_base_url: "http://127.0.0.1:8880/v1".into(), api_key_env: "LOCAL_KEY".into(), ..VoiceCfg::default() };
+        preset(&mut v, realtime);
+        assert_eq!(v.api_key_env, "OPENAI_API_KEY");
+        assert!(!super::realtime_note().is_empty());
+    }
 
     #[test]
     fn presets_fill_url_model_voice_and_env() {
