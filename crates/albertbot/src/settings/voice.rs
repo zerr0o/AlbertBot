@@ -156,6 +156,12 @@ fn preset(v: &mut VoiceCfg, (label, url, model, voice, env, rate): Preset) {
     }
 }
 
+/// Realtime impose 24 000 Hz : garder le champ visible tant que ce n'est pas le cas,
+/// sinon une fréquence saisie avant ce modèle reste bloquée et la voix ne démarre pas.
+fn rate_visible(v: &VoiceCfg) -> bool {
+    !v.is_realtime() || v.api_sample_rate != 24_000
+}
+
 /// Enregistre la clé saisie, ou l'efface. La valeur n'est jamais réaffichée.
 fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Context<Settings>) {
     let key = if clear { String::new() } else { s.voice.key.read(cx).value().trim().to_string() };
@@ -171,8 +177,8 @@ fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
     let speed = v.speed_for(&v.provider);
     let about = if v.provider == "api" {
         tr(
-            "À 1,00×, aucun paramètre n'est envoyé. Les autres vitesses nécessitent un service compatible avec speed.",
-            "At 1.00×, no parameter is sent. Other speeds need a service that supports speed.",
+            "À 1,00×, Albert omet la vitesse. Si le service HTTP refuse les paramètres, Albert réessaie une fois à vitesse standard.",
+            "At 1.00×, Albert omits the speed. If the HTTP service rejects the parameters, Albert retries once at normal speed.",
         )
     } else {
         tr(
@@ -398,7 +404,7 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
             .child(input(&f.env, true))
             .child(ui::help(tr("Lue seulement si aucune clé n'est enregistrée. Vide : sans clé.", "Read only if no key is saved. Empty: no key."))),
     )
-    .when(!s.cfg.voice.is_realtime(), |d| d.child(
+    .when(rate_visible(&s.cfg.voice), |d| d.child(
         ui::block(tr("Fréquence d'échantillonnage", "Sample rate"))
             .child(number(&f.rate, "Hz"))
             .child(ui::help(tr("Fréquence du son renvoyé par le service. OpenAI : 24000.", "Sample rate of the audio returned by the service. OpenAI: 24000."))),
@@ -407,7 +413,7 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{dictionary_error, keep, language_note, preset, PRESETS, REALTIME};
+    use super::{dictionary_error, keep, language_note, preset, rate_visible, PRESETS, REALTIME};
     use crate::i18n::Language;
     use crate::config::{Config, VoiceCfg, REALTIME_MINI};
 
@@ -473,6 +479,32 @@ mod tests {
         preset(&mut v, realtime);
         assert_eq!(v.api_key_env, "OPENAI_API_KEY");
         assert!(!super::realtime_note().is_empty());
+    }
+
+    #[test]
+    fn typed_realtime_model_keeps_a_wrong_rate_editable() {
+        let mut v = VoiceCfg { api_sample_rate: 22050, ..VoiceCfg::default() };
+        assert!(rate_visible(&v));
+        v.api_model = "gpt-realtime-mini".into();
+        assert!(rate_visible(&v), "22050 Hz blocks Realtime: the field must stay visible");
+        v.api_sample_rate = 24000;
+        assert!(!rate_visible(&v));
+    }
+
+    #[test]
+    fn switching_api_voice_keeps_other_fields_after_save() {
+        // Brouillon synthétique, sans clé ; même transformation que le champ « Voix ».
+        let text = "[voice]\nprovider = \"api\"\nvoice = \"ff_siwis\"\napi_base_url = \"http://127.0.0.1:8880/v1\"\napi_model = \"kokoro\"\napi_voice = \"ff_siwis\"\napi_key_env = \"\"\napi_sample_rate = 22050\npronunciations = \"GPU = gé pé u\"\n\n[voice.speed_percent]\napi = 110\n";
+        let start = Config::parse(text).unwrap();
+        let mut cfg = start.clone();
+        for typed in [" af_heart ", "ff_siwis"] {
+            cfg.voice.api_voice = typed.trim().to_string();
+            let back = Config::parse(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+            assert_eq!(back.voice, cfg.voice);
+            assert_eq!(VoiceCfg { api_voice: start.voice.api_voice.clone(), ..back.voice }, start.voice);
+        }
+        // Retour à la voix d'origine : Appliquer n'a rien à changer.
+        assert_eq!(cfg.voice, start.voice);
     }
 
     #[test]

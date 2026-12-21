@@ -428,7 +428,7 @@ impl Api {
         let faults = queue.lock().expect("audio").faults.clone();
         let (left, cfg) = (pending.clone(), cfg.clone());
         // Vitesse native du service (`speed` de l'API OpenAI), envoyée seulement si réglée.
-        let speed = cfg.speed_for(&cfg.provider);
+        let mut speed = cfg.speed_for(&cfg.provider);
         runtime.spawn(async move {
             let url = format!("{}/audio/speech", cfg.api_base_url.trim().trim_end_matches('/'));
             while let Some((generation, text, id)) = rx.recv().await {
@@ -442,12 +442,29 @@ impl Api {
                     } else {
                         let mut body = json!({ "model": cfg.api_model, "voice": cfg.api_voice, "input": text, "response_format": "pcm" });
                         if speed != 1.0 { body["speed"] = json!((speed as f64 * 100.0).round() / 100.0); }
-                        let mut req = http.post(&url).json(&body);
-                        if let Some(key) = &key { req = req.bearer_auth(key); }
+                        let send = |body: &serde_json::Value| {
+                            let mut req = http.post(&url).json(body);
+                            if let Some(key) = &key { req = req.bearer_auth(key); }
+                            req.send()
+                        };
+                        let read = async {
+                            let mut resp = send(&body).await.map_err(|_| ())?;
+                            // Repli uniquement sur refus de paramètres, avant tout audio.
+                            // Ne retenir le débit standard qu’après une lecture complète.
+                            let fallback = speed != 1.0 && matches!(resp.status().as_u16(), 400 | 422);
+                            if fallback {
+                                drop(resp);
+                                body.as_object_mut().unwrap().remove("speed");
+                                resp = send(&body).await.map_err(|_| ())?;
+                            }
+                            stream_pcm(resp, &mut pcm).await?;
+                            if fallback { speed = 1.0; }
+                            Ok::<(), ()>(())
+                        };
                         tokio::select! {
                             biased;
                             _ = cancelled => Ok(()),
-                            result = stream_pcm(req, &mut pcm) => result,
+                            result = read => result,
                         }
                     };
                     // L'annonce n'est pas la réponse : son échec ne la condamne pas.
@@ -519,8 +536,7 @@ impl Pcm<'_> {
 }
 
 /// Les erreurs des services restent opaques : ni adresse, ni clé, ni corps.
-async fn stream_pcm(req: reqwest::RequestBuilder, pcm: &mut Pcm<'_>) -> Result<(), ()> {
-    let resp = req.send().await.map_err(|_| ())?;
+async fn stream_pcm(resp: reqwest::Response, pcm: &mut Pcm<'_>) -> Result<(), ()> {
     if !resp.status().is_success() { return Err(()); }
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -781,6 +797,52 @@ mod tests {
 
     fn ids(queue: &crate::audio::PlaybackQueue) -> Vec<u64> {
         queue.lock().unwrap().chunks.iter().map(|(id, _)| *id).collect()
+    }
+
+    #[tokio::test]
+    async fn unsupported_speed_falls_back_once_and_keeps_the_saved_setting() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = remote(&format!("http://{}/v1", server.local_addr().unwrap()));
+        cfg.speed_percent.insert("api".into(), 115);
+        let queue = crate::audio::PlaybackQueue::default();
+        let api = super::Api::start(&cfg, None, queue.clone(), 24000, &tokio::runtime::Handle::current()).unwrap();
+        let serve = tokio::spawn(async move {
+            for i in 0..3 {
+                let mut socket = BufReader::new(server.accept().await.unwrap().0);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                    if line.trim().is_empty() { break; }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") { len = n.trim().parse().unwrap(); }
+                }
+                let mut body = vec![0; len];
+                socket.read_exact(&mut body).await.unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["input"], if i < 2 { "Bonjour." } else { "Suite." });
+                if i == 0 {
+                    assert_eq!(value["speed"], 1.15);
+                    socket.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+                } else {
+                    assert!(value.get("speed").is_none());
+                    socket.write_all(PCM).await.unwrap();
+                }
+            }
+        });
+        let voice = super::Voice::new(queue.clone(), 48000, tokio::runtime::Handle::current());
+        *voice.engine.write().unwrap() = super::Engine::Api(api);
+        *voice.current.write().unwrap() = Some((cfg.clone(), crate::i18n::language()));
+        for text in ["Bonjour.", "Suite."] {
+            assert!(voice.configure(&cfg).is_none());
+            voice.begin_turn();
+            voice.say(text);
+            idle(&voice).await;
+            assert!(voice.delivery_ok() && voice.playing());
+            voice.silence();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), serve).await.unwrap().unwrap();
+        assert_eq!(cfg.speed_percent["api"], 115);
     }
 
     #[tokio::test]
