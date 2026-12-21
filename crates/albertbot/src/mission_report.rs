@@ -16,16 +16,18 @@ use crate::subagents::State;
 pub(crate) fn instructions(lang: Language) -> &'static str {
     match lang {
         Language::Fr => "À chaque pause ou fin, renvoie uniquement un objet JSON sans outil :\n\
-{\"status\":\"done|waiting|blocked|failed\",\"result\":\"…\",\"question\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"report\":\"…\"}\n\
-- done : objectif atteint. result est l’unique résultat public en français (200 caractères max), sans préambule ni répétition. N’invente jamais un changement. Si un relais est utile, next_action et handoff_reason expliquent quoi et pourquoi.\n\
+{\"status\":\"done|waiting|blocked|failed\",\"result\":\"…\",\"impact\":\"…\",\"question\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"report\":\"…\"}\n\
+- Bilan autonome en français, même en cas d’échec : result nomme l’objectif concret et dit ce qui a réellement abouti, même partiellement (200 caractères). Pour une réponse exacte demandée, donne-la telle quelle. impact explique la conséquence pratique si utile (160 caractères) : interprète les chiffres dans leur contexte, distingue essai et mise en service. Pas de jargon, de répétition ni de supposition.\n\
+- done : objectif atteint. N’invente jamais un changement. Si un relais est utile, next_action et handoff_reason expliquent quoi et pourquoi.\n\
 - Consulte ask_main pour un obstacle que le principal peut résoudre. Si seul l’utilisateur peut trancher, waiting + question : une question autonome et précise, contexte et choix utiles, 200 caractères max. Pas un échec. Attends la réponse, sans tell_user ni demande de secret ou de permission.\n\
-- blocked si un obstacle réel empêche de poursuivre, failed en cas d’échec : cause dans blocker et suite utile dans next_action. requires indique qui peut agir.\n\
+- blocked si un obstacle réel empêche de poursuivre, failed en cas d’échec : nomme l’étape et la cause dans blocker. next_action : suite concrète si nécessaire. requires=user seulement si une intervention humaine est indispensable.\n\
 - Champs inutiles vides. Aucun chemin, secret, commande ni code dans les champs publics. Détails et vérifications dans report uniquement. notification=silent uniquement si demandé pour une réussite.",
         Language::En => "When pausing or finishing, output one JSON object without tools:\n\
-{\"status\":\"done|waiting|blocked|failed\",\"result\":\"…\",\"question\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"report\":\"…\"}\n\
-- done: goal reached. result is the sole public outcome in English (200 characters max), no preamble or repetition. Never invent a change. For a useful handoff provide next_action and handoff_reason explaining what and why.\n\
+{\"status\":\"done|waiting|blocked|failed\",\"result\":\"…\",\"impact\":\"…\",\"question\":\"…\",\"blocker\":\"…\",\"next_action\":\"…\",\"requires\":\"none|main_agent|user|external\",\"report\":\"…\"}\n\
+- Self-contained report in English, even on failure: result names the concrete goal and says what actually worked, including partial progress (200 characters). Give a requested exact reply verbatim. Use impact for a useful practical consequence (160 characters): interpret numbers in context, distinguish tests from actual deployment. No jargon, repetition or guesses.\n\
+- done: goal reached. Never invent a change. For a useful handoff provide next_action and handoff_reason explaining what and why.\n\
 - Consult ask_main for obstacles the main agent can solve. If only the user can decide, use waiting + question: one specific, self-contained question with context and useful choices, 200 characters max. Not a failure. Wait for the answer, no tell_user, no secrets or permission requests.\n\
-- blocked for an actual obstacle, failed on failure: give the cause in blocker and a useful next_action. requires names who can act.\n\
+- blocked for an actual obstacle, failed on failure: name the step and cause in blocker. Give a concrete next_action if needed. Use requires=user only when human intervention is essential.\n\
 - Leave unused fields empty. No paths, secrets, commands or code in public fields. Details and checks in report only. notification=silent only for explicitly requested silence on success.",
     }
 }
@@ -91,11 +93,9 @@ impl Brief {
         if self.obsolete_notice() { return String::new(); }
         let sep = t(lang, " ; ", "; ");
         let mut parts = Vec::new();
-        let headline = if self.summary.is_empty() && self.requires == Requires::None && self.blocker.is_empty() {
-            sentence(&safe_line(&self.headline, FIELD))
-        } else {
-            sentence(&first_sentence(&safe_line(&self.headline, 140)))
-        };
+        // Les champs du modèle sont déjà bornés à FIELD. Réserver aussi la place
+        // des préambules locaux (attribution, raison du relais) sans couper la fin.
+        let headline = sentence(&safe_line(&self.headline, FIELD + 48));
         if !headline.is_empty() && !self.obsolete_title() {
             parts.push(headline);
         }
@@ -106,8 +106,8 @@ impl Brief {
             parts.push(summary);
         }
         // Une cause ou une question peut être dans la seconde phrase.
-        let blocker = safe_line(&self.blocker, FIELD);
-        let next = safe_line(&self.next_action, FIELD);
+        let blocker = safe_line(&self.blocker, FIELD * 2 + 1);
+        let next = safe_line(&self.next_action, FIELD * 2 + 1);
         let next = match self.requires {
             r if next.is_empty() => default_next(r, lang).to_string(),
             Requires::MainAgent
@@ -350,12 +350,68 @@ fn field(map: &Map<String, Value>, key: &str) -> String {
     }
 }
 
+/// Conserver le complément et la ponctuation sans exposer la destination.
+fn public_line(text: &str, lang: Language) -> String {
+    if !text.contains(['\\', '/']) { return safe_line(text, FIELD); }
+    let mut out = String::new();
+    // Filtrer avant de joindre les lignes pour ne jamais déplier du code ou un secret.
+    let redacted = crate::journal::redact(text).replace("[secret masqué]", "");
+    for line in plain_lines(&redacted) {
+        let mut words = line.split_whitespace();
+        while let Some(mut word) = words.next() {
+            out.push(' ');
+            let bare = word.trim_start_matches(['"', '\'', '«', '“', '(']);
+            if !(bare.contains('\\') || bare.contains(":/") || bare.starts_with('/') || bare.starts_with("~/")) {
+                out.push_str(word);
+                continue;
+            }
+            // Si le chemin contient des espaces, masquer aussi la suite. En cas de
+            // guillemet manquant, ne pas avaler la phrase qui suit.
+            let end = word[..word.len()-bare.len()].chars().next().map(|c| match c {
+                '«' => '»', '“' => '”', '(' => ')', q => q,
+            });
+            let stop = ['.', ',', ';', '!', '?'];
+            let mut closed = end.is_some_and(|q| bare.contains(q));
+            while !closed && !word.ends_with(stop) {
+                let Some(next) = words.next() else { break };
+                word = next;
+                closed = end.is_some_and(|q| word.contains(q));
+            }
+            out.push_str(t(lang, "un emplacement privé", "a private location"));
+            if word.ends_with(stop) { out.push_str(&word[word.len()-1..]); }
+        }
+    }
+    safe_line(&out, FIELD)
+}
+
+/// Restaure uniquement les champs publics du dernier message de cette exécution.
+/// Ni le rapport privé ni l'ancienne comparaison de fichiers ne prouvent un succès.
+pub(super) fn restore_public(brief: &mut Brief, raw: &str, lang: Language) {
+    let Some(map) = parse_json(raw) else { return };
+    if field(&map, "status") != "done" || !field(&map, "blocker").is_empty() { return; }
+    let result = field(&map, "result");
+    if result.is_empty() { return; }
+    let line = public_line(&result, lang);
+    if line.is_empty() { return; }
+    if brief.headline.is_empty() && brief.summary.is_empty() && matches!(brief.blocker.as_str(),
+        "Au moins un fichier modifié est différent ou n’a pas pu être relu." | "At least one changed file differs or could not be read back.")
+        && matches!(brief.next_action.as_str(), "Il faut comparer les fichiers concernés avant de continuer." | "Compare the affected files before continuing.") {
+        brief.headline = format!("{} {line}", t(lang, "À l’époque, le sous-agent indiquait :", "At the time, the subagent reported:"));
+        brief.blocker = t(lang, "L’ancien contrôle de fichiers a été retiré.", "The old file check has been retired.").into();
+        brief.next_action = t(lang, "Avant toute reprise, contrôler le résultat sans répéter l’action.",
+            "Before resuming, check the outcome without repeating the action.").into();
+        brief.requires = Requires::None;
+    } else if brief.headline == safe_line(&result, FIELD) {
+        brief.headline = line;
+    }
+}
+
 fn from_json(map: &Map<String, Value>, task: &str, raw: &str, lang: Language) -> (State, String, Brief) {
-    // Un seul résultat public ; les anciens champs ne servent qu’en l’absence de result.
+    // L’impact est distinct du résultat. Un ancien résumé n’est pas un complément de result.
     let result = field(map, "result");
     let (headline, summary) = if result.is_empty() {
         (field(map, "headline"), field(map, "summary"))
-    } else { (result, String::new()) };
+    } else { (result, field(map, "impact")) };
     let blocker = field(map, "blocker");
     let next_action = field(map, "next_action");
     let report = field(map, "report");
@@ -400,21 +456,21 @@ fn from_json(map: &Map<String, Value>, task: &str, raw: &str, lang: Language) ->
         State::Blocked => Kind::Blocked,
         _ => Kind::Failed,
     };
-    let fallback = legacy_in(kind, task, if !blocker.is_empty() { &blocker } else if report.is_empty() { &full } else { &report }, lang);
-    let requires = requires.filter(|r| state != State::Blocked || *r != Requires::None)
-        .unwrap_or(if state == State::Done { Requires::None } else { fallback.requires });
+    // Le rapport détaillé n'est jamais une source de texte public, même en cas d'échec.
+    let fallback = legacy_in(kind, task, &blocker, lang);
+    let requires = requires.unwrap_or(if state == State::Done { Requires::None } else { fallback.requires });
     let pick = |value: &str, default: String| {
-        let value = safe_line(value, FIELD);
+        let value = public_line(value, lang);
         if value.is_empty() { default } else { value }
     };
     let mut brief = Brief {
-        headline: pick(&headline, fallback.headline.clone()),
-        summary: pick(&summary, if state == State::Done && !headline.is_empty() { String::new() } else { fallback.summary }),
-        blocker: if state == State::Done { safe_line(&blocker, FIELD) } else { pick(&blocker, fallback.blocker.clone()) },
+        headline: pick(&headline, fallback.headline),
+        summary: public_line(&summary, lang),
+        blocker: if state == State::Done { String::new() } else { pick(&blocker, fallback.blocker) },
         next_action: if requires == fallback.requires && state != State::Done {
             pick(&next_action, fallback.next_action)
         } else {
-            safe_line(&next_action, FIELD)
+            public_line(&next_action, lang)
         },
         requires,
         notification: match norm(&field(map, "notification")).as_str() {
@@ -559,7 +615,7 @@ fn plain_lines(text: &str) -> Vec<String> {
         let mut l = no_code.replace("**", "").replace("__", "").replace(['*', '#', '>', '|'], " ");
         l = l.trim().trim_start_matches(['-', '+', '•', ' ']).trim().to_string();
         let digits = l.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits > 0 && l[digits..].starts_with(['.', ')']) {
+        if digits > 0 && l[digits..].starts_with(['.', ')']) && l[digits + 1..].starts_with(' ') {
             l = l[digits + 1..].trim().to_string();
         }
         let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -613,17 +669,6 @@ fn strip_prefix_word(line: &str, word: &str) -> String {
     rest.trim_start_matches([' ', '*', ':', '-', '—', '.']).trim().to_string()
 }
 
-fn first_sentence(text: &str) -> String {
-    let mut end = text.len();
-    for (i, c) in text.char_indices() {
-        if matches!(c, '.' | '!' | '?') && text[i + c.len_utf8()..].starts_with(' ') {
-            end = i + c.len_utf8();
-            break;
-        }
-    }
-    text[..end].trim().to_string()
-}
-
 fn sentence(text: &str) -> String {
     let t = text.trim();
     if t.is_empty() || t.ends_with(['.', '!', '?', '…']) {
@@ -640,7 +685,7 @@ fn lower_first(text: &str) -> String {
     }
 }
 
-fn default_next(requires: Requires, lang: Language) -> &'static str {
+pub(super) fn default_next(requires: Requires, lang: Language) -> &'static str {
     match requires {
         Requires::None => "",
         Requires::MainAgent => t(lang, "Je peux prendre le relais si vous le demandez.", "I can take over if you ask."),
@@ -713,6 +758,59 @@ mod tests {
         assert_eq!(brief.notification, Mode::Silent);
         assert_eq!(brief.requires, Requires::None);
         assert_eq!(brief.spoken(), "Les tests passent. Trois fichiers corrigés.");
+    }
+
+    #[test]
+    fn public_result_keeps_its_context_and_impact_without_exposing_a_destination() {
+        for (lang, result, impact, expected) in [
+            (Language::Fr, r#"Le moteur est prêt sur D:\essais. Deux essais ont réussi."#,
+             "Quatre secondes de parole en quinze secondes : trop lent pour dialoguer.",
+             "Le moteur est prêt sur un emplacement privé. Deux essais ont réussi."),
+            (Language::En, r#"The engine is ready in "C:\My Files\private". Both tests passed."#,
+             "4.08 seconds of speech took 15.58 seconds, too slow for conversation.",
+             "The engine is ready in a private location. Both tests passed.")
+        ] {
+            let raw = serde_json::json!({"status":"done", "result":result, "impact":impact,
+                "report":"private-marker", "requires":"none"}).to_string();
+            let (state, full, b) = decode_in(Ok(raw), "private-task", lang);
+            assert_eq!(state, State::Done);
+            assert_eq!(b.spoken_in(lang), format!("{expected} {impact}"));
+            assert!(full.contains("private-marker") && full.contains(result));
+            assert!(instructions(lang).contains("\"impact\""));
+        }
+    }
+
+    #[test]
+    fn blocked_and_failed_reports_keep_partial_results_but_never_fill_from_private_notes() {
+        for (status, state) in [("blocked", State::Blocked), ("failed", State::Failed)] {
+            let mut raw = serde_json::json!({"status":status,"result":"Export CSV créé. Aucun envoi effectué.",
+                "impact":"Le fichier reste disponible hors ligne.", "blocker":"Service indisponible.",
+                "requires":"external", "next_action":"Attendre le retour du service.", "notification":"silent",
+                "report":"private-marker\nInstallation vérifiée : private-detail"});
+            let (actual, full, brief) = decode_in(Ok(raw.to_string()), "private-task", Language::Fr);
+            assert_eq!(actual, state);
+            assert!(full.contains("private-marker"));
+            assert_eq!(brief.notification, Mode::Direct);
+            let spoken = brief.spoken_in(Language::Fr);
+            for fact in ["Export CSV", "Aucun envoi", "hors ligne", "indisponible", "Attendre"] { assert!(spoken.contains(fact), "{spoken}"); }
+            assert!(!spoken.contains("private-"));
+            for k in ["result", "impact", "blocker"] { raw[k] = Value::Null; }
+            let b = decode_in(Ok(raw.to_string()), "Export", Language::Fr).2;
+            assert!(!b.spoken_in(Language::Fr).contains("private-"));
+        }
+    }
+
+    #[test]
+    fn private_paths_do_not_break_later_sentences_or_expose_code() {
+        for path in [r"C:\Private Data\draft.txt", r"(C:\test", r#""C:\private folder""#] {
+            let raw = format!("Export dans {path}. Aucun envoi.\n```\nprivate-command\n```");
+            assert_eq!(public_line(&raw, Language::Fr), "Export dans un emplacement privé. Aucun envoi.");
+        }
+        let result = r"Export dans C:\draft. Aucun envoi.";
+        let raw = serde_json::json!({"status":"done","result":result,"report":"private-marker"}).to_string();
+        let mut brief = Brief { headline:safe_line(result, FIELD), ..Brief::default() };
+        restore_public(&mut brief, &raw, Language::Fr);
+        assert_eq!(brief.spoken_in(Language::Fr), "Export dans un emplacement privé. Aucun envoi.");
     }
 
     #[test]

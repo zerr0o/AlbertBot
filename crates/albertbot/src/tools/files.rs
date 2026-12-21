@@ -4,7 +4,6 @@
 //! La suppression envoie à la corbeille.
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use super::{clip, schema, Ctx};
@@ -51,35 +50,6 @@ pub fn schemas() -> Vec<Value> {
             json!({ "type": "object", "properties": { "path": path }, "required": ["path"] }),
         ),
     ]
-}
-
-/// Preuves des outils, avant troncature du texte transmis au modèle.
-/// Aucun chemin ou contenu en clair dans les reçus de reprise.
-pub(crate) type Key = [u8; 32];
-
-pub(super) fn key(path: &Path) -> Key {
-    Sha256::digest(show(path).to_lowercase().as_bytes()).into()
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) enum Expected {
-    Content(Key),
-    Entry { folder: Key, exists: bool },
-}
-
-pub(crate) enum Evidence {
-    Targets(Vec<(Key, Expected)>),
-    Listing(Key, std::collections::HashSet<Key>),
-}
-
-impl Evidence {
-    fn content(path: &Path, text: &str) -> Self {
-        Self::Targets(vec![(key(path), Expected::Content(Sha256::digest(text.as_bytes()).into()))])
-    }
-}
-
-fn entry(path: &Path, exists: bool) -> (Key, Expected) {
-    (key(path), Expected::Entry { folder: key(path.parent().unwrap_or(path)), exists })
 }
 
 pub struct Files {
@@ -198,7 +168,7 @@ impl Files {
         Ok(())
     }
 
-    pub async fn execute(&self, name: &str, args: &Value, ctx: &Ctx, before_change: impl FnOnce() -> Result<()>) -> Result<(String, Evidence)> {
+    pub async fn execute(&self, name: &str, args: &Value, ctx: &Ctx, before_change: impl FnOnce() -> Result<()>) -> Result<String> {
         // Aucun verrou pendant une autorisation. Sérialiser ensuite la lecture-modification-écriture.
         static CHANGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let begin = || {
@@ -219,7 +189,6 @@ impl Files {
                 let limit = args["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
                 let budget = MAX_READ_CHARS / paths.len();
                 let mut parts = Vec::new();
-                let mut targets = Vec::new();
                 for raw in paths {
                     // Contrôle individuel, jamais d’autorisation pour le lot entier.
                     if ctx.stopped() { bail!(crate::i18n::tr("Action annulée.", "Action cancelled.")); }
@@ -229,18 +198,15 @@ impl Files {
                     let total = text.lines().count();
                     let body: Vec<&str> = text.lines().skip(offset).take(limit).collect();
                     parts.push(clip(crate::tr_fmt!("[{} · {total} lignes]\n{}", "[{} · {total} lines]\n{}", show(&path), body.join("\n")), budget));
-                    targets.push((key(&path), Expected::Content(Sha256::digest(text.as_bytes()).into())));
                 }
-                Ok((parts.join("\n\n"), Evidence::Targets(targets)))
+                Ok(parts.join("\n\n"))
             }
             "file_list" => {
                 let path = self.one(str_arg(args, "path")?, false, ctx, "Lister", "List").await?;
-                let mut entries = std::collections::HashSet::new();
                 let mut rows = std::fs::read_dir(&path)
                     .with_context(|| crate::tr_fmt!("lecture du dossier {}", "reading folder {}", show(&path)))?
                     .map(|e| {
                         let e = e?;
-                        if ctx.background { entries.insert(key(&e.path())); }
                         let name = e.file_name().to_string_lossy().to_string();
                         Ok(match e.metadata() {
                             Ok(m) if m.is_dir() => format!("{name}/"),
@@ -253,7 +219,7 @@ impl Files {
                 let total = rows.len();
                 rows.truncate(MAX_LIST_ENTRIES);
                 let result = crate::tr_fmt!("[{} · {total} entrées]\n{}", "[{} · {total} entries]\n{}", show(&path), rows.join("\n"));
-                Ok((result, Evidence::Listing(key(&path), entries)))
+                Ok(result)
             }
             "file_write" => {
                 let path = self.one(str_arg(args, "path")?, true, ctx, "Créer ou remplacer", "Create or replace").await?;
@@ -265,7 +231,7 @@ impl Files {
                 }
                 Self::write_checked(&path, content)?;
                 let result = crate::tr_fmt!("écrit : {} ({} octets)", "written: {} ({} bytes)", show(&path), content.len());
-                Ok((result, Evidence::content(&path, content)))
+                Ok(result)
             }
             "file_edit" => {
                 let path = self.one(str_arg(args, "path")?, true, ctx, "Modifier", "Edit").await?;
@@ -283,7 +249,7 @@ impl Files {
                 let updated = text.replacen(old, new, 1);
                 begin()?;
                 Self::write_checked(&path, &updated)?;
-                Ok((crate::tr_fmt!("modifié : {}", "edited: {}", show(&path)), Evidence::content(&path, &updated)))
+                Ok(crate::tr_fmt!("modifié : {}", "edited: {}", show(&path)))
             }
             "file_move" => {
                 // Une seule question pour la source et la destination.
@@ -302,7 +268,7 @@ impl Files {
                 std::fs::rename(&from, &to).with_context(|| crate::tr_fmt!("déplacement de {}", "moving {}", show(&from)))?;
                 anyhow::ensure!(!from.try_exists()? && to.try_exists()?, crate::i18n::tr("Déplacement non vérifié.", "Move not verified."));
                 let result = crate::tr_fmt!("déplacé : {} -> {}", "moved: {} -> {}", show(&from), show(&to));
-                Ok((result, Evidence::Targets(vec![entry(&from, false), entry(&to, true)])))
+                Ok(result)
             }
             "file_delete" => {
                 let path = self.one(str_arg(args, "path")?, true, ctx, "Mettre à la corbeille", "Move to the Recycle Bin").await?;
@@ -314,62 +280,11 @@ impl Files {
                 recycle(&path)?;
                 anyhow::ensure!(!path.try_exists()?, crate::i18n::tr("Suppression non vérifiée.", "Deletion not verified."));
                 let result = crate::tr_fmt!("envoyé à la corbeille : {}", "moved to the Recycle Bin: {}", show(&path));
-                Ok((result, Evidence::Targets(vec![entry(&path, false)])))
+                Ok(result)
             }
             other => bail!(crate::tr_fmt!("outil inconnu : {other}", "unknown tool: {other}")),
         }
     }
-}
-
-/// Plafond de l’empreinte locale, pour borner le temps et la mémoire.
-const MAX_HASH_BYTES: u64 = 16 << 20;
-
-impl Files {
-    /// SHA-256 d’un fichier local déjà lisible sans question, revalidé maintenant.
-    /// Aucun contenu rendu. Bloquant.
-    pub(super) fn local_hash(&self, raw: &str, ids: &std::collections::HashSet<Key>) -> Option<(Key, Key)> {
-        use std::io::Read;
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        let path = access::resolve(raw, &self.work_dir);
-        let p = lower(&path);
-        let jobs = self.projects.with_file_name(super::process::FILE);
-        let id = key(&path);
-        if !ids.contains(&id) || [&self.settings, &self.projects, &jobs].contains(&&p) || self.outside(&path) || !local_drive(&path) {
-            return None;
-        }
-        // FILE_FLAG_OPEN_REPARSE_POINT : un lien est ouvert lui-même, puis refusé.
-        let file = std::fs::OpenOptions::new().read(true).custom_flags(0x0020_0000).open(&path).ok()?;
-        let meta = file.metadata().ok()?;
-        // Lien, périphérique, hors ligne ou à télécharger (fichiers cloud).
-        const SPECIAL: u32 = 0x400 | 0x40 | 0x1000 | 0x4_0000 | 0x40_0000;
-        if !meta.is_file() || meta.file_attributes() & SPECIAL != 0 || meta.len() > MAX_HASH_BYTES || !same_target(&file, &p) {
-            return None;
-        }
-        let mut hasher = Sha256::new();
-        let n = std::io::copy(&mut (&file).take(MAX_HASH_BYTES + 1), &mut hasher).ok()?;
-        (n == meta.len()).then(|| (id, hasher.finalize().into()))
-    }
-}
-
-/// Lecteur local (fixe ou amovible), jamais un partage réseau ou un chemin UNC.
-fn local_drive(path: &Path) -> bool {
-    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-    let s = show(path);
-    let root = match s.as_bytes() {
-        [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => &s[..3],
-        _ => return false,
-    };
-    // DRIVE_REMOVABLE = 2, DRIVE_FIXED = 3.
-    matches!(unsafe { GetDriveTypeW(&windows::core::HSTRING::from(root)) }, 2 | 3)
-}
-
-/// Le fichier ouvert est bien le chemin validé, sans dossier remplacé entre-temps.
-fn same_target(file: &std::fs::File, lowered: &Path) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
-    let mut buf = [0u16; 2048];
-    let n = unsafe { GetFinalPathNameByHandleW(windows::Win32::Foundation::HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED) } as usize;
-    n > 0 && n < buf.len() && lower(&PathBuf::from(String::from_utf16_lossy(&buf[..n]))) == lowered
 }
 
 /// Envoie à la corbeille (récupérable), sans boîte de dialogue.
@@ -422,7 +337,7 @@ mod tests {
             let confirm = Arc::new(Confirm::simulated());
             let ctx = Ctx::background(Arc::new(AtomicBool::new(false)), confirm.clone());
             let args = serde_json::json!({"path":"../.env"});
-            let (read, _) = files.execute("file_read", &args, &ctx, || Ok(())).await.unwrap();
+            let read = files.execute("file_read", &args, &ctx, || Ok(())).await.unwrap();
             assert!(read.contains("PORT=8080"));
             let change = serde_json::json!({"path":"../.env","old":"8080","new":"8090"});
             files.execute("file_edit", &change, &ctx, || Ok(())).await.unwrap();
@@ -482,30 +397,6 @@ mod tests {
         let args = json!({ "from": "a.txt", "to": out });
         let mut retry = Box::pin(files.execute("file_move", &args, &ctx, || Ok(())));
         assert!(matches!(futures::poll!(&mut retry), std::task::Poll::Ready(Err(_))) && !confirm.is_pending());
-        std::fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn local_hash_revalidates_without_asking_or_exposing() {
-        let (root, mut files) = sandbox("hash", true);
-        let ok = root.join("ok");
-        std::fs::write(ok.join("a.txt"), "abc").unwrap();
-        std::fs::write(root.join("hors.txt"), "abc").unwrap();
-        std::fs::write(ok.join("albertbot.toml"), "k").unwrap();
-        let id = |p: &Path| std::collections::HashSet::from([key(&access::resolve(&show(p), Path::new("")))]);
-        let a = key(&ok.join("a.txt"));
-        let h = key(&root.join("hors.txt"));
-        let want: Key = Sha256::digest(b"abc").into();
-        assert_eq!(files.local_hash("a.txt", &id(&ok.join("a.txt"))), Some((a, want)));
-        assert_eq!(files.local_hash("A.TXT", &id(&ok.join("a.txt"))), Some((a, want)), "Windows ignore la casse");
-        assert_eq!(files.local_hash("a.txt", &id(&ok.join("b.txt"))), None, "autre empreinte de chemin");
-        assert_eq!(files.local_hash("albertbot.toml", &id(&ok.join("albertbot.toml"))), None, "fichier protégé");
-        assert_eq!(files.local_hash("", &id(&ok)), None, "dossier");
-        let out = show(&root.join("hors.txt"));
-        assert_eq!(files.local_hash(&out, &id(&root.join("hors.txt"))), None, "hors liste");
-        files.allowed_only = false;
-        assert_eq!(files.local_hash(&out, &id(&root.join("hors.txt"))), Some((h, want)));
-        assert_eq!(files.local_hash(r"\\localhost\C$\x.txt", &id(Path::new(r"\\localhost\C$\x.txt"))), None, "partage réseau");
         std::fs::remove_dir_all(root).ok();
     }
 

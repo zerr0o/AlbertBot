@@ -2,7 +2,6 @@
 //! figée au démarrage : un préfixe de prompt stable garde le cache chaud.
 mod computer;
 mod files;
-pub(crate) use files::{Evidence, Expected};
 mod heure;
 pub mod mcp;
 mod shell;
@@ -149,20 +148,8 @@ impl Registry {
         tools
     }
 
-    pub(crate) async fn file_operation(&self, name: &str, args: &Value, ctx: &Ctx, before_change: impl FnOnce() -> Result<()>) -> Result<(String, Evidence)> {
+    pub(crate) async fn file_operation(&self, name: &str, args: &Value, ctx: &Ctx, before_change: impl FnOnce() -> Result<()>) -> Result<String> {
         self.files.execute(name, args, ctx, before_change).await
-    }
-
-    /// Même résolution Windows que les outils ; aucune lecture du contenu ici.
-    pub(crate) fn file_key(&self, raw: &str) -> [u8; 32] {
-        files::key(&crate::access::resolve(raw, &self.files.work_dir))
-    }
-
-    /// SHA-256 local d’un fichier lisible sans question, revalidé maintenant
-    /// (chemin, empreinte dans `ids`, permissions). Rend (empreinte du chemin, SHA-256).
-    /// Aucun contenu rendu. Bloquant.
-    pub(crate) fn local_hash(&self, raw: &str, ids: &std::collections::HashSet<[u8; 32]>) -> Option<([u8; 32], [u8; 32])> {
-        self.files.local_hash(raw, ids)
     }
 
     pub(crate) fn file_identity(&self, raw: &str) -> String {
@@ -278,7 +265,7 @@ impl Registry {
                 };
                 computer::dispatch(desktop.clone(), n, args, ctx).await
             }
-            n if n.starts_with("file_") => self.file_operation(name, &args, ctx, || Ok(())).await.map(|(text, _)| Output::Text(text)),
+            n if n.starts_with("file_") => self.file_operation(name, &args, ctx, || Ok(())).await.map(Output::Text),
             "shell" => shell::execute(&self.files, &args, ctx).await.map(Output::Text),
             n if self.mcp.has(n) => {
                 // Garde horaire : un décalage incohérent est refusé avant

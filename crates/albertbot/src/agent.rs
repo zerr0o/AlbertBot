@@ -464,10 +464,8 @@ impl Agent {
         let llm = llm::Client::new(cfg)?;
         let (schemas, schema_tokens) = Self::tool_schemas(cfg, &tools);
         lat.event("agent_ready", json!({ "tool_count": schemas.len() }));
-        let llm = Arc::new(llm);
-        crate::inbox::set_model(&llm);
         Ok(Self {
-            llm,
+            llm: Arc::new(llm),
             decision: crate::decision::Client::new(cfg),
             tools,
             schemas,

@@ -310,12 +310,26 @@ pub(crate) fn clear_history() -> Result<()> {
 /// Vue en mémoire seulement. Les reçus d’effets et le journal source restent intacts.
 fn lines(text: &str) -> impl Iterator<Item = Value> {
     let mut rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    if !text.contains("Résultat non vérifié") && !text.contains("Result not verified") { return rows.into_iter(); }
+    let mut start = None;
     for i in 0..rows.len() {
-        if rows[i]["kind"] != "brief" || rows[i]["alert"] != "blocked" { continue; }
-        let Ok(old) = serde_json::from_value::<Brief>(rows[i]["brief"].clone()) else { continue };
-        if !old.obsolete_notice() { continue; }
+        if rows[i]["kind"] == "state" { start = Some(i); continue; }
+        if rows[i]["kind"] != "brief" || !matches!(rows[i]["alert"].as_str(), Some("blocked" | "done")) { continue; }
+        let Ok(mut old) = serde_json::from_value::<Brief>(rows[i]["brief"].clone()) else { continue };
         let Some(run) = rows[i]["run"].as_i64() else { continue };
+        if !old.obsolete_notice() {
+            let Some(start) = start else { continue };
+            if rows[start]["state"] != State::Running.label() || rows[start]["run"] != run { continue; }
+            let Some(last) = rows[start+1..i].iter().rev().find(|l| l["kind"] != "note") else { continue };
+            let reply = &last["message"];
+            if last["kind"] == "message" && reply["role"] == "assistant" && reply["tool_calls"].is_null() {
+                if let Some(raw) = reply["content"].as_str() {
+                    report::restore_public(&mut old, raw, language());
+                    rows[i]["brief"] = json!(old);
+                }
+            }
+            continue;
+        }
+        if rows[i]["alert"] != "blocked" { continue; }
         let recovered = archived_answer(&rows[..i], run);
         let (brief, state) = if let Some(answer) = recovered {
             (Brief { headline: answer, ..Brief::default() }, State::Done)
@@ -950,7 +964,7 @@ fn start(sub: &Arc<Sub>, message: String, registry: Arc<Registry>, new: bool, in
     let running_sub = sub.clone();
     let handle = tokio::spawn(async move {
         use futures::FutureExt;
-        let job = work(&running_sub, client, registry, messages, new, instruction, &mut checks, run);
+        let job = work(&running_sub, client, registry, messages, instruction, &mut checks, run);
         let outcome = std::panic::AssertUnwindSafe(job).catch_unwind().await
             .unwrap_or_else(|_| Err(anyhow::anyhow!(tr("Erreur interne de la mission.", "Internal mission error."))));
         if !matches!(*running_sub.state.lock().expect("état"), State::Waiting(_)) {
@@ -965,7 +979,6 @@ fn start(sub: &Arc<Sub>, message: String, registry: Arc<Registry>, new: bool, in
 fn shell_blocked() -> String {
     json!({
         "status":"blocked", "requires":"user", "notification":"direct",
-        "headline":tr("Mission bloquée.", "Mission blocked."),
         "blocker":tr("PowerShell : commande ou dossier sensible ou illisible, exécution bloquée.",
             "PowerShell: sensitive or unreadable command or folder, execution blocked."),
         "next_action":tr("Vérifiez la demande avant de reprendre.", "Review the request before resuming.")
@@ -988,27 +1001,26 @@ fn checked_outcome(task: &str, outcome: Result<String>, gap: Option<recovery::Ga
     if state != State::Done { return (state, text, brief); }
     if let Some(gap) = gap {
         let (why, next) = gap.details();
-        brief.headline.clear();
-        // Ne pas annoncer une réussite contredite par les reçus locaux.
-        brief.summary.clear();
+        // Distinguer le constat technique du résultat rapporté, sans l'effacer
+        // ni transformer une absence de preuve en demande d'intervention.
+        brief.headline = crate::tr_fmt!("Selon le sous-agent : {}", "The subagent reports: {}", brief.headline);
         brief.blocker = if handoff.is_empty() { why.into() } else { format!("{why} {handoff}") };
-        if brief.next_action.is_empty() { brief.next_action = next.into(); }
-        if brief.requires == Requires::None { brief.requires = Requires::User; }
+        if brief.next_action.is_empty() || gap == recovery::Gap::Pending { brief.next_action = next.into(); }
     } else {
         match brief.requires {
             Requires::None => return (State::Done, text, brief),
             Requires::User => {
-                let result = report::safe_line(&brief.headline, 70);
-                brief.headline = tr("Mission terminée, à vous de prendre le relais.", "Mission complete, please take over.").into();
                 let why = if handoff.is_empty() {
                     tr("Le sous-agent n’a pas précisé pourquoi.", "The subagent did not explain why.").to_string()
                 } else { handoff };
-                brief.summary = if result.is_empty() { why } else { format!("{} ; {why}", result.trim_end_matches('.')) };
+                let next = if brief.next_action.is_empty() {
+                    report::default_next(Requires::User, language())
+                } else { &brief.next_action };
+                brief.next_action = format!("{why} {next}");
                 brief.notification = Mode::Direct;
                 return (State::Done, format!("{}\n{text}", brief.spoken()), brief);
             }
             Requires::MainAgent | Requires::External => {
-                brief.headline = tr("Mission bloquée.", "Mission blocked.").into();
                 brief.blocker = if !handoff.is_empty() { handoff } else if brief.requires == Requires::MainAgent {
                     tr("Le sous-agent attend l’aide d’Albert.", "The subagent needs Albert’s help.").into()
                 } else { tr("La mission attend une action extérieure.", "The mission is waiting for an external action.").into() };
@@ -1168,19 +1180,14 @@ impl Supervisor {
 
 /// Boucle modèle ↔ outils d'un sous-agent. `history` = ses messages sans le
 /// message système. Renvoie son compte rendu final.
-async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: Vec<Value>, new: bool, mut instruction: Instruction, checks: &mut recovery::Checks, run: i64) -> Result<String> {
+async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: Vec<Value>, mut instruction: Instruction, checks: &mut recovery::Checks, run: i64) -> Result<String> {
     let m = manager()?;
     let cfg = crate::config::get();
     let tools = tools_for_sub(&registry);
     let mut supervisor = Supervisor::default();
     let mut repaired = false;
     let ctx = Ctx::background(sub.cancel.clone(), m.confirm.clone());
-    let evidence = if new || !instruction.effect { String::new() } else {
-        let (same, changed, unknown) = checks.local_check(registry.clone(), sub.cancel.clone()).await;
-        crate::tr_fmt!("Reprise : empreintes locales, {same} fichiers inchangés déjà vérifiés, {changed} modifiés, {unknown} non vérifiés. Ne relis pas les fichiers inchangés pour preuve. Contrôle les écarts et les dossiers des déplacements/suppressions. Poursuis les actions indépendantes sans répéter une action incertaine.",
-            "Resume: local hashes, {same} unchanged files already verified, {changed} changed, {unknown} unchecked. Do not reread unchanged files for evidence. Check discrepancies and folders of moves/deletions. Continue independent work without repeating uncertain actions.")
-    };
-    let mut messages = vec![json!({ "role": "system", "content": format!("{}\n{evidence}", system_prompt(sub)) })];
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt(sub) })];
     messages.extend(history);
     // Chaque message est écrit dans le fichier dès qu'il existe.
     let push = |messages: &mut Vec<Value>, message: Value| {
@@ -1246,15 +1253,6 @@ async fn work(sub: &Sub, client: llm::Client, registry: Arc<Registry>, history: 
                     push(&mut messages, json!({"role":"user", "content":main_message(&advice)}));
                     continue;
                 }
-            }
-            if !repaired && state == State::Done && brief.requires == report::Requires::None
-                && checks.gap() == Some(recovery::Gap::Missing) {
-                // Une seule correction du bilan, sans outil et sans rejouer l’action.
-                repaired = true;
-                let prompt = tr("Ne répète aucune opération. Aucun reçu ne confirme l’effet attendu. Précise l'étape manquante, sa cause et la suite.",
-                    "Do not repeat any operation. No receipt confirms the expected effect. Identify the missing step, its cause and next action.");
-                messages.push(json!({"role":"user", "content":prompt}));
-                continue;
             }
             if !asked_handoff && checks.verified() && report::needs_handoff_detail(&reply.content) {
                 asked_handoff = true;
@@ -1382,6 +1380,62 @@ mod tests {
         assert!(!valid_question(&"a".repeat(201)));
         assert!(report::question(r#"{"status":"blocked","question":"Test?"}"#).is_none());
         assert_eq!(report::question(r#"{"status":"waiting","question":"Which format?"}"#).as_deref(), Some("Which format?"));
+    }
+
+    #[test]
+    fn technical_gaps_keep_the_public_result_without_asserting_success_or_asking_for_permission() {
+        use recovery::Gap;
+        let result = format!("Deux essais audio réalisés. {}Aucun envoi.", "Le deuxième est lent. ".repeat(7));
+        let raw = json!({"status":"done", "result":result,
+            "impact":"Le dialogue reste difficile.", "requires":"none", "notification":"silent", "report":"private-marker"});
+        for gap in [Gap::Command, Gap::Pending, Gap::Missing, Gap::Tool] {
+            let (state, full, b) = checked_outcome("Test", Ok(raw.to_string()), Some(gap));
+            assert_eq!(state, State::Blocked);
+            assert_eq!(b.requires, report::Requires::None);
+            assert_eq!(b.notification, report::Mode::Direct);
+            assert_eq!(b.blocker, gap.details().0);
+            let spoken = b.spoken();
+            assert!(spoken.contains("Selon le sous-agent") && spoken.contains("essais audio") && spoken.contains("lent"));
+            assert!(spoken.contains("Aucun envoi.") && !spoken.contains('…'));
+            assert!(spoken.contains("dialogue") && spoken.contains(gap.details().1));
+            assert!(full.contains("private-marker") && !spoken.contains("private-marker"));
+        }
+    }
+
+    #[test]
+    fn historical_file_alert_uses_only_the_public_answer_from_its_own_run() {
+        let old = Brief { blocker:"Au moins un fichier modifié est différent ou n’a pas pu être relu.".into(),
+            next_action:"Il faut comparer les fichiers concernés avant de continuer.".into(),
+            requires:report::Requires::User, ..Brief::default() };
+        let result = format!("La synthèse locale fonctionne. {}Aucun envoi.", "Essai audio. ".repeat(12));
+        let answer = json!({"status":"done","result":result,"report":"private-marker"});
+        let rows = [json!({"kind":"state", "run":5, "state":"en cours"}),
+            json!({"kind":"message","message":{"role":"assistant","tool_calls":[{"function":{"name":"shell"}}]}}),
+            json!({"kind":"message","message":{"role":"tool","content":"[code 1]"}}),
+            json!({"kind":"message","message":{"role":"assistant","content":answer.to_string()}}),
+            json!({"kind":"note","text":"private-marker"}),
+            brief_line(5, Kind::Blocked, &State::Blocked, &old, "private-marker"),
+            json!({"kind":"state", "run":6, "state":"en cours"}),
+            brief_line(6, Kind::Blocked, &State::Blocked, &old, "private-marker")];
+        let text = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let (kind, b) = resolved_brief(&text, 5, Kind::Blocked).unwrap();
+        assert_eq!(kind, Kind::Blocked);
+        assert!(b.spoken().contains(&result) && b.next_action.contains("sans répéter"));
+        assert!(!b.spoken().contains("private-marker") && !b.spoken().contains("comparer"));
+        assert!(!brief_in(&text, 6, Kind::Blocked).unwrap().spoken().contains("synthèse"));
+        assert!(text.contains(&old.blocker));
+    }
+
+    #[test]
+    fn user_handoff_preserves_the_whole_next_step_and_a_fallback() {
+        let next = format!("{}Ne rien publier.", "Comparer les réponses. ".repeat(7));
+        let raw = json!({"status":"done","result":"Export prêt.","requires":"user", "next_action":next,
+            "handoff_reason":"Seul le responsable peut valider la diffusion."});
+        let (_, _, b) = checked_outcome("Test", Ok(raw.to_string()), None);
+        assert!(b.spoken().contains(&next));
+        let raw = json!({"status":"done","result":"Export prêt.","requires":"user"});
+        let (_, _, b) = checked_outcome("Test", Ok(raw.to_string()), None);
+        assert!(b.spoken().contains("Votre décision"));
     }
 
     #[test]
