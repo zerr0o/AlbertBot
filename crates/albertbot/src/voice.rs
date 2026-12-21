@@ -192,7 +192,7 @@ impl Voice {
         let (engine, error) = if cfg.provider == "api" {
             let start = || {
                 // Realtime relit le secret uniquement au moment de la lecture.
-                let key = if cfg.is_realtime() { None } else { crate::secrets::api_key("voice", &cfg.api_key_env) };
+                let key = if cfg.is_realtime() { None } else { crate::secrets::api_key(cfg.voice_secret(), &cfg.api_key_env) };
                 Api::start(cfg, key, self.queue.clone(), self.device_rate, &self.runtime)
             };
             match check_api(cfg).and_then(|()| start()) {
@@ -428,7 +428,7 @@ impl Api {
         let faults = queue.lock().expect("audio").faults.clone();
         let (left, cfg) = (pending.clone(), cfg.clone());
         // Vitesse native du service (`speed` de l'API OpenAI), envoyée seulement si réglée.
-        let mut speed = cfg.speed_for(&cfg.provider);
+        let mut speed = if cfg.heygen_turbo() { 1.0 } else { cfg.speed_for(&cfg.provider) };
         runtime.spawn(async move {
             let url = format!("{}/audio/speech", cfg.api_base_url.trim().trim_end_matches('/'));
             while let Some((generation, text, id)) = rx.recv().await {

@@ -145,6 +145,14 @@ pub struct VoiceCfg {
 }
 
 impl VoiceCfg {
+    pub(crate) fn voice_secret(&self) -> &'static str {
+        if self.api_base_url.trim().trim_end_matches('/') == OPENROUTER { "voice-openrouter" } else { "voice" }
+    }
+
+    pub(crate) fn heygen_turbo(&self) -> bool {
+        self.api_base_url.trim().trim_end_matches('/') == OPENROUTER && self.api_model == HEYGEN_TURBO
+    }
+
     pub(crate) fn is_realtime(&self) -> bool {
         matches!(self.api_model.trim(), REALTIME_MINI | "gpt-realtime-mini")
     }
@@ -213,6 +221,7 @@ pub struct Provider {
     pub api_key_env: String,
 }
 
+pub const HEYGEN_TURBO: &str = "heygen/heygen-voice-1-turbo:free";
 pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_DECISION: &str = "perplexity/pplx-decider-v1.3:free";
 

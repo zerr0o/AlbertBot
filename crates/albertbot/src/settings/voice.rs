@@ -9,9 +9,6 @@ use crate::theme::*;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 
-/// Entrée du gestionnaire d'identifiants qui porte la clé du service de voix.
-const SECRET: &str = "voice";
-
 /// Préréglage : libellé, URL de base, modèle, voix, variable d'environnement,
 /// fréquence imposée (`0` : garder la fréquence actuelle).
 type Preset = (&'static str, &'static str, &'static str, &'static str, &'static str, u32);
@@ -21,10 +18,11 @@ const REALTIME: &str = "OpenAI Realtime Mini";
 
 /// Préréglages. Aucun ne change le moteur actif : ils ne remplissent que les
 /// champs du service en ligne.
-const PRESETS: [Preset; 3] = [
+const PRESETS: [Preset; 4] = [
     ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini-tts", "alloy", "OPENAI_API_KEY", 0),
     ("Serveur local", "http://127.0.0.1:8880/v1", "kokoro", "ff_siwis", "", 0),
     (REALTIME, "https://api.openai.com/v1", crate::config::REALTIME_MINI, "cedar", "OPENAI_API_KEY", 24000),
+    ("OpenRouter", crate::config::OPENROUTER, crate::config::HEYGEN_TURBO, "nadine", "OPENROUTER_API_KEY", 44100),
 ];
 
 /// Explication affichée quand le modèle Realtime est choisi.
@@ -64,7 +62,10 @@ impl Voice {
     pub fn new(window: &mut Window, cx: &mut Context<Settings>) -> Self {
         Self {
             speaker: cx.global::<super::Speaker>().0.clone(),
-            url: field(window, cx, "https://api.openai.com/v1", line, |s, v| s.cfg.voice.api_base_url = v.trim().to_string()),
+            url: field(window, cx, "https://api.openai.com/v1", line, |s, v| {
+                s.cfg.voice.api_base_url = v.trim().to_string();
+                s.voice.key_stored = secrets::stored(s.cfg.voice.voice_secret()).is_some();
+            }),
             model: field(window, cx, "gpt-4o-mini-tts", line, |s, v| s.cfg.voice.api_model = v.trim().to_string()),
             voice: field(window, cx, "alloy", line, |s, v| s.cfg.voice.api_voice = v.trim().to_string()),
             key: field_on(window, cx, tr("Coller la clé", "Paste the key"), |s| s.masked(true), |s, ev, _, window, cx| {
@@ -100,7 +101,7 @@ pub fn load(s: &mut Settings, window: &mut Window, cx: &mut Context<Settings>) {
 pub fn reload(s: &mut Settings) {
     s.voice.installed = crate::tts::ENGINES.map(|e| (e.0, crate::tts::voices(e.0))).to_vec();
     s.voice.voices = s.voice.installed.iter().find(|e| e.0 == s.cfg.voice.provider).map(|e| e.1.clone()).unwrap_or_default();
-    s.voice.key_stored = secrets::stored(SECRET).is_some();
+    s.voice.key_stored = secrets::stored(s.cfg.voice.voice_secret()).is_some();
 }
 
 /// Message d'erreur si le dictionnaire de prononciation est invalide.
@@ -144,7 +145,7 @@ fn keep(engine: &str, current: &str, voices: &[String], lang: Language) -> Optio
 /// Ne touche ni au moteur actif, ni aux voix locales, ni aux vitesses.
 /// Realtime garde une variable personnalisée déjà utilisée pour OpenAI.
 fn preset(v: &mut VoiceCfg, (label, url, model, voice, env, rate): Preset) {
-    let keep_env = label == REALTIME && v.api_base_url == url && !v.api_key_env.trim().is_empty();
+    let keep_env = matches!(label, REALTIME | "OpenRouter") && v.api_base_url == url && !v.api_key_env.trim().is_empty();
     v.api_base_url = url.into();
     v.api_model = model.into();
     v.api_voice = voice.into();
@@ -168,8 +169,9 @@ fn store_key(s: &mut Settings, clear: bool, window: &mut Window, cx: &mut Contex
     if !clear && key.is_empty() {
         return;
     }
-    s.note = super::store_secret(SECRET, &key);
-    s.voice.key_stored = secrets::stored(SECRET).is_some();
+    let slot = s.cfg.voice.voice_secret();
+    s.note = super::store_secret(slot, &key);
+    s.voice.key_stored = secrets::stored(slot).is_some();
     set(&s.voice.key, "", window, cx);
 }
 
@@ -208,7 +210,7 @@ fn delivery(v: &VoiceCfg, cx: &mut Context<Settings>) -> Div {
             cx.notify();
         })));
     div()
-        .child(ui::setting_row(tr("Vitesse de parole", "Speech speed"), about, controls))
+        .when(!(v.provider == "api" && v.heygen_turbo()), |d| d.child(ui::setting_row(tr("Vitesse de parole", "Speech speed"), about, controls)))
         .child(ui::setting_row(
             tr("Phrasé naturel", "Natural phrasing"),
             tr(
@@ -389,6 +391,10 @@ fn render_api(s: &Settings, cx: &mut Context<Settings>) -> Div {
     )
     .gap(px(18.))
     .child(ui::block(tr("Préréglages", "Presets")).child(presets))
+    .when(s.cfg.voice.heygen_turbo(), |d| d.child(ui::help(tr(
+        "HeyGen Voice Turbo · PCM mono 44 100 Hz, vitesse fixe. Enregistre une clé OpenRouter pour la voix ou définis OPENROUTER_API_KEY.",
+        "HeyGen Voice Turbo · 44,100 Hz mono PCM, fixed speed. Save an OpenRouter voice key or set OPENROUTER_API_KEY.",
+    ))))
     .when(s.cfg.voice.is_realtime(), |d| d.child(ui::status(AMBER, realtime_note())))
     .child(ui::base_url(input(&f.url, true)))
     .child(
@@ -505,6 +511,28 @@ mod tests {
         }
         // Retour à la voix d'origine : Appliquer n'a rien à changer.
         assert_eq!(cfg.voice, start.voice);
+    }
+
+    #[test]
+    fn openrouter_voice_preset_is_independent_and_round_trips() {
+        let mut cfg = Config::default();
+        let v = &mut cfg.voice;
+        v.speed_percent.insert("api".into(), 115);
+        let before = v.clone();
+        preset(v, PRESETS.into_iter().find(|p| p.0 == "OpenRouter").unwrap());
+        assert_eq!(v.provider, before.provider);
+        assert_eq!(v.voice, before.voice);
+        assert_eq!(v.speed_percent, before.speed_percent);
+        assert_eq!(v.api_model, "heygen/heygen-voice-1-turbo:free");
+        assert_eq!(v.api_voice, "nadine");
+        assert_eq!(v.api_sample_rate, 44100);
+        assert_eq!(v.api_key_env, "OPENROUTER_API_KEY");
+        assert!(v.heygen_turbo());
+        assert_eq!(v.voice_secret(), "voice-openrouter");
+        assert_eq!(Config::parse(&toml::to_string_pretty(&cfg).unwrap()).unwrap().voice, cfg.voice);
+        preset(&mut cfg.voice, PRESETS[1]);
+        assert!(!cfg.voice.heygen_turbo());
+        assert_eq!(cfg.voice.voice_secret(), "voice");
     }
 
     #[test]
