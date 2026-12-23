@@ -89,7 +89,13 @@ function Prepare-Install {
     $stt = Read-Source (Join-Path $src 'stt.rs')
     Save-Probe 'load.rs' ('#[derive(Clone, Copy, PartialEq)]' + (Slice $stt 'pub(crate) enum Load {' 'struct Preparation {'))
     $transcription = Read-Source (Join-Path $src 'settings/transcription.rs')
-    Save-Probe 'description.rs' (Slice $transcription 'pub(super) fn description(' 'fn summary(')
+    # Vraie page Transcription (options, badges, états) ; lots et moteur simulés par transcription.rs.
+    $view = Slice $transcription 'fn selectable(' '#[cfg(test)]'
+    $view = Replace-One $view 'crate::stt::load_error()' 'load_error()'
+    $view = Replace-One $view 'transcriptions().iter().map(|&t| option_row(s, cx, t))' 'rows().into_iter().map(|t| option_row(s, cx, t))'
+    $view = Replace-One $view 'div().child(row)' 'div().on_children_prepainted(move |b,_,_| ROW_BOUNDS.with(|r| { r.borrow_mut().insert(value, b[0]); })).child(row)'
+    Save-Probe 'transcription_view.rs' $view
+    Save-Probe 'transcription.rs' (Read-Source (Join-Path $PSScriptRoot 'transcription.rs'))
 }
 
 function Prepare-Form {
@@ -134,7 +140,7 @@ function Prepare-Form {
     $toolPage = Read-Source (Join-Path $src 'settings/pages.rs')
     Save-Probe 'tools_view.rs' ((Slice $toolPage 'use super::ui::' 'pub struct Behavior {') +
         (Slice $toolPage 'impl Tools {' 'impl Behavior {') + (Slice $toolPage 'fn add_dir(' 'pub fn render_behavior('))
-    $render = Replace-One $render (Slice $render 'let page = match self.page {' "        div()`n            .size_full()") 'let page = match self.page { Page::Tools => pages::render_tools(self, cx), Page::Install => install::render(self, cx), Page::Model => model::render(self, window, cx), Page::Decisions => decision_picker::render(self, cx), _ => panic!("unexpected page") };'
+    $render = Replace-One $render (Slice $render 'let page = match self.page {' "        div()`n            .size_full()") 'let page = match self.page { Page::Tools => pages::render_tools(self, cx), Page::Install => install::render(self, cx), Page::Transcription => transcription::render(self, cx), Page::Model => model::render(self, window, cx), Page::Decisions => decision_picker::render(self, cx), _ => panic!("unexpected page") };'
     # Vrais contrôles de navigation, observateurs du clavier et pied. Exclure les accès
     # au profil et le rafraîchissement périodique, qui masquerait une régression.
     $pages = Slice $s '#[derive(Clone, Copy, PartialEq)]' 'pub struct Settings {'

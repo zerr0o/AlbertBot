@@ -77,11 +77,12 @@ fn option_row(s: &Settings, cx: &mut Context<Settings>, (value, name, about): (&
                 .gap(px(3.))
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
-                        .gap(px(8.)).flex_wrap()
-                        .child(div().min_w(px(0.)).font_weight(FontWeight::MEDIUM).text_color(c(if can { TEXT } else { MUTED })).child(name))
-                        .when(!tag.is_empty(), |d| d.child(ui::mono(tag).min_w(px(0.)).text_color(c(MUTED)))),
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).font_weight(FontWeight::MEDIUM).text_color(c(if can { TEXT } else { MUTED })).child(name))
+                        .when(!tag.is_empty(), |d| d.child(ui::mono(tag).flex_none().text_color(c(MUTED)))),
                 )
                 .child(ui::help(about))
                 .when_some(

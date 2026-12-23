@@ -12,10 +12,7 @@ mod skills;
 mod watches;
 mod cuda { pub fn available() -> bool { cfg!(feature = "cuda") } }
 use install::{catalog as models, keys, stt, tts};
-mod transcription {
-    use super::{models::{self, hardware, transcriptions}, stt::Load, theme::*, tr};
-    include!("description.rs");
-}
+mod transcription;
 mod i18n;
 mod theme;
 mod ui;
@@ -595,6 +592,7 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
     }
     keyboard(cx, &view);
     install::check(cx, &view);
+    transcription::check(cx, &view);
     folder_scope(cx, &view);
     check_pickers(cx, &view);
     count
@@ -680,6 +678,6 @@ fn main() {
         let watches = watches::check(&mut probe());
         let hands_free = hands_free::check(&mut probe());
         assert_eq!(announcements::check(&mut probe()), 12);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits, 12 voice announcement clicks OK");
+        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, 14 transcription layouts, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits, 12 voice announcement clicks OK");
     }
 }
