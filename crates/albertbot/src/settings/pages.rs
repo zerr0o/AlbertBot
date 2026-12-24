@@ -95,7 +95,7 @@ pub fn number(state: &Entity<InputState>, unit: &'static str) -> Div {
         .items_center()
         .gap(px(8.))
         .child(div().w(px(96.)).child(input(state, true)))
-        .child(div().w(px(20.)).text_color(c(MUTED)).child(unit))
+        .child(div().min_w(px(20.)).text_color(c(MUTED)).child(unit))
 }
 
 const NO_CONFIRM_FR: &str = "Activé par défaut sur les nouveaux profils. Albert et les missions agissent sans demander d’accord. Les choix de confirmation sont conservés : désactivez ce mode pour les rétablir. Effets parfois irréversibles : PowerShell et MCP peuvent agir hors des dossiers autorisés, aucun bac à sable. Aucun droit Windows supplémentaire. Seul Albert peut piloter le PC.";

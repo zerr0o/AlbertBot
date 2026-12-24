@@ -462,7 +462,7 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                         }))
                 }))),
         )
-        .child(div().child(
+        .child(div().flex().child(
             ui::button("s-remove", tr("Supprimer le serveur", "Remove server"), Kind::Danger).on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
                 if e.click_count() != 1 { return; }
                 this.page_focus.focus(window);

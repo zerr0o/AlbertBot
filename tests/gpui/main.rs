@@ -137,7 +137,10 @@ mod model {
             let b = crate::INPUTS.with(|i| i.borrow()[&m.picker.search.entity_id()]);
             assert!(close(b.left(), column.left()) && close(b.right(), column.right()));
             assert!(super::painted(scene, b, tr("Rechercher un modèle", "Search models")), "missing search field: {b:?}");
+            // La zone défilante remplit son cadre (bord de 1 px), même avec des noms courts.
             let bounds = m.picker.scroll.bounds();
+            assert!(close(bounds.left() - px(1.), b.left()) && close(bounds.right() + px(1.), b.right())
+                && close(bounds.size.height, px(206.)), "model list lost its size: {bounds:?} under {b:?}");
             let mut glyphs: Vec<_> = scene.iter().filter(|(x, y, _)| bounds.contains(&point(px(*x), px(*y)))).collect();
             glyphs.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
             let row: String = glyphs.iter().map(|g| g.2).collect();
@@ -328,8 +331,7 @@ fn keyboard(cx: &mut VisualTestContext, view: &Entity<Settings>) {
     assert!(cx.update(|w, _| menu.is_focused(w)), "F6 did not return to the menu");
 }
 
-fn check_pickers(cx: &mut VisualTestContext, view: &Entity<Settings>) {
-    let width = 760.;
+fn check_pickers(cx: &mut VisualTestContext, view: &Entity<Settings>, width: f32) {
     cx.simulate_resize(size(px(width), px(660.)));
     let target = format!("org/{}42", "large-model-".repeat(10));
     view.update_in(cx, |v, w, cx| {
@@ -348,9 +350,22 @@ fn check_pickers(cx: &mut VisualTestContext, view: &Entity<Settings>) {
         let scroll = &v.model.picker.scroll;
         let page = &v.page_scroll;
         page.set_offset(page.offset() + point(px(0.), page.bounds().top() + px(80.) - scroll.bounds().top()));
-        scroll.set_offset(point(px(0.), px(-600.)));
         cx.notify();
     });
+    observe(cx, view);
+    // Molette sur la liste : elle défile seule, puis la page prend le relais en haut de liste.
+    let mut wheel = |lines: f32| {
+        let position = cx.update(|_, cx| view.read(cx).model.picker.scroll.bounds().center());
+        cx.simulate_event(ScrollWheelEvent { position, delta: ScrollDelta::Lines(point(0., lines)), ..Default::default() });
+        observe(cx, view);
+        cx.update(|_, cx| { let v = view.read(cx); (v.model.picker.scroll.offset().y, v.page_scroll.offset().y) })
+    };
+    let (top, page) = wheel(0.);
+    let (list, still) = wheel(-2.);
+    assert!(top == px(0.) && list < top && still == page, "wheel at {width}: list {top:?} to {list:?}, page {page:?} to {still:?}");
+    assert_eq!(wheel(2.), (top, page));
+    assert!(wheel(2.).1 > page, "page must scroll again once the list is at its top");
+    view.update_in(cx, |v, _, cx| { v.model.picker.scroll.set_offset(point(px(0.), px(-600.))); cx.notify(); });
     observe(cx, view);
     view.update_in(cx, |v, w, cx| {
         assert!(v.model.picker.scroll.offset().y < px(0.));
@@ -558,8 +573,11 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
         }
     }
     // États simulés séparés : pas de clic « Lister » ni de stockage de clé.
-    cx.simulate_resize(size(px(760.), px(608.)));
-    for (name, url) in [("basalt", LOCAL), ("chatgpt", codex::BASE_URL)] {
+    for (width, height, name, url) in [
+        (1120., 780., "basalt", LOCAL), (1120., 780., "chatgpt", codex::BASE_URL),
+        (760., 608., "basalt", LOCAL), (760., 608., "chatgpt", codex::BASE_URL),
+    ] {
+        cx.simulate_resize(size(px(width), px(height)));
         view.update_in(cx, |v, w, cx| {
             v.cfg.brain.provider = name.into();
             model::select(v, Some(name.into()), w, cx);
@@ -594,7 +612,7 @@ fn exercise(test: &mut TestAppContext, lang: Language) -> usize {
     install::check(cx, &view);
     transcription::check(cx, &view);
     folder_scope(cx, &view);
-    check_pickers(cx, &view);
+    for width in [1120., 760.] { check_pickers(cx, &view, width); }
     count
 }
 
@@ -678,6 +696,6 @@ fn main() {
         let watches = watches::check(&mut probe());
         let hands_free = hands_free::check(&mut probe());
         assert_eq!(announcements::check(&mut probe()), 12);
-        println!("GPUI {lang:?}: {clicks} clicks, 8 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, 14 transcription layouts, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits, 12 voice announcement clicks OK");
+        println!("GPUI {lang:?}: {clicks} clicks, 16 lookup states, 9 message checks, keyboard, 5 HUD prompts, 2 destination checks, 4 installation pages, 14 transcription layouts, 2 list layouts, {activity} activity clicks, {methods} method cards, {watches} watch clicks, {hands_free} hands-free clicks and end phrase edits, 12 voice announcement clicks OK");
     }
 }

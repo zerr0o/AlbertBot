@@ -47,10 +47,19 @@ fn reveal_y(view: Bounds<Pixels>, target: Bounds<Pixels>, offset: Pixels, max: P
     (offset + delta).clamp(-max, px(0.))
 }
 
+/// Zone défilante, dimensionnée par l’appelant et jamais par son contenu. Celui-ci est
+/// hors flux : Taffy 0.9 le remesure sinon à l’essai et peut garder cette mesure pour la
+/// trame. La liste des modèles tombait ainsi à 66 px de large, sans défilement.
 pub fn scroll(id: &'static str, handle: &ScrollHandle, content: impl IntoElement) -> Stateful<Div> {
     let scroller = handle.clone();
-    div().id(id).relative().min_h(px(0.))
-        .child(div().id("content").size_full().overflow_y_scroll().track_scroll(handle)
+    let (wheel, before) = (handle.clone(), handle.offset().y);
+    div().id(id).relative()
+        // Une liste sous la souris défile seule ; la page prend le relais à ses extrémités.
+        .on_scroll_wheel(move |_, _, cx| {
+            let bounded = |y: Pixels| y.clamp(-wheel.max_offset().height, px(0.));
+            if bounded(wheel.offset().y) != bounded(before) { cx.stop_propagation(); }
+        })
+        .child(div().id("content").absolute().inset_0().overflow_y_scroll().track_scroll(handle)
             .child(content).on_action(move |event: &Reveal, window, cx| {
                 if let Some(mut target) = event.0.get() {
                     let old = scroller.offset();

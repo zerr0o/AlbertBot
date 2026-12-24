@@ -318,14 +318,14 @@ fn proof_hint(p: Proof, subscription: Option<Plan>) -> &'static str {
         Proof::InvalidUrl => tr("Saisissez une adresse HTTP ou HTTPS sans paramètres ni fragment.", "Enter an HTTP or HTTPS address without a query or fragment."),
         Proof::Unverified => tr("La liste est facultative. Appliquez les réglages, puis posez une question pour tester la réponse.", "Listing models is optional. Apply the settings, then ask a question to test the response."),
         Proof::Listed => tr("Le fournisseur répond et connaît ce modèle. La première réponse d'AlbertBot reste le vrai test.", "The provider answers and knows this model. AlbertBot's first answer is still the real test."),
-        Proof::Absent => tr("Corrigez l'identifiant ou choisissez-le dans la liste, puis cliquez « Réessayer ».", "Fix the ID or choose it in the list, then click \"Retry\"."),
+        Proof::Absent => tr("Corrigez l'identifiant ou choisissez-le dans la liste.", "Fix the ID or choose it in the list."),
         Proof::Failed if subscription == Some(Plan::Codex) => tr("Vérifiez la session Codex ou choisissez un autre fournisseur.", "Check your Codex session or choose a different provider."),
         // La cause précise est déjà affichée par `llm::failure_message` : ne pas la répéter.
         Proof::Failed if subscription == Some(Plan::Claude) => tr(
-            "Suivez l'indication ci-dessus, puis cliquez « Réessayer », ou choisissez un autre fournisseur.",
-            "Follow the message above, then click \"Retry\", or choose a different provider.",
+            "Suivez l'indication ci-dessus, puis cliquez « Lister les modèles », ou choisissez un autre fournisseur.",
+            "Follow the message above, then click \"List models\", or choose a different provider.",
         ),
-        Proof::Failed => tr("Vérifiez l'URL de base et la clé, puis cliquez « Réessayer ».", "Check the base URL and the key, then click \"Retry\"."),
+        Proof::Failed => tr("Vérifiez l'URL de base et la clé, puis cliquez « Lister les modèles ».", "Check the base URL and the key, then click \"List models\"."),
     }
 }
 
@@ -515,7 +515,7 @@ fn render_detail(s: &Settings, cx: &mut Context<Settings>) -> Div {
                         "Read only if no key is stored. Empty: no key.",
                     ))),
             ))
-        .child(div().child(
+        .child(div().flex().child(
             ui::button("p-remove", tr("Supprimer le fournisseur", "Remove provider"), Kind::Danger)
                 .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
                     if e.click_count() != 1 { return; }
